@@ -231,7 +231,8 @@ to `number_mod.parseNumber` can have an arbitrarily large exponent.
 - **Severity:** High
 - **File:** src/regex_ecma262.zig:248 (parse of `{`, lines 210–262)
 - **Category:** dos
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** Bounded-repetition parsing (`Parser.applyBounded` in `src/regex_ecma262.zig`) now enforces a hard `max_repeat = 1000` ceiling on both `n` and `m`. Digit accumulation uses overflow-checked `std.math.mul`/`add` (no `usize` panic on long digit runs), and any `n` or `m` exceeding the cap returns `error.InvalidPattern` **before** any instruction is appended. The cap value matches the pre-existing implicit `{n,}` ceiling, so previously-accepted patterns are unchanged. Because `src/schema.zig:401,457` compile patterns with `try`, an over-cap schema `pattern` now surfaces as a defined compile error instead of an allocation attempt. (A latent leak in `Regex.compile` — the duped pattern string leaked on any compile error — was also fixed with an `errdefer`.) Verified: `Regex.compile("a{1000000000}")` and `Regex.compile("a{0,1000000000}")` return `error.InvalidPattern` in O(1) memory, while `a{5}` and `a{2,4}` still compile and match. Regression tests `regex bounded repetition exact cap (SEC-0005)`, `regex bounded repetition exact still works (SEC-0005)`, `regex bounded repetition range still works (SEC-0005)` added co-located.
 - **Evidence:**
 
 ```zig
@@ -347,7 +348,8 @@ pub fn jsonUnmarshal(allocator: std.mem.Allocator, value: Value) !Timestamp {
 - **Severity:** Medium
 - **File:** src/regex_ecma262.zig:285 (`executeMatch`), reached from src/schema.zig:1171
 - **Category:** dos
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** `executeMatch` was rewritten as a single-pass Thompson/Pike NFA simulation. Instead of restarting `runNFA` from every offset (each with its own `max_steps`), it scans the input left-to-right exactly **once**, seeding a fresh start thread at each position so unanchored patterns still match anywhere, while a single shared `Budget` counter bounds total work across all start positions. Every epsilon-closure expansion and per-thread character transition spends one unit; exhausting the budget returns `error.RegexLimit` (which `src/schema.zig` already maps to a non-match via `catch false`). Scratch buffers (`current`/`next`/`in_*`/`work`) are now allocated **once** per `match()` call rather than per start offset. Total work is therefore O(max_steps), independent of input length. The public `match(self, input, max_steps)` signature is unchanged, so `src/schema.zig` keeps compiling. (Allocator note: `match()` has no allocator parameter in the stable API, so the matcher retains `page_allocator` internally but no longer reallocates per start position.) Verified: a 10 KB non-matching input against `^zzzzz$` with a budget of 100 now returns `error.RegexLimit` promptly (a per-start design would silently return `false` after ~n·budget steps), confirming the budget is global; a genuine short match still succeeds. Regression tests `regex global step budget across start positions (SEC-0008)` and `regex global budget allows short matches (SEC-0008)` added co-located.
 - **Evidence:**
 
 ```zig

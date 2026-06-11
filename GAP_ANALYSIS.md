@@ -14,7 +14,7 @@ reproductions were compiled and run where noted.
 | ID | Title | Severity | Status |
 |----|-------|----------|--------|
 | GAP-0001 | Streaming tokenizer mis-normalizes fractional numbers (`readValue`/`readValueFromReader`) | High | Closed (cycle 1) |
-| GAP-0002 | ECMA-262 regex ignores alternation `\|` and groups `()` → wrong JSON Schema `pattern` results | High | Broken |
+| GAP-0002 | ECMA-262 regex ignores alternation `\|` and groups `()` → wrong JSON Schema `pattern` results | High | Closed (cycle 1) |
 | GAP-0003 | `AsyncIterator` is a stub: `next()` always returns `null`; documented `feed()` API does not exist | Medium | Closed (cycle 1) |
 | GAP-0004 | JSON-LD remote context loading is a no-op placeholder | Medium | Closed (cycle 1) |
 | GAP-0005 | Examples do not build — `examples/build.zig.zon` is missing | Medium | Broken |
@@ -69,7 +69,8 @@ reproductions were compiled and run where noted.
 
 - **Severity:** High
 - **Requirement:** "JSON Schema 2020-12 Validation - Full draft support with ECMA-262 regex" (`README.md:18`); "ECMA-262 regex pattern support" (ROADMAP completed list, `docs/ROADMAP.md:18`). The schema validator uses this engine for `pattern` and `patternProperties` (`src/schema.zig:400-402,456-457,1170,1311-1332`).
-- **Status:** Broken
+- **Status:** Closed (cycle 1)
+- **Resolution:** The flat single-pass tokenizer was replaced with a proper recursive-descent parser (`Parser` in `src/regex_ecma262.zig`) over the grammar `alternation := concat ('|' concat)*`, `concat := quantified*`, `quantified := atom quantifier?`, `atom := '(' alternation ')' | class | escape | '.' | '^' | '$' | literal`. Alternation `|` now emits Thompson `split`/`jump` instructions; grouping `(...)` recurses so a quantifier (`*`,`+`,`?`,`{n,m}`) applies to the **whole** preceding group, not just the last literal. Sub-expressions are built as `Frag`s with fragment-local jump targets that are rebased on concatenation, so nested groups/alternation (`^((ab)|(cd))+$`, `^(a|b)(c|d)$`, `a(bc|de)f`, `^(a|b|c){2,3}$`) compile and match correctly. `(?:...)` is accepted as an explicit non-capturing group; capturing-group **semantics are deferred** — groups are treated as non-capturing (no capture extraction), which is exactly what `pattern`/`patternProperties` validation needs. Unbalanced parens now return `error.InvalidPattern`. Verified accept/reject: `^(cat|dog)$` accepts "cat"/"dog", rejects "cow"/"catdog"; `cat|dog` is found in "I have a dog". Regression tests added co-located in `src/regex_ecma262.zig` (`regex alternation in group`, `regex multiple groups with alternation`, `regex nested groups with quantifier`, `regex unanchored alternation found in string`, `regex group quantifier applies to whole group`, `regex alternation with quantifier inside group`, `regex literal before alternation group`, `regex non-capturing group prefix`, `regex unbalanced group rejected`). Full unit suite green (365/365).
 - **Evidence:** `src/regex_ecma262.zig:263-270` treats `|`, `(`, and `)` as no-ops — it simply advances the cursor and emits no instructions:
 
   ```zig
