@@ -1,0 +1,207 @@
+# Gap Analysis — Documented vs. Implemented
+
+Correctness-of-claims audit of the zig-json library: every gap below is a place where
+README/docs/ROADMAP advertise functionality that is missing, incomplete, stubbed, or broken
+in `src/`. The ROADMAP marks **all 36 features "Completed"** and states *"The library is
+feature-complete."* (`docs/ROADMAP.md:60`); the gaps below contradict that claim.
+
+Audit performed against the source as built with `zig build` (succeeds) and `zig build test`
+(passes — so the unit suite does **not** catch the correctness bugs below). Empirical
+reproductions were compiled and run where noted.
+
+## Summary
+
+| ID | Title | Severity | Status |
+|----|-------|----------|--------|
+| GAP-0001 | Streaming tokenizer mis-normalizes fractional numbers (`readValue`/`readValueFromReader`) | High | Broken |
+| GAP-0002 | ECMA-262 regex ignores alternation `\|` and groups `()` → wrong JSON Schema `pattern` results | High | Broken |
+| GAP-0003 | `AsyncIterator` is a stub: `next()` always returns `null`; documented `feed()` API does not exist | Medium | Stub |
+| GAP-0004 | JSON-LD remote context loading is a no-op placeholder | Medium | Stub |
+| GAP-0005 | Examples do not build — `examples/build.zig.zon` is missing | Medium | Broken |
+| GAP-0006 | CBOR tag support absent; documented `tag_datetime`/`use_definite_length`/`allow_unknown_tags` options do not exist | Medium | Partial |
+| GAP-0007 | `diffPatch` compares numbers by lexeme → spurious `replace` ops for numerically-equal numbers | Low | Partial |
+| GAP-0008 | API.md signatures drift from the implementation (Tokenizer/readValue arity, AsyncIterator, CBOR options) | Low | Broken (docs) |
+
+---
+
+## GAP-0001: Streaming tokenizer mis-normalizes fractional numbers
+
+- **Severity:** High
+- **Requirement:** "Streaming Value Reader" (ROADMAP #20, `docs/ROADMAP.md:374-396`) and "Reader-based Streaming Tokenizer" (ROADMAP #30, `docs/ROADMAP.md:642-665`); `json.readValue` / `json.readValueFromReader` are public API (`src/json.zig:294,316`). "Normalized Numbers - Exact decimal representation without floating-point errors" (`README.md:22`).
+- **Status:** Broken
+- **Evidence:** `src/tokenizer.zig:588-592` builds the normalized `Number.digits` from the **integer part only** while still subtracting the fraction length from `exp10` (line 585):
+
+  ```zig
+  const digits = if (frac_end > frac_start)
+      lexeme[start..int_end] // We'll need to concatenate, but for now just use integer part
+  else
+      lexeme[start..int_end];
+  ```
+
+  `parseNumberToken` backs both `readValue` (`src/tokenizer.zig:509`) and `readValueFromReader` (`src/tokenizer.zig:1402`). The canonical parser (`src/number.zig:64-68`) does this correctly (digits = integer **+** fraction). Empirical run of `readValue("3.14")`:
+
+```text
+  tokenizer:  lexeme=3.14 digits=3   exp10=-2   (= 0.03)
+  canonical:  lexeme=3.14 digits=314 exp10=-2   (= 3.14)
+  compare(tok, canonical) = -1   (0 = equal)   tok.isInteger() = false
+  ```
+
+  The same JSON number parsed via the streaming path versus the canonical path compares as **unequal**.
+
+- **What's needed:** Make `parseNumberToken` concatenate integer + fraction digits into an allocated/normalized digit string exactly as `number.zig:parseNumber` does (it currently has no allocator and returns a slice; either thread an allocator through `readValue`, or reuse `number.zig`). Strip leading zeros consistently.
+- **Acceptance criteria:** A test that parses `"3.14"`, `"0.001"`, `"1e2"`, `"100.00"` via `readValue` and asserts `Number.compare` == 0 against the same literals parsed via `json.parse`, and asserts `digits`/`exp10` equality. Add the same for `readValueFromReader`.
+
+---
+
+## GAP-0002: ECMA-262 regex ignores alternation and groups
+
+- **Severity:** High
+- **Requirement:** "JSON Schema 2020-12 Validation - Full draft support with ECMA-262 regex" (`README.md:18`); "ECMA-262 regex pattern support" (ROADMAP completed list, `docs/ROADMAP.md:18`). The schema validator uses this engine for `pattern` and `patternProperties` (`src/schema.zig:400-402,456-457,1170,1311-1332`).
+- **Status:** Broken
+- **Evidence:** `src/regex_ecma262.zig:263-270` treats `|`, `(`, and `)` as no-ops — it simply advances the cursor and emits no instructions:
+
+  ```zig
+  '|' => { // Alternation - simplified handling
+      i += 1;
+  },
+  '(', ')' => { // Groups - simplified handling
+      i += 1;
+  },
+  ```
+
+  So `a|b` compiles to the literal sequence `ab`, and `(cat|dog)` to `catdog`. Empirical run of the engine:
+
+```text
+  pattern=^(cat|dog)$ input=dog  expected=true  got=false  <<< WRONG
+  pattern=^(cat|dog)$ input=cat  expected=true  got=false  <<< WRONG
+  pattern=a|b         input=b    expected=true  got=false  <<< WRONG
+  ```
+
+  Because `src/schema.zig` compiles `pattern` strings with `regex_mod.Regex.compile` (`src/schema.zig:401`) and matches with `.match` (`src/schema.zig:1170`), JSON Schemas using any alternation/grouping in `pattern`/`patternProperties` will **reject valid instances**.
+
+- **What's needed:** Implement proper Thompson-NFA `split`/`jump` instructions for `|` and a parser that tracks group/capture boundaries (precedence: alternation lowest, then concatenation, then quantifier). Quantifiers must apply to the whole preceding group, not just the last literal.
+- **Acceptance criteria:** Engine tests for `a|b`, `^(cat|dog)$`, `(ab)+`, `a(bc|de)f`, `(a|b|c){2,3}` produce correct accept/reject. A schema-level test validating `{"pattern":"^(cat|dog)$"}` accepts `"dog"` and rejects `"fish"`. Add the JSON-Schema-Test-Suite `pattern` cases.
+
+---
+
+## GAP-0003: `AsyncIterator` is a non-functional stub
+
+- **Severity:** Medium
+- **Requirement:** `docs/API.md:779-789` advertises a working streaming iterator:
+
+  ```zig
+  var iter = json.AsyncIterator.init(allocator);
+  while (try iter.feed(chunk)) |value| { ... }
+  ```
+
+  Exposed as public API `json.AsyncIterator` (`src/json.zig:583`).
+- **Status:** Stub
+- **Evidence:** `src/async.zig:1054-1058`:
+
+  ```zig
+  pub fn next(self: *Self) ?json.Value {
+      _ = self;
+      // Simplified implementation - full implementation would track state
+      return null;
+  }
+  ```
+
+  `next()` unconditionally returns `null` (never yields a value). The struct also has **no `feed()` method** (only `addInput` + `next`), so the exact code in `docs/API.md:786` does not even compile.
+- **What's needed:** Implement value-by-value iteration (drive the underlying `AsyncParser`, track container state so each top-level array element / object member is yielded), or remove `AsyncIterator` from the public API and docs.
+- **Acceptance criteria:** Feeding `"[1,2,3]"` (in one or more chunks) yields `1`, `2`, `3` then `null`; a test covers chunk boundaries splitting a value. The documented snippet in `docs/API.md` compiles and runs.
+
+---
+
+## GAP-0004: JSON-LD remote context loading is a no-op placeholder
+
+- **Severity:** Medium
+- **Requirement:** `docs/API.md:851-862` "Remote Context Loading" advertises `RemoteContextLoader` with `createDocumentLoader`, preloading and cache-backed `loadContext`.
+- **Status:** Stub
+- **Evidence:** `src/jsonld.zig:274-288` — `createDocumentLoader` returns `&staticLoader`, which is explicitly a do-nothing placeholder:
+
+  ```zig
+  // Static loader placeholder - users should create their own callbacks
+  fn staticLoader(url: []const u8) ?json.Value {
+      // This is a placeholder that does nothing
+      _ = url;
+      return null;
+  }
+  ```
+
+  Any document loader produced via `createDocumentLoader` always resolves remote `@context` references to `null`, so remote-context expansion/compaction silently fails to load.
+- **What's needed:** Either wire the returned loader to the `RemoteContextLoader` instance's cache (e.g., via a context/closure parameter rather than a bare `*const fn`), or remove the `createDocumentLoader`/"Remote Context Loading" claim from the docs and document that callers must supply their own loader.
+- **Acceptance criteria:** A test preloads a context, obtains a loader, and expands a document whose `@context` is a remote URL — and the preloaded context is actually applied (terms expand). Cache hit/miss counters increment correctly.
+
+---
+
+## GAP-0005: Examples do not build (`examples/build.zig.zon` missing)
+
+- **Severity:** Medium
+- **Requirement:** `README.md` links Examples and ships an `examples/` tree with a `build.zig` and `examples/README.md`; the examples are presented as runnable.
+- **Status:** Broken
+- **Evidence:** `examples/build.zig:11` calls `b.dependency("json", .{...})`, but **`examples/build.zig.zon` does not exist** (`wc examples/build.zig.zon` → "No such file or directory"). `zig build` in `examples/` aborts:
+
+```text
+  thread panic: no dependency named 'json' in '.../examples/build.zig.zon'.
+  All packages used in build.zig must be declared in this file
+  ```
+
+- **What's needed:** Add `examples/build.zig.zon` declaring a `json` dependency with a path reference to the parent (`.path = ".."`), or restructure the examples as build targets of the root `build.zig`.
+- **Acceptance criteria:** `cd examples && zig build` compiles all 10 example executables; ideally a CI job runs them.
+
+---
+
+## GAP-0006: CBOR tag support absent; documented options do not exist
+
+- **Severity:** Medium
+- **Requirement:** ROADMAP #36 (`docs/ROADMAP.md:824-857`) advertises "Tag support (datetime, bignum, etc.)" and "Indefinite-length encoding". `docs/API.md:1014-1025` documents:
+
+  ```zig
+  pub const CborEncodeOptions = struct { use_definite_length: bool = true, tag_datetime: bool = false, canonical: bool = false };
+  pub const CborDecodeOptions = struct { ... allow_unknown_tags: bool = true };
+  ```
+
+- **Status:** Partial
+- **Evidence:**
+  - The real `EncodeOptions` (`src/cbor.zig:95-104`) has **no** `tag_datetime` and **no** `use_definite_length` fields (fields are `canonical`, `max_depth`, `minimal_encoding`, `self_describe`). `grep` for `tag_datetime`/`options.tag` in the encoder body returns nothing — there is no code path that ever emits a datetime (tag 0/1) or bignum (tag 2/3) tag.
+  - The real `DecodeOptions` (`src/cbor.zig:107-114`) has no `allow_unknown_tags` field (it has a `strict`/"reject unknown tags" flag).
+  - Decode actively discards tag information: `src/cbor.zig:728-743` `decodeTagged` reads the tag then `return value` "without tag information" — so a CBOR datetime/bignum round-trips to a bare string/int, losing semantics.
+- **What's needed:** Implement tag-aware encode (emit tag 1 for the time types when requested) and decode (at minimum tag 0/1 datetime and tag 2/3 bignum), and reconcile the option structs with `docs/API.md` (either add the documented fields or correct the docs).
+- **Acceptance criteria:** Encoding a `Timestamp` with datetime tagging produces a tag-1 item; decoding it recovers the timestamp; a tag-2 bignum decodes to the correct integer value. `CborEncodeOptions`/`CborDecodeOptions` in `docs/API.md` match the source structs field-for-field.
+
+---
+
+## GAP-0007: `diffPatch` compares numbers by lexeme
+
+- **Severity:** Low
+- **Requirement:** "JSON Diff Generation (RFC 6902)" (ROADMAP #31, `docs/ROADMAP.md:669-688`); `json.diffPatch` (`src/json.zig:458`).
+- **Status:** Partial
+- **Evidence:** `src/patch.zig:633-645` `valuesEqual` compares numbers by raw lexeme equality:
+
+  ```zig
+  .num => |an| {
+      const bn = b.num;
+      if (an.sign != bn.sign) return false;
+      // Simple lexeme comparison for now
+      return std.mem.eql(u8, an.lexeme, bn.lexeme);
+  },
+  ```
+
+  This function is used by `diff` (`src/patch.zig:496`). Two numerically-equal numbers spelled differently (`1` vs `1.0`, `100` vs `1e2`) are treated as different, so `diffPatch` emits a spurious `replace` op. (Note: the `test` operation itself is **correct** — `src/patch.zig:98-101` uses `Value.eql`, which compares by `number_mod.compare`. So scope is limited to diff minimality.)
+- **What's needed:** Replace the lexeme comparison in `patch.valuesEqual` with `number_mod.compare(an, bn) == 0` (consistent with `json.Value.eql`).
+- **Acceptance criteria:** `diffPatch` of `{"a":1}` → `{"a":1.0}` produces an **empty** op list; a test asserts no `replace` is generated for numerically-equal numbers.
+
+---
+
+## GAP-0008: API.md signatures drift from the implementation
+
+- **Severity:** Low
+- **Requirement:** `docs/API.md` is the "Complete API documentation" (`docs/API.md:1`).
+- **Status:** Broken (docs)
+- **Evidence:** Several documented snippets will not compile against the public API:
+  - `docs/API.md:663` `json.Tokenizer.init(input, .{})` — the real signature requires an allocator first: `Tokenizer.init(allocator, input, options)` (used as 3-arg in working code).
+  - `docs/API.md:697-699` `json.readValue(allocator, &tokenizer)` — the real `readValue` takes only the tokenizer (`src/json.zig:294`, `src/tokenizer.zig:501` → `pub fn readValue(tokenizer: *Tokenizer)`).
+  - `docs/API.md:786` `iter.feed(chunk)` — `AsyncIterator` has no `feed` method (see GAP-0003).
+  - `docs/API.md:1014-1025` CBOR option structs list fields that do not exist (see GAP-0006).
+- **What's needed:** Bring `docs/API.md` examples in line with the actual exported signatures (or fix the signatures). Consider a doc-test pass that compiles representative snippets.
+- **Acceptance criteria:** Each code block in `docs/API.md` for Tokenizer, readValue, AsyncIterator, and CBOR compiles against the current public API (verified by a compiled doc-snippet test).

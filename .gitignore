@@ -19,3 +19,6 @@ Thumbs.db
 
 # Test output
 *.log
+
+# Stray vendored zig package cache (not part of this repo)
+zig-pkg/
