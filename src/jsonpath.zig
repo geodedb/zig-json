@@ -27,7 +27,15 @@ pub const PathError = error{
     InvalidPath,
     SyntaxError,
     OutOfMemory,
+    MaxDepthExceeded,
 };
+
+/// Maximum recursion depth for query evaluation over an arbitrary `Value`.
+/// Bounds `executeQuery`/`recursiveDescend` recursion (which otherwise tracks
+/// the instance tree depth) so a deeply-nested document or query returns
+/// `error.MaxDepthExceeded` instead of overflowing the native stack.
+/// Mirrors the parser's default `ParseOptions.max_depth` (256).
+pub const max_query_depth: u32 = 256;
 
 /// Result of a JSONPath query - a list of matched values
 pub const QueryResult = struct {
@@ -50,7 +58,7 @@ pub fn query(allocator: std.mem.Allocator, root: Value, path: []const u8) PathEr
 
     // Parse and execute the path using arena for temporary allocations
     var parser = PathParser.init(path);
-    try executeQuery(arena.allocator(), allocator, root, root, &parser, &results);
+    try executeQuery(arena.allocator(), allocator, root, root, &parser, &results, 0);
 
     return .{
         .values = try results.toOwnedSlice(allocator),
@@ -268,7 +276,10 @@ const PathParser = struct {
         // Step
         if (parts.next()) |p| {
             if (p.len > 0) {
-                seg.slice_step = std.fmt.parseInt(i64, p, 10) catch return error.SyntaxError;
+                const parsed = std.fmt.parseInt(i64, p, 10) catch return error.SyntaxError;
+                // Zero step is invalid (would never advance) (QUAL-0028).
+                if (parsed == 0) return error.SyntaxError;
+                seg.slice_step = parsed;
             }
         }
 
@@ -370,7 +381,10 @@ fn executeQuery(
     current: Value,
     parser: *PathParser,
     results: *std.ArrayList(Value),
+    depth: u32,
 ) PathError!void {
+    if (depth > max_query_depth) return error.MaxDepthExceeded;
+
     const segment = try parser.nextSegment(arena_alloc) orelse {
         // No more segments - add current to results
         try results.append(result_alloc, current);
@@ -379,7 +393,7 @@ fn executeQuery(
 
     switch (segment.seg_type) {
         .root => {
-            try executeQuery(arena_alloc, result_alloc, root, root, parser, results);
+            try executeQuery(arena_alloc, result_alloc, root, root, parser, results, depth + 1);
         },
         .child => {
             if (current == .obj) {
@@ -387,7 +401,7 @@ fn executeQuery(
                     if (std.mem.eql(u8, m.k, segment.name.?)) {
                         // Save parser state and recurse
                         const saved_pos = parser.pos;
-                        try executeQuery(arena_alloc, result_alloc, root, m.v, parser, results);
+                        try executeQuery(arena_alloc, result_alloc, root, m.v, parser, results, depth + 1);
                         parser.pos = saved_pos;
                     }
                 }
@@ -397,13 +411,13 @@ fn executeQuery(
             if (current == .obj) {
                 for (current.obj) |m| {
                     const saved_pos = parser.pos;
-                    try executeQuery(arena_alloc, result_alloc, root, m.v, parser, results);
+                    try executeQuery(arena_alloc, result_alloc, root, m.v, parser, results, depth + 1);
                     parser.pos = saved_pos;
                 }
             } else if (current == .arr) {
                 for (current.arr) |item| {
                     const saved_pos = parser.pos;
-                    try executeQuery(arena_alloc, result_alloc, root, item, parser, results);
+                    try executeQuery(arena_alloc, result_alloc, root, item, parser, results, depth + 1);
                     parser.pos = saved_pos;
                 }
             }
@@ -411,14 +425,11 @@ fn executeQuery(
         .index => {
             if (current == .arr) {
                 const arr = current.arr;
-                var idx = segment.index.?;
-                // Handle negative indices
-                if (idx < 0) {
-                    idx = @as(i64, @intCast(arr.len)) + idx;
-                }
-                if (idx >= 0 and idx < @as(i64, @intCast(arr.len))) {
+                // Resolve (possibly negative) index without overflowing on
+                // `-minInt(i64)`: out-of-range → no match (QUAL-0024).
+                if (resolveIndex(segment.index.?, arr.len)) |uidx| {
                     const saved_pos = parser.pos;
-                    try executeQuery(arena_alloc, result_alloc, root, arr[@intCast(idx)], parser, results);
+                    try executeQuery(arena_alloc, result_alloc, root, arr[uidx], parser, results, depth + 1);
                     parser.pos = saved_pos;
                 }
             }
@@ -428,24 +439,57 @@ fn executeQuery(
                 const arr = current.arr;
                 const len: i64 = @intCast(arr.len);
 
-                var start = segment.slice_start orelse 0;
-                var end = segment.slice_end orelse len;
                 const step = segment.slice_step orelse 1;
-
-                // Handle negative indices
-                if (start < 0) start = len + start;
-                if (end < 0) end = len + end;
-
-                // Clamp
-                start = @max(0, @min(start, len));
-                end = @max(0, @min(end, len));
+                // Zero step is rejected at parse time; guard defensively.
+                if (step == 0) return error.SyntaxError;
 
                 if (step > 0) {
+                    var start = segment.slice_start orelse 0;
+                    var end = segment.slice_end orelse len;
+
+                    // Handle negative indices
+                    if (start < 0) start = len + start;
+                    if (end < 0) end = len + end;
+
+                    // Clamp
+                    start = @max(0, @min(start, len));
+                    end = @max(0, @min(end, len));
+
                     var i = start;
-                    while (i < end) : (i += step) {
+                    while (i < end) {
                         const saved_pos = parser.pos;
-                        try executeQuery(arena_alloc, result_alloc, root, arr[@intCast(i)], parser, results);
+                        try executeQuery(arena_alloc, result_alloc, root, arr[@intCast(i)], parser, results, depth + 1);
                         parser.pos = saved_pos;
+                        // Overflow-safe advance (SEC-0017): stop instead of panicking.
+                        i = std.math.add(i64, i, step) catch break;
+                    }
+                } else {
+                    // Negative step → reverse iteration per RFC 9535 (QUAL-0028).
+                    // Defaults differ for reverse: start=len-1, end=-1 (exclusive).
+                    var start = segment.slice_start orelse (len - 1);
+                    var end = segment.slice_end orelse -1;
+
+                    // Handle negative indices (only when an explicit bound was given).
+                    if (segment.slice_start) |s| {
+                        if (s < 0) start = len + s;
+                    }
+                    if (segment.slice_end) |e| {
+                        if (e < 0) end = len + e;
+                    }
+
+                    // Clamp start into [-1, len-1]; end into [-1, len-1].
+                    start = @max(@as(i64, -1), @min(start, len - 1));
+                    end = @max(@as(i64, -1), @min(end, len - 1));
+
+                    var i = start;
+                    while (i > end) {
+                        if (i >= 0 and i < len) {
+                            const saved_pos = parser.pos;
+                            try executeQuery(arena_alloc, result_alloc, root, arr[@intCast(i)], parser, results, depth + 1);
+                            parser.pos = saved_pos;
+                        }
+                        // Overflow-safe advance (step < 0): stop instead of panicking.
+                        i = std.math.add(i64, i, step) catch break;
                     }
                 }
             }
@@ -454,15 +498,15 @@ fn executeQuery(
             // Get next segment to know what we're looking for
             const next_seg = try parser.nextSegment(arena_alloc);
             if (next_seg) |seg| {
-                try recursiveDescend(arena_alloc, result_alloc, root, current, seg, parser, results);
+                try recursiveDescend(arena_alloc, result_alloc, root, current, seg, parser, results, depth + 1);
             }
         },
         .filter => {
             if (current == .arr) {
                 for (current.arr) |item| {
-                    if (evaluateFilter(item, segment.filter_expr.?)) {
+                    if (try evaluateFilter(item, segment.filter_expr.?)) {
                         const saved_pos = parser.pos;
-                        try executeQuery(arena_alloc, result_alloc, root, item, parser, results);
+                        try executeQuery(arena_alloc, result_alloc, root, item, parser, results, depth + 1);
                         parser.pos = saved_pos;
                     }
                 }
@@ -474,14 +518,10 @@ fn executeQuery(
                 if (current == .arr) {
                     const arr = current.arr;
                     for (indices) |idx| {
-                        const actual_idx: usize = if (idx < 0)
-                            if (@as(usize, @intCast(-idx)) > arr.len) continue else arr.len - @as(usize, @intCast(-idx))
-                        else
-                            @intCast(idx);
-
-                        if (actual_idx < arr.len) {
+                        // Overflow-safe negative-index resolution (QUAL-0024).
+                        if (resolveIndex(idx, arr.len)) |actual_idx| {
                             const saved_pos = parser.pos;
-                            try executeQuery(arena_alloc, result_alloc, root, arr[actual_idx], parser, results);
+                            try executeQuery(arena_alloc, result_alloc, root, arr[actual_idx], parser, results, depth + 1);
                             parser.pos = saved_pos;
                         }
                     }
@@ -494,7 +534,7 @@ fn executeQuery(
                         for (current.obj) |m| {
                             if (std.mem.eql(u8, m.k, name)) {
                                 const saved_pos = parser.pos;
-                                try executeQuery(arena_alloc, result_alloc, root, m.v, parser, results);
+                                try executeQuery(arena_alloc, result_alloc, root, m.v, parser, results, depth + 1);
                                 parser.pos = saved_pos;
                                 break;
                             }
@@ -505,14 +545,10 @@ fn executeQuery(
                     const arr = current.arr;
                     for (names) |name| {
                         if (std.fmt.parseInt(i64, name, 10)) |idx| {
-                            const actual_idx: usize = if (idx < 0)
-                                if (@as(usize, @intCast(-idx)) > arr.len) continue else arr.len - @as(usize, @intCast(-idx))
-                            else
-                                @intCast(idx);
-
-                            if (actual_idx < arr.len) {
+                            // Overflow-safe negative-index resolution (QUAL-0024).
+                            if (resolveIndex(idx, arr.len)) |actual_idx| {
                                 const saved_pos = parser.pos;
-                                try executeQuery(arena_alloc, result_alloc, root, arr[actual_idx], parser, results);
+                                try executeQuery(arena_alloc, result_alloc, root, arr[actual_idx], parser, results, depth + 1);
                                 parser.pos = saved_pos;
                             }
                         } else |_| {
@@ -525,6 +561,16 @@ fn executeQuery(
     }
 }
 
+/// Resolve a (possibly negative) array index to an in-bounds `usize`, or `null`
+/// when it falls outside `[0, len)`. Negative indices count from the end.
+/// Uses `i128` for the negation so `minInt(i64)` cannot overflow (QUAL-0024).
+fn resolveIndex(idx: i64, len: usize) ?usize {
+    const len_i: i128 = @intCast(len);
+    const resolved: i128 = if (idx < 0) len_i + @as(i128, idx) else @as(i128, idx);
+    if (resolved < 0 or resolved >= len_i) return null;
+    return @intCast(resolved);
+}
+
 /// Recursive descent - search all descendants
 fn recursiveDescend(
     arena_alloc: std.mem.Allocator,
@@ -534,7 +580,11 @@ fn recursiveDescend(
     target: Segment,
     parser: *PathParser,
     results: *std.ArrayList(Value),
+    depth: u32,
 ) PathError!void {
+    // Bound recursion over arbitrary instance depth (SEC-0011).
+    if (depth > max_query_depth) return error.MaxDepthExceeded;
+
     // Check current level
     switch (target.seg_type) {
         .child => {
@@ -542,7 +592,7 @@ fn recursiveDescend(
                 for (current.obj) |m| {
                     if (std.mem.eql(u8, m.k, target.name.?)) {
                         const saved_pos = parser.pos;
-                        try executeQuery(arena_alloc, result_alloc, root, m.v, parser, results);
+                        try executeQuery(arena_alloc, result_alloc, root, m.v, parser, results, depth + 1);
                         parser.pos = saved_pos;
                     }
                 }
@@ -552,13 +602,13 @@ fn recursiveDescend(
             if (current == .obj) {
                 for (current.obj) |m| {
                     const saved_pos = parser.pos;
-                    try executeQuery(arena_alloc, result_alloc, root, m.v, parser, results);
+                    try executeQuery(arena_alloc, result_alloc, root, m.v, parser, results, depth + 1);
                     parser.pos = saved_pos;
                 }
             } else if (current == .arr) {
                 for (current.arr) |item| {
                     const saved_pos = parser.pos;
-                    try executeQuery(arena_alloc, result_alloc, root, item, parser, results);
+                    try executeQuery(arena_alloc, result_alloc, root, item, parser, results, depth + 1);
                     parser.pos = saved_pos;
                 }
             }
@@ -569,17 +619,21 @@ fn recursiveDescend(
     // Recurse into children
     if (current == .obj) {
         for (current.obj) |m| {
-            try recursiveDescend(arena_alloc, result_alloc, root, m.v, target, parser, results);
+            try recursiveDescend(arena_alloc, result_alloc, root, m.v, target, parser, results, depth + 1);
         }
     } else if (current == .arr) {
         for (current.arr) |item| {
-            try recursiveDescend(arena_alloc, result_alloc, root, item, target, parser, results);
+            try recursiveDescend(arena_alloc, result_alloc, root, item, target, parser, results, depth + 1);
         }
     }
 }
 
-/// Evaluate a filter expression
-fn evaluateFilter(item: Value, expr: []const u8) bool {
+/// Evaluate a filter expression against `item`.
+///
+/// Returns whether `item` matches. A syntactically-malformed or unsupported
+/// filter returns `error.SyntaxError` rather than silently matching every
+/// element (QUAL-0028).
+fn evaluateFilter(item: Value, expr: []const u8) PathError!bool {
     // Simple filter parser for common patterns:
     // @.field == value
     // @.field != value
@@ -593,12 +647,12 @@ fn evaluateFilter(item: Value, expr: []const u8) bool {
     // Skip leading whitespace
     while (e.len > 0 and e[0] == ' ') e = e[1..];
 
-    // Must start with @
-    if (e.len == 0 or e[0] != '@') return true; // Unknown filter passes
+    // Must start with @ (malformed otherwise — do NOT match-all).
+    if (e.len == 0 or e[0] != '@') return error.SyntaxError;
     e = e[1..];
 
     // Must have .field
-    if (e.len == 0 or e[0] != '.') return true;
+    if (e.len == 0 or e[0] != '.') return error.SyntaxError;
     e = e[1..];
 
     // Read field name
@@ -607,6 +661,7 @@ fn evaluateFilter(item: Value, expr: []const u8) bool {
         field_end += 1;
     }
     const field_name = e[0..field_end];
+    if (field_name.len == 0) return error.SyntaxError;
     e = e[field_end..];
 
     // Skip whitespace
@@ -636,13 +691,18 @@ fn evaluateFilter(item: Value, expr: []const u8) bool {
         }
     }
 
-    if (op.len == 0) return true;
+    // No recognizable operator → malformed (e.g. `@.x ==` with no rhs, or
+    // a bare `@.x` existence test we do not support). Reject, don't match-all.
+    if (op.len == 0) return error.SyntaxError;
 
     // Skip whitespace
     while (e.len > 0 and e[0] == ' ') e = e[1..];
 
     // Get value to compare
     const compare_value = std.mem.trim(u8, e, " ");
+
+    // An operator with no right-hand operand is malformed (e.g. `@.x ==`).
+    if (compare_value.len == 0) return error.SyntaxError;
 
     // Get field value from item
     if (item != .obj) return false;
@@ -891,4 +951,156 @@ test "jsonpath union negative index" {
     try std.testing.expectEqual(@as(usize, 2), result.values.len);
     try std.testing.expectEqualStrings("1", result.values[0].num.lexeme);
     try std.testing.expectEqualStrings("5", result.values[1].num.lexeme);
+}
+
+// ---------------------------------------------------------------------------
+// Security / robustness regression tests (SEC-0011, SEC-0017, QUAL-0024/0028)
+// ---------------------------------------------------------------------------
+
+// Build a programmatically deeply-nested array Value: [[[...[]...]]] of `n` levels.
+// Uses an arena so the entire tree is freed in one shot; bypasses the strict
+// parser's depth cap so we can exercise the evaluator's own bound.
+fn buildDeepArray(arena: std.mem.Allocator, depth: usize) !Value {
+    var v: Value = .{ .arr = &.{} };
+    var i: usize = 0;
+    while (i < depth) : (i += 1) {
+        const items = try arena.alloc(Value, 1);
+        items[0] = v;
+        v = .{ .arr = items };
+    }
+    return v;
+}
+
+test "jsonpath recursive descent depth bound (SEC-0011)" {
+    const allocator = std.testing.allocator;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    // Far deeper than max_query_depth; a recursive `$..x` must not overflow
+    // the native stack — it must return a defined error instead.
+    const deep = try buildDeepArray(arena.allocator(), 100_000);
+
+    try std.testing.expectError(error.MaxDepthExceeded, query(allocator, deep, "$..foo"));
+}
+
+test "jsonpath nested wildcard query depth bound (SEC-0011)" {
+    const allocator = std.testing.allocator;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const deep = try buildDeepArray(arena.allocator(), 100_000);
+
+    // A recursive-descent wildcard (`$..[*]`) walks the whole instance tree;
+    // it must also be bounded rather than overflowing the native stack.
+    try std.testing.expectError(error.MaxDepthExceeded, query(allocator, deep, "$..[*]"));
+}
+
+test "jsonpath slice huge step does not panic (SEC-0017)" {
+    const allocator = std.testing.allocator;
+
+    const input = "[10,20,30,40,50]";
+    var err = json.ParseError.init();
+    var doc = try json.parse(allocator, input, .{}, &err);
+    defer doc.deinit();
+
+    // step == maxInt(i64); `i += step` would overflow i64. Must terminate.
+    var result = try query(allocator, doc.root, "$[1::9223372036854775807]");
+    defer result.deinit();
+
+    // start=1, end=len, single element matched, then advance saturates/terminates.
+    try std.testing.expectEqual(@as(usize, 1), result.values.len);
+    try std.testing.expectEqualStrings("20", result.values[0].num.lexeme);
+}
+
+test "jsonpath negative index minInt does not panic (QUAL-0024)" {
+    const allocator = std.testing.allocator;
+
+    const input = "[1,2,3,4,5]";
+    var err = json.ParseError.init();
+    var doc = try json.parse(allocator, input, .{}, &err);
+    defer doc.deinit();
+
+    // -minInt(i64) overflows on negation; out-of-range negative index → no match.
+    var result = try query(allocator, doc.root, "$[-9223372036854775808]");
+    defer result.deinit();
+
+    try std.testing.expectEqual(@as(usize, 0), result.values.len);
+}
+
+test "jsonpath union negative index minInt does not panic (QUAL-0024)" {
+    const allocator = std.testing.allocator;
+
+    const input = "[1,2,3,4,5]";
+    var err = json.ParseError.init();
+    var doc = try json.parse(allocator, input, .{}, &err);
+    defer doc.deinit();
+
+    // minInt in a union index list: skip it, keep the valid one.
+    var result = try query(allocator, doc.root, "$[0,-9223372036854775808]");
+    defer result.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), result.values.len);
+    try std.testing.expectEqualStrings("1", result.values[0].num.lexeme);
+}
+
+test "jsonpath malformed filter does not match everything (QUAL-0028)" {
+    const allocator = std.testing.allocator;
+
+    const input =
+        \\[{"x":1},{"x":2},{"x":3}]
+    ;
+    var err = json.ParseError.init();
+    var doc = try json.parse(allocator, input, .{}, &err);
+    defer doc.deinit();
+
+    // A syntactically-broken filter must NOT match every element.
+    try std.testing.expectError(error.SyntaxError, query(allocator, doc.root, "$[?(@.x ==)]"));
+}
+
+test "jsonpath unknown filter does not match everything (QUAL-0028)" {
+    const allocator = std.testing.allocator;
+
+    const input =
+        \\[{"x":1},{"x":2},{"x":3}]
+    ;
+    var err = json.ParseError.init();
+    var doc = try json.parse(allocator, input, .{}, &err);
+    defer doc.deinit();
+
+    // Garbage that is not even an @.field comparison must not pass all elements.
+    try std.testing.expectError(error.SyntaxError, query(allocator, doc.root, "$[?(garbage)]"));
+}
+
+test "jsonpath negative slice step reverses (QUAL-0028)" {
+    const allocator = std.testing.allocator;
+
+    const input = "[0,1,2,3,4]";
+    var err = json.ParseError.init();
+    var doc = try json.parse(allocator, input, .{}, &err);
+    defer doc.deinit();
+
+    // `$[::-1]` must reverse (RFC 9535), never silently return empty.
+    var result = try query(allocator, doc.root, "$[::-1]");
+    defer result.deinit();
+
+    try std.testing.expectEqual(@as(usize, 5), result.values.len);
+    try std.testing.expectEqualStrings("4", result.values[0].num.lexeme);
+    try std.testing.expectEqualStrings("3", result.values[1].num.lexeme);
+    try std.testing.expectEqualStrings("2", result.values[2].num.lexeme);
+    try std.testing.expectEqualStrings("1", result.values[3].num.lexeme);
+    try std.testing.expectEqualStrings("0", result.values[4].num.lexeme);
+}
+
+test "jsonpath zero slice step errors (QUAL-0028)" {
+    const allocator = std.testing.allocator;
+
+    const input = "[0,1,2,3,4]";
+    var err = json.ParseError.init();
+    var doc = try json.parse(allocator, input, .{}, &err);
+    defer doc.deinit();
+
+    // `$[::0]` is an error, not an infinite loop or silent empty.
+    try std.testing.expectError(error.SyntaxError, query(allocator, doc.root, "$[::0]"));
 }

@@ -451,7 +451,15 @@ fn bigIntMod(dividend: []const u8, divisor: []const u8) bool {
 - **Severity:** Low
 - **File:** src/jsonpath.zig:366 (`executeQuery`), src/jsonpath.zig:529 (`recursiveDescend`)
 - **Category:** dos
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** A `depth: u32` argument is now threaded through both
+  `executeQuery` and `recursiveDescend` and checked against the new named
+  constant `max_query_depth` (256, mirroring the parser's default `max_depth`),
+  returning the new `error.MaxDepthExceeded` once exceeded. Every recursive call
+  site passes `depth + 1`. Tests "jsonpath recursive descent depth bound
+  (SEC-0011)" (a programmatically-built 100 000-deep array queried with `$..foo`)
+  and "jsonpath nested wildcard query depth bound (SEC-0011)" (`$..[*]` over the
+  same tree) assert `error.MaxDepthExceeded` instead of a stack-overflow crash.
 - **Evidence:**
 
 ```zig
@@ -694,7 +702,14 @@ never-written `LineResult.success` fields.
 - **Severity:** Medium
 - **File:** src/jsonpath.zig:445 (`executeQuery` `.slice` branch)
 - **Category:** dos (OWASP A04 Insecure Design; CWE-190 Integer Overflow)
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** The `.slice` branch no longer advances with the wrapping
+  `i += step` continue-expression. Both the positive-step and the new
+  negative-step loops advance with `i = std.math.add(i64, i, step) catch break;`,
+  so `1 + maxInt(i64)` (or any overflowing step) terminates the loop cleanly
+  instead of panicking. Test "jsonpath slice huge step does not panic (SEC-0017)"
+  runs `$[1::9223372036854775807]` over a 5-element array and asserts the single
+  matched element (`20`) is returned without a crash.
 - **Evidence:**
 
 ```zig

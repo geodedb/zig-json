@@ -540,7 +540,16 @@ Read-only analysis; no product code modified.
 - **Severity:** Medium
 - **File:** src/jsonpath.zig:477-478 (single-index path similar at :507)
 - **Category:** reliability
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** A new `resolveIndex(idx: i64, len: usize) ?usize` helper resolves
+  a (possibly negative) index to an in-bounds `usize` or `null`, performing the
+  negation in `i128` so `-minInt(i64)` cannot overflow; out-of-range indices
+  return `null` (no match). The single-index `.index` branch and both union
+  index-resolution sites now route through it, replacing the panicking
+  `@intCast(-idx)` arithmetic. Tests "jsonpath negative index minInt does not
+  panic (QUAL-0024)" (`$[-9223372036854775808]` → empty) and "jsonpath union
+  negative index minInt does not panic (QUAL-0024)" (`$[0,-9223372036854775808]`
+  → keeps the valid `0` index) assert no panic.
 - **Evidence:**
 
   ```zig
@@ -607,7 +616,23 @@ Read-only analysis; no product code modified.
 - **Severity:** Low
 - **File:** src/jsonpath.zig:597/:601/:639 (filter), :443-450 (slice step)
 - **Category:** correctness
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** `evaluateFilter` now returns `PathError!bool` and yields
+  `error.SyntaxError` for every malformed/unsupported filter (missing `@`,
+  missing `.field`, empty field, no recognized operator, or an operator with no
+  right-hand operand) instead of `return true` — so a broken filter never
+  matches all elements; the `.filter` branch propagates the error with `try`.
+  Slice stepping now handles **negative steps by reversing** (RFC 9535): the
+  `.slice` branch has a dedicated `step < 0` loop with reverse defaults
+  (`start = len-1`, exclusive `end = -1`) and overflow-safe advance. **Zero step
+  is rejected** as `error.SyntaxError` both at parse time (`parseSlice`) and
+  defensively in the evaluator. Tests: "jsonpath malformed filter does not match
+  everything (QUAL-0028)" (`$[?(@.x ==)]` → `error.SyntaxError`), "jsonpath
+  unknown filter ... (QUAL-0028)" (`$[?(garbage)]` → `error.SyntaxError`),
+  "jsonpath negative slice step reverses (QUAL-0028)" (`$[::-1]` reverses
+  `[0..4]` → `[4,3,2,1,0]`), and "jsonpath zero slice step errors (QUAL-0028)"
+  (`$[::0]` → `error.SyntaxError`). No prior test asserted the old silent-empty
+  negative-step behavior, so none needed updating.
 - **Evidence:** `evaluateFilter` returns `true` for unparseable expressions (`if (op.len == 0) return true;`); slice handling only implements `if (step > 0)`.
 - **Why it matters:** `[?(garbage)]` matches all array items instead of erroring, and `$[::-1]`-style reverse slices return nothing — silently-wrong query results with no diagnostic.
 - **Fix:** Return `error.SyntaxError`/`error.InvalidPath` for unparseable filters; implement negative-step iteration or explicitly reject non-positive steps.
