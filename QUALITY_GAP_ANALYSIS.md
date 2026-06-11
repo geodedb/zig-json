@@ -165,7 +165,8 @@ Read-only analysis; no product code modified.
 - **Severity:** High
 - **File:** src/encode.zig:1118-1119 (int), src/encode.zig:1148-1149 (float)
 - **Category:** reliability
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** Both `toValueInternal` number paths now format with `std.fmt.allocPrint`, which allocates the exact length, so wide integers (`u128` = 39 digits, `u256` = 78) and large-magnitude floats (`1e308` ≈ 309 chars) can no longer overflow a fixed buffer; the `catch unreachable` is gone (OOM now propagates as `error.OutOfMemory`). New tests round-trip `@as(u128, maxInt(u128))` and `@as(f64, 1e308)` without panic.
 - **Evidence:**
 
   ```zig
@@ -405,7 +406,8 @@ Read-only analysis; no product code modified.
 - **Severity:** Medium
 - **File:** src/encode.zig:482-485
 - **Category:** correctness
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** `encodeFmtFormatter` no longer swallows the formatter's write error. When `options.allocator` is supplied it formats into a growable `std.Io.Writer.Allocating`, so output of any length is preserved (the escaping moved to a shared `escapeFmtOutput`); without an allocator it keeps the 4096-byte fast path but `try`s the format call, so an overflow now propagates as `error.WriteFailed` instead of silently truncating. New test encodes a formatter emitting 10000 bytes and asserts the full string is preserved.
 - **Evidence:**
 
   ```zig
@@ -424,7 +426,8 @@ Read-only analysis; no product code modified.
 - **Severity:** Medium
 - **File:** src/encode.zig:668 (declaration at src/encode.zig:521)
 - **Category:** maintainability
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** The non-exhaustive-enum branch in `encodeEnum` now calls `encodeInt(writer, @intFromEnum(value), false)`, matching the 3-parameter signature. New tests encode a non-exhaustive `enum(u8){ a, b, _ }` with both an unnamed tag (`@enumFromInt(200)` → `200`) and a named tag (`.a` → `"a"`), instantiating and exercising the previously-dead branch so the arity is verified at compile time.
 - **Evidence:**
 
   ```zig

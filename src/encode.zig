@@ -115,6 +115,12 @@ pub const EncodeOptions = struct {
     use_fmt_formatter: bool = false,
 };
 
+/// Maximum structural nesting depth when serializing a value tree.
+/// A hand-built or otherwise uncapped `Value` that is deeper than this would
+/// overflow the native stack during the recursive walk; instead we return
+/// `error.DepthLimit` (SEC-0021). Matches the parser/CBOR `max_depth` (256).
+pub const max_serialize_depth: usize = 256;
+
 /// Default options for minified output
 pub const minified: EncodeOptions = .{};
 
@@ -208,6 +214,10 @@ fn getFieldConfig(comptime T: type, comptime field_name: []const u8) FieldConfig
 }
 
 fn encodeValue(writer: anytype, value: anytype, options: EncodeOptions, depth: usize) !void {
+    // Bound structural recursion so a maliciously deep value cannot overflow the
+    // native stack (SEC-0021).
+    if (depth > max_serialize_depth) return error.DepthLimit;
+
     const T = @TypeOf(value);
     const info = @typeInfo(T);
 
@@ -436,35 +446,36 @@ fn encodeStringContents(writer: anytype, s: []const u8, options: EncodeOptions) 
         } else if (c == '/' and options.escape_slash) {
             try writer.writeAll("\\/");
             i += 1;
-        } else if (c >= 0x80 and options.escape_non_ascii) {
-            // UTF-8 multi-byte: decode and emit \uXXXX
-            const len = std.unicode.utf8ByteSequenceLength(c) catch {
-                // Invalid UTF-8, emit replacement char
-                try writer.writeAll("\\uFFFD");
-                i += 1;
-                continue;
-            };
-            if (i + len > s.len) {
-                try writer.writeAll("\\uFFFD");
-                i += 1;
-                continue;
-            }
-            const cp = std.unicode.utf8Decode(s[i..][0..len]) catch {
-                try writer.writeAll("\\uFFFD");
-                i += 1;
-                continue;
-            };
+        } else if (c >= 0x80) {
+            // UTF-8 multi-byte: decode with a validating decoder so U+2028/U+2029
+            // are detected and malformed input never yields a malformed escape
+            // (SEC-0020).
+            const decoded = decodeScalar(s[i..]);
+            const cp = decoded.cp;
+            const consumed = decoded.len;
 
-            if (cp <= 0xFFFF) {
+            if (cp == 0x2028 or cp == 0x2029) {
+                // Always escape JS line/paragraph separators (SEC-0020).
                 try writer.print("\\u{X:0>4}", .{cp});
+                i += consumed;
+            } else if (!decoded.valid) {
+                try writer.writeAll("\\uFFFD");
+                i += consumed;
+            } else if (options.escape_non_ascii) {
+                if (cp <= 0xFFFF) {
+                    try writer.print("\\u{X:0>4}", .{cp});
+                } else {
+                    // Surrogate pair for characters > U+FFFF
+                    const adj = cp - 0x10000;
+                    const high: u16 = @intCast(0xD800 + (adj >> 10));
+                    const low: u16 = @intCast(0xDC00 + (adj & 0x3FF));
+                    try writer.print("\\u{X:0>4}\\u{X:0>4}", .{ high, low });
+                }
+                i += consumed;
             } else {
-                // Surrogate pair for characters > U+FFFF
-                const adj = cp - 0x10000;
-                const high: u16 = @intCast(0xD800 + (adj >> 10));
-                const low: u16 = @intCast(0xDC00 + (adj & 0x3FF));
-                try writer.print("\\u{X:0>4}\\u{X:0>4}", .{ high, low });
+                try writer.writeAll(s[i..][0..consumed]);
+                i += consumed;
             }
-            i += len;
         } else {
             // Regular character, output as-is
             try writer.writeByte(c);
@@ -478,13 +489,30 @@ fn encodeFmtFormatter(writer: anytype, value: anytype, options: EncodeOptions) !
     // Write opening quote
     try writer.writeByte('"');
 
-    // Use a buffer to capture format output, then escape it
-    var buf: [4096]u8 = undefined;
-    var fmt_writer: std.Io.Writer = .fixed(&buf);
-    value.format(&fmt_writer) catch {};
-    const formatted = fmt_writer.buffered();
+    // Capture format output, then escape it. Previously this used a fixed
+    // [4096]u8 buffer and swallowed the overflow error, silently TRUNCATING any
+    // longer formatter output (QUAL-0017). Grow the buffer dynamically when an
+    // allocator is available; otherwise propagate the error rather than truncate.
+    if (options.allocator) |alloc| {
+        var aw: std.Io.Writer.Allocating = .init(alloc);
+        defer aw.deinit();
+        try value.format(&aw.writer);
+        try escapeFmtOutput(writer, aw.written(), options);
+    } else {
+        // No allocator: use a fixed buffer but PROPAGATE overflow as an error
+        // (never silently truncate). 4096 covers typical formatter output.
+        var buf: [4096]u8 = undefined;
+        var fmt_writer: std.Io.Writer = .fixed(&buf);
+        try value.format(&fmt_writer);
+        try escapeFmtOutput(writer, fmt_writer.buffered(), options);
+    }
 
-    // Escape and write the formatted output
+    // Write closing quote
+    try writer.writeByte('"');
+}
+
+/// Escape formatter output bytes and write them to the JSON writer.
+fn escapeFmtOutput(writer: anytype, formatted: []const u8, options: EncodeOptions) !void {
     for (formatted) |c| {
         switch (c) {
             '"' => try writer.writeAll("\\\""),
@@ -513,9 +541,6 @@ fn encodeFmtFormatter(writer: anytype, value: anytype, options: EncodeOptions) !
             },
         }
     }
-
-    // Write closing quote
-    try writer.writeByte('"');
 }
 
 fn encodeInt(writer: anytype, value: anytype, stringify: bool) !void {
@@ -605,37 +630,36 @@ fn encodeString(writer: anytype, s: []const u8, options: EncodeOptions) !void {
             try writer.writeByte(hex[(c >> 4) & 0xF]);
             try writer.writeByte(hex[c & 0xF]);
             i += 1;
-        } else if (c >= 0x80 and options.escape_non_ascii) {
-            // Non-ASCII: escape as \uXXXX
-            const seq_len = unicode.utf8SeqLen(c) catch {
-                try writer.writeByte(c);
-                i += 1;
-                continue;
-            };
+        } else if (c >= 0x80) {
+            // Multi-byte UTF-8: decode with a validating decoder so U+2028/U+2029
+            // are detected and malformed input never yields a malformed escape
+            // (SEC-0020).
+            const decoded = decodeScalar(s[i..]);
+            const cp = decoded.cp;
+            const consumed = decoded.len;
 
-            if (i + seq_len > s.len) {
-                try writer.writeByte(c);
-                i += 1;
-                continue;
-            }
-
-            const seq = s[i..][0..seq_len];
-            const cp = unicode.decodeUtf8(seq) catch {
-                try writer.writeByte(c);
-                i += 1;
-                continue;
-            };
-
-            if (cp <= 0xFFFF) {
+            if (cp == 0x2028 or cp == 0x2029) {
+                // Always escape JS line/paragraph separators (SEC-0020).
                 try emitUnicodeEscape(writer, @intCast(cp));
+                i += consumed;
+            } else if (!decoded.valid) {
+                try emitUnicodeEscape(writer, 0xFFFD);
+                i += consumed;
+            } else if (options.escape_non_ascii) {
+                if (cp <= 0xFFFF) {
+                    try emitUnicodeEscape(writer, @intCast(cp));
+                } else {
+                    // Surrogate pair for characters > U+FFFF
+                    const hi: u16 = @intCast(((cp - 0x10000) >> 10) + 0xD800);
+                    const lo: u16 = @intCast(((cp - 0x10000) & 0x3FF) + 0xDC00);
+                    try emitUnicodeEscape(writer, hi);
+                    try emitUnicodeEscape(writer, lo);
+                }
+                i += consumed;
             } else {
-                // Surrogate pair for characters > U+FFFF
-                const hi: u16 = @intCast(((cp - 0x10000) >> 10) + 0xD800);
-                const lo: u16 = @intCast(((cp - 0x10000) & 0x3FF) + 0xDC00);
-                try emitUnicodeEscape(writer, hi);
-                try emitUnicodeEscape(writer, lo);
+                try writer.writeAll(s[i..][0..consumed]);
+                i += consumed;
             }
-            i += seq_len;
         } else {
             try writer.writeByte(c);
             i += 1;
@@ -643,6 +667,21 @@ fn encodeString(writer: anytype, s: []const u8, options: EncodeOptions) !void {
     }
 
     try writer.writeByte('"');
+}
+
+/// Result of decoding one scalar from a UTF-8 byte slice on the escape path.
+const ScalarDecode = struct { cp: u21, len: usize, valid: bool };
+
+/// Decode the leading UTF-8 scalar from `s` using the validating decoder.
+/// On any malformed lead/length/sequence, reports `valid = false` and advances
+/// past exactly one byte so the caller makes forward progress without UB.
+fn decodeScalar(s: []const u8) ScalarDecode {
+    const seq_len = unicode.utf8SeqLen(s[0]) catch return .{ .cp = 0xFFFD, .len = 1, .valid = false };
+    if (seq_len > s.len) return .{ .cp = 0xFFFD, .len = 1, .valid = false };
+    const seq = s[0..seq_len];
+    if (!unicode.isValidUtf8Seq(seq)) return .{ .cp = 0xFFFD, .len = 1, .valid = false };
+    const cp = unicode.decodeUtf8(seq) catch return .{ .cp = 0xFFFD, .len = 1, .valid = false };
+    return .{ .cp = cp, .len = seq_len, .valid = true };
 }
 
 fn emitUnicodeEscape(writer: anytype, cp: u16) !void {
@@ -665,7 +704,7 @@ fn encodeEnum(writer: anytype, value: anytype) !void {
         if (std.enums.tagName(T, value)) |name| {
             try encodeString(writer, name, .{});
         } else {
-            try encodeInt(writer, @intFromEnum(value));
+            try encodeInt(writer, @intFromEnum(value), false);
         }
     }
 }
@@ -1020,6 +1059,10 @@ fn encodeArray(writer: anytype, arr: anytype, options: EncodeOptions, depth: usi
 }
 
 fn encodeJsonValue(writer: anytype, v: Value, options: EncodeOptions, depth: usize) !void {
+    // Bound structural recursion so a maliciously deep value cannot overflow the
+    // native stack (SEC-0021).
+    if (depth > max_serialize_depth) return error.DepthLimit;
+
     switch (v) {
         .null => try writer.writeAll("null"),
         .bool => |b| try writer.writeAll(if (b) "true" else "false"),
@@ -1114,10 +1157,10 @@ fn toValueInternal(allocator: std.mem.Allocator, value: anytype, options: Encode
         .bool => return .{ .bool = value },
 
         .int, .comptime_int => {
-            // Format integer as string lexeme
-            var buf: [32]u8 = undefined;
-            const lexeme_slice = std.fmt.bufPrint(&buf, "{d}", .{value}) catch unreachable;
-            const lexeme = try allocator.dupe(u8, lexeme_slice);
+            // Format integer as string lexeme. Allocate the exact size so wide
+            // integers (e.g. u128 = 39 digits, u256 = 78) never overflow a fixed
+            // buffer; the old [32]u8 + `catch unreachable` panicked (QUAL-0006).
+            const lexeme = try std.fmt.allocPrint(allocator, "{d}", .{value});
             const digits = try normalizeDigits(allocator, lexeme);
             return .{ .num = .{
                 .lexeme = lexeme,
@@ -1145,9 +1188,10 @@ fn toValueInternal(allocator: std.mem.Allocator, value: anytype, options: Encode
                 }
                 return .null;
             }
-            var buf: [32]u8 = undefined;
-            const lexeme_slice = std.fmt.bufPrint(&buf, "{d}", .{value}) catch unreachable;
-            const lexeme = try allocator.dupe(u8, lexeme_slice);
+            // Allocate the exact size; a large-magnitude f64 such as 1e308
+            // formats with {d} to ~309 chars, overflowing the old [32]u8 buffer
+            // and panicking via `catch unreachable` (QUAL-0006).
+            const lexeme = try std.fmt.allocPrint(allocator, "{d}", .{value});
             const num = try number_mod.parseNumber(lexeme, allocator);
             return .{ .num = .{
                 .lexeme = lexeme,
@@ -2166,4 +2210,103 @@ test "encode fmt.Formatter with struct containing formatter" {
 
     try std.testing.expect(std.mem.indexOf(u8, result, "\"name\":\"red\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, result, "\"color\":\"#FF0000\"") != null);
+}
+
+// ============================================================================
+// Regression tests for cycle-1 findings (QUAL-0006/0017/0018, SEC-0021)
+// ============================================================================
+
+test "toValue u128 max does not panic (QUAL-0006)" {
+    // u128 max is 39 digits, exceeding the old fixed 32-byte buffer that used
+    // `catch unreachable` -> reachable panic. Must succeed and round-trip.
+    const big: u128 = std.math.maxInt(u128);
+    const v = try toValue(std.testing.allocator, big, .{});
+    defer freeValue(std.testing.allocator, v);
+    try std.testing.expect(v == .num);
+    try std.testing.expectEqualStrings("340282366920938463463374607431768211455", v.num.lexeme);
+}
+
+test "toValue large float does not panic (QUAL-0006)" {
+    // 1e308 formats with {d} to ~309 chars, far over the old 32-byte buffer.
+    const big: f64 = 1e308;
+    const v = try toValue(std.testing.allocator, big, .{});
+    defer freeValue(std.testing.allocator, v);
+    try std.testing.expect(v == .num);
+    // Lexeme should be the full decimal expansion, not truncated.
+    try std.testing.expect(v.num.lexeme.len > 100);
+}
+
+test "encodeFmtFormatter does not truncate >4096 byte output (QUAL-0017)" {
+    // A formatter that emits well over 4096 bytes must not be silently truncated.
+    const Big = struct {
+        n: usize,
+        pub fn format(self: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            for (0..self.n) |_| try writer.writeByte('a');
+        }
+    };
+    const n: usize = 10000;
+    const result = try encode(std.testing.allocator, Big{ .n = n }, .{
+        .use_fmt_formatter = true,
+        .allocator = std.testing.allocator,
+    });
+    defer std.testing.allocator.free(result);
+    // Quoted string of n 'a's => length n + 2 (the two quotes), with no escapes.
+    try std.testing.expectEqual(n + 2, result.len);
+    try std.testing.expectEqual(@as(u8, '"'), result[0]);
+    try std.testing.expectEqual(@as(u8, '"'), result[result.len - 1]);
+}
+
+test "encode non-exhaustive enum with unnamed tag (QUAL-0018)" {
+    // The non-exhaustive enum branch calls encodeInt; it must compile and emit
+    // the integer for a tag value not in the name set.
+    const E = enum(u8) { a = 1, b = 2, _ };
+    const v: E = @enumFromInt(200);
+    const result = try encode(std.testing.allocator, v, .{});
+    defer std.testing.allocator.free(result);
+    try std.testing.expectEqualStrings("200", result);
+}
+
+test "encode non-exhaustive enum with named tag (QUAL-0018)" {
+    const E = enum(u8) { a = 1, b = 2, _ };
+    const v: E = .a;
+    const result = try encode(std.testing.allocator, v, .{});
+    defer std.testing.allocator.free(result);
+    try std.testing.expectEqualStrings("\"a\"", result);
+}
+
+test "encode escapes U+2028 and U+2029 in strings (SEC-0020)" {
+    const result = try encode(std.testing.allocator, "a\u{2028}b\u{2029}c", .{});
+    defer std.testing.allocator.free(result);
+    try std.testing.expectEqualStrings("\"a\\u2028b\\u2029c\"", result);
+}
+
+test "encode keeps ordinary non-ascii raw by default (SEC-0020)" {
+    const result = try encode(std.testing.allocator, "caf\u{00E9}", .{});
+    defer std.testing.allocator.free(result);
+    try std.testing.expectEqualStrings("\"caf\xC3\xA9\"", result);
+}
+
+test "encode invalid utf8 on escape path emits replacement (SEC-0020)" {
+    // Truncated 3-byte lead under escape_non_ascii must not emit raw bytes.
+    const result = try encode(std.testing.allocator, "\xE2\x80", .{ .escape_non_ascii = true });
+    defer std.testing.allocator.free(result);
+    try std.testing.expectEqualStrings("\"\\uFFFD\\uFFFD\"", result);
+}
+
+test "encodeJsonValue depth-bounds a maliciously deep value (SEC-0021)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Build a deeply-nested array: [[[ ... ]]] one level past the bound.
+    var node: Value = .null;
+    const depth = max_serialize_depth + 5;
+    for (0..depth) |_| {
+        const arr = try a.alloc(Value, 1);
+        arr[0] = node;
+        node = .{ .arr = arr };
+    }
+
+    const result = encode(std.testing.allocator, node, .{});
+    try std.testing.expectError(error.DepthLimit, result);
 }

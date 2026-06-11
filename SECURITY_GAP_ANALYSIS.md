@@ -841,7 +841,8 @@ those same descendant subtrees again as separate entries.
 - **Severity:** Low
 - **File:** src/emitter.zig:259/288 (`emitString`), src/emitter.zig:273 (`decodeUtf8`), src/encode.zig:639 (encoder string path)
 - **Category:** injection / output-encoding (OWASP A03 Injection-adjacent; CWE-79 / CWE-116 Improper Encoding)
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** Every string-emit path (`emitter.emitString`, the streaming `Encoder.writeStringValue`, and `encode.encodeString` / `encodeStringContents`) now decodes each multi-byte sequence through a shared validating `decodeScalar` helper that reuses `unicode.isValidUtf8Seq` (which rejects surrogates, overlongs, and `> 0x10FFFF`). U+2028 and U+2029 are now **always** escaped to `` / `` regardless of `escape_non_ascii` (closing the JS string-literal / JSONP breakout), and malformed sequences now emit a `�` replacement escape instead of raw lead bytes or a malformed surrogate escape. Ordinary valid non-ASCII still passes through raw by default (no normal-JSON regression). New tests cover U+2028/2029 escaping (stringify, streaming encoder, encode) and invalid-UTF-8 replacement on the escape path.
 - **Evidence:**
 
 ```zig
@@ -877,8 +878,9 @@ control-character injection). However U+2028 / U+2029 are `>= 0x80` and, unless
 - **Severity:** Medium
 - **File:** src/emitter.zig:329 (`emitValue`), src/encode.zig:1022 (`encodeJsonValue`), src/unmarshal.zig:735 (`cloneValue`), src/unmarshal.zig:706 (`freeClonedValue`)
 - **Category:** dos (OWASP A04 Insecure Design; CWE-674 Uncontrolled Recursion)
-- **Status:** Open (unmarshal clone/free walkers closed cycle 1)
-- **Resolution (unmarshal only):** `cloneValue`/`freeClonedValue` now thread a structural `depth` bounded by a new `max_value_depth` constant (256, matching the parser/CBOR `max_depth`). `cloneValueDepth` returns `error.DepthLimit` past the bound (with leak-safe partial-clone cleanup); `freeClonedValueDepth` caps recursion to avoid native-stack overflow. The serialization walkers (`emitValue`, `encodeJsonValue`) remain Open.
+- **Status:** Closed (cycle 1)
+- **Resolution (unmarshal):** `cloneValue`/`freeClonedValue` thread a structural `depth` bounded by a new `max_value_depth` constant (256, matching the parser/CBOR `max_depth`). `cloneValueDepth` returns `error.DepthLimit` past the bound (with leak-safe partial-clone cleanup); `freeClonedValueDepth` caps recursion to avoid native-stack overflow.
+- **Resolution (serialization):** The serialization walkers now thread a `depth` counter bounded by a new `max_serialize_depth` constant (256) declared in each of `src/emitter.zig` and `src/encode.zig`. `emitValue`, `encodeValue`, and `encodeJsonValue` return `error.DepthLimit` once depth exceeds the bound, so `stringify` / `debugJson` / `encode` of a programmatically built ~261-deep array now error instead of overflowing the native stack. New tests build an over-bound array via an arena and assert `error.DepthLimit` from `stringify`, `debugJson`, and `encode`, plus a within-bound tree still serializes.
 - **Evidence:**
 
 ```zig

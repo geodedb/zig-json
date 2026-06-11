@@ -210,7 +210,8 @@ Reviewed: `src/parser.zig`, `src/tokenizer.zig`, `src/number.zig`, `src/simd.zig
 - **Severity:** P2
 - **File:** src/emitter.zig:314-319 (`stringify`), 378-451 (`emitString`)
 - **Category:** allocation
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** `stringify` and `debugJson` now seed the output buffer with `ensureTotalCapacity` from a bounded structural size estimate (`estimateSize`, depth-capped so the estimate pass itself cannot overflow), eliminating the log2(N) doubling reallocations from empty. In `emitString`, runs of ordinary characters (no escape needed) are now scanned and `appendSlice`d in one bulk copy instead of one `append` per byte. Behavior is unchanged (a new test stringifies a 5000-byte ASCII string and verifies byte-exact output); the existing emitter tests stay green.
 - **Evidence:**
 
   ```zig
