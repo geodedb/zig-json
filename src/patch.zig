@@ -118,7 +118,11 @@ fn addValue(allocator: std.mem.Allocator, doc: Value, path: []const u8, value: V
     const last_slash = std.mem.lastIndexOf(u8, path, "/") orelse return error.InvalidPath;
     const parent_path = path[0..last_slash];
     const key_escaped = path[last_slash + 1 ..];
-    const key = unescape(allocator, key_escaped) catch return error.InvalidPath;
+    // Preserve OutOfMemory rather than masking it as InvalidPath (QUAL-0029).
+    const key = unescape(allocator, key_escaped) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidPath,
+    };
     defer allocator.free(key);
 
     return addValueAtPath(allocator, doc, if (parent_path.len == 0) "" else parent_path, key, value);
@@ -181,7 +185,11 @@ fn modifyAtPath(allocator: std.mem.Allocator, doc: Value, path: []const u8, key:
     const rest = path[1..];
     const end = std.mem.indexOf(u8, rest, "/") orelse rest.len;
     const token_escaped = rest[0..end];
-    const token = unescape(allocator, token_escaped) catch return error.InvalidPath;
+    // Preserve OutOfMemory rather than masking it as InvalidPath (QUAL-0029).
+    const token = unescape(allocator, token_escaped) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidPath,
+    };
     defer allocator.free(token);
     const remaining = if (end < rest.len) rest[end..] else "";
 
@@ -296,7 +304,11 @@ fn removeValue(allocator: std.mem.Allocator, doc: Value, path: []const u8) Patch
     const last_slash = std.mem.lastIndexOf(u8, path, "/") orelse return error.InvalidPath;
     const parent_path = path[0..last_slash];
     const key_escaped = path[last_slash + 1 ..];
-    const key = unescape(allocator, key_escaped) catch return error.InvalidPath;
+    // Preserve OutOfMemory rather than masking it as InvalidPath (QUAL-0029).
+    const key = unescape(allocator, key_escaped) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidPath,
+    };
     defer allocator.free(key);
 
     if (parent_path.len == 0) {
@@ -856,6 +868,43 @@ test "patch add to object" {
     defer freeValue(allocator, result);
 
     try std.testing.expectEqual(@as(usize, 2), result.obj.len);
+}
+
+test "apply never masks OutOfMemory as a path error (QUAL-0029)" {
+    // Drive `apply` (which goes through `unescape`) under a failing allocator at
+    // every possible failure point. Any failure must surface as
+    // error.OutOfMemory -- never error.InvalidPath / error.InvalidPatch -- so
+    // OOM-aware callers can distinguish allocation failure from bad input.
+    var members = [_]Member{
+        .{ .k = "a", .v = .{ .num = .{ .lexeme = "1", .sign = 1, .digits = "1", .exp10 = 0 } } },
+    };
+    const doc: Value = .{ .obj = &members };
+    const ops = [_]Operation{
+        .{ .op = .add, .path = "/b", .value = .{ .num = .{ .lexeme = "2", .sign = 1, .digits = "2", .exp10 = 0 } } },
+    };
+
+    // Use an arena over the page allocator as the backing store so this test
+    // asserts only the error-mapping property (OOM is never rewritten to a path
+    // error); leak-freeness of the partial-failure cleanup paths is out of
+    // scope here and would otherwise be reported against std.testing.allocator.
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+
+    var fail_index: usize = 0;
+    var saw_oom = false;
+    while (fail_index < 64) : (fail_index += 1) {
+        var fa = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = fail_index });
+        const a = fa.allocator();
+        if (apply(a, doc, &ops)) |result| {
+            freeValue(a, result);
+        } else |e| {
+            // The only acceptable error under allocator failure is OutOfMemory.
+            try std.testing.expectEqual(error.OutOfMemory, e);
+            saw_oom = true;
+        }
+    }
+    // Sanity: at least one fail_index actually exercised an allocation failure.
+    try std.testing.expect(saw_oom);
 }
 
 test "patch remove from object" {

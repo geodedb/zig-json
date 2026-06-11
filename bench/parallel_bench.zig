@@ -6,6 +6,32 @@ const parallel = @import("parallel");
 const WARMUP_RUNS = 3;
 const BENCH_RUNS = 5;
 
+/// Minimal monotonic timer.
+///
+/// `std.time.Timer` was removed from the public `std` surface in Zig 0.16, so
+/// this benchmark provides a tiny drop-in shim with the same `start()`/`read()`
+/// API, backed by the monotonic system clock (QUAL-0033 / NEW-1).
+const Timer = struct {
+    start_ns: u64,
+
+    fn start() error{Unsupported}!Timer {
+        return .{ .start_ns = nowNs() };
+    }
+
+    /// Nanoseconds elapsed since `start()`.
+    fn read(self: Timer) u64 {
+        return nowNs() -| self.start_ns;
+    }
+
+    fn nowNs() u64 {
+        var ts: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+        const sec: u64 = @intCast(ts.sec);
+        const nsec: u64 = @intCast(ts.nsec);
+        return sec *| std.time.ns_per_s +| nsec;
+    }
+};
+
 const BenchResult = struct {
     seq_ns: u64,
     par_ns: u64,
@@ -55,7 +81,7 @@ fn benchParallelLineProcessing(allocator: std.mem.Allocator, num_lines: usize) !
     // Sequential processing
     var seq_total: u64 = 0;
     for (0..BENCH_RUNS) |_| {
-        var timer = try std.time.Timer.start();
+        var timer = try Timer.start();
         var success_count: usize = 0;
         for (lines, 0..) |line, i| {
             const valid = isValidJson(line);
@@ -69,7 +95,7 @@ fn benchParallelLineProcessing(allocator: std.mem.Allocator, num_lines: usize) !
     // Parallel processing
     var par_total: u64 = 0;
     for (0..BENCH_RUNS) |_| {
-        var timer = try std.time.Timer.start();
+        var timer = try Timer.start();
         const count = parallel.parallelProcessLines(lines, results, isValidJson);
         par_total += timer.read();
         std.mem.doNotOptimizeAway(&count);
@@ -93,7 +119,7 @@ fn benchParallelArrayProcess(allocator: std.mem.Allocator, size: usize) !BenchRe
     // Sequential
     var seq_total: u64 = 0;
     for (0..BENCH_RUNS) |_| {
-        var timer = try std.time.Timer.start();
+        var timer = try Timer.start();
         var count: usize = 0;
         for (elements, 0..) |elem, i| {
             results[i] = isEvenNumber(elem);
@@ -106,7 +132,7 @@ fn benchParallelArrayProcess(allocator: std.mem.Allocator, size: usize) !BenchRe
     // Parallel
     var par_total: u64 = 0;
     for (0..BENCH_RUNS) |_| {
-        var timer = try std.time.Timer.start();
+        var timer = try Timer.start();
         const count = parallel.parallelArrayProcess(i64, elements, results, isEvenNumber);
         par_total += timer.read();
         std.mem.doNotOptimizeAway(&count);
@@ -124,7 +150,7 @@ fn benchParallelSum(allocator: std.mem.Allocator, size: usize) !BenchResult {
     // Sequential
     var seq_total: u64 = 0;
     for (0..BENCH_RUNS) |_| {
-        var timer = try std.time.Timer.start();
+        var timer = try Timer.start();
         var sum: i64 = 0;
         for (data) |v| sum += v;
         seq_total += timer.read();
@@ -134,7 +160,7 @@ fn benchParallelSum(allocator: std.mem.Allocator, size: usize) !BenchResult {
     // Parallel
     var par_total: u64 = 0;
     for (0..BENCH_RUNS) |_| {
-        var timer = try std.time.Timer.start();
+        var timer = try Timer.start();
         const sum = parallel.parallelSum(i64, data);
         par_total += timer.read();
         std.mem.doNotOptimizeAway(&sum);
@@ -157,7 +183,7 @@ fn printBenchResult(name: []const u8, size: usize, result: BenchResult) void {
 }
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 

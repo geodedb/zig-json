@@ -1659,6 +1659,41 @@ test "validate type string" {
     try std.testing.expect(!invalid_result.ok);
 }
 
+test "ValidationReport.deinit frees report (QUAL-0026)" {
+    const allocator = std.testing.allocator;
+
+    const schema_json = "{\"type\":\"string\"}";
+    var err = json.ParseError.init();
+    var schema_doc = try json.parse(allocator, schema_json, .{}, &err);
+    defer schema_doc.deinit();
+
+    var compiled = try compile(allocator, &schema_doc, .{}, null, &err);
+    defer compiled.deinit();
+
+    // Invalid instance produces at least one error with owned strings; the
+    // single deinit call must free the errors slice and every owned string
+    // (leak-clean under std.testing.allocator).
+    const invalid_json = "42";
+    var invalid_doc = try json.parse(allocator, invalid_json, .{}, &err);
+    defer invalid_doc.deinit();
+
+    var report = try validate(allocator, &compiled, invalid_doc.root, .{});
+    defer report.deinit(allocator);
+
+    try std.testing.expect(!report.ok);
+    try std.testing.expect(report.errors.len >= 1);
+
+    // A valid instance produces an empty (but still allocated) errors slice;
+    // deinit must handle it too.
+    const valid_json = "\"hello\"";
+    var valid_doc = try json.parse(allocator, valid_json, .{}, &err);
+    defer valid_doc.deinit();
+
+    var ok_report = try validate(allocator, &compiled, valid_doc.root, .{});
+    defer ok_report.deinit(allocator);
+    try std.testing.expect(ok_report.ok);
+}
+
 test "validate minimum" {
     const allocator = std.testing.allocator;
 

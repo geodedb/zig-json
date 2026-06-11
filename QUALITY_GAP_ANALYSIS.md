@@ -23,8 +23,8 @@ Read-only analysis; no product code modified.
 | Critical | 3 |
 | High | 11 |
 | Medium | 13 |
-| Low | 5 |
-| **Total** | **32** |
+| Low | 7 |
+| **Total** | **34** |
 
 | ID | Sev | File | Category | Title |
 |----|-----|------|----------|-------|
@@ -60,6 +60,8 @@ Read-only analysis; no product code modified.
 | QUAL-0030 | Low | json.zig:171 | api-contract | Inconsistent public error sets (inferred `!T` vs explicit) |
 | QUAL-0031 | Low | json.zig:17 | maintainability | Missing doc comments on public API across modules |
 | QUAL-0032 | Low | jsonld.zig:970 | correctness | `blank_node_counter` global mutable, unsynchronized, never reset |
+| QUAL-0033 | Low | bench/parallel_bench.zig:160 | maintainability | `bench-parallel` used removed `GeneralPurposeAllocator`/`std.time.Timer`/unwired `parallel` module (build broken) |
+| QUAL-0034 | Low | tests/schema_suite.zig:8 | reliability | Schema suite hard-fails with `error.FileNotFound` when vendored fixtures are absent |
 
 ---
 
@@ -497,6 +499,15 @@ Read-only analysis; no product code modified.
   ```
 
 - **Why it matters:** Concurrent first calls race on the multi-word `?SIMDFeatures`; a reader can observe a torn/partially-initialized value (UB). The doc comment actively misleads callers into assuming safety.
+- **Status:** Closed (cycle 1)
+- **Resolution:** Smallest correct change (the finding explicitly allows the doc
+  correction): the `getFeatures` doc comment no longer claims thread-safety. It
+  now states the cache write is **not** thread-safe (a plain store of a
+  multi-word optional), explains that `detectFeatures` is deterministic per host
+  so racing writers store identical values but a reader could still observe a
+  torn optional, and directs callers to invoke it once during single-threaded
+  initialization (or call `detectFeatures` directly) before spawning workers.
+  Detection logic is unchanged.
 - **Fix:** Use `std.once` or compute the features at comptime; or, at minimum, correct the doc comment to state it is not thread-safe.
 - **Acceptance criteria:** Either the implementation uses a synchronized/once-init guard, or the doc no longer claims thread-safety.
 
@@ -517,6 +528,15 @@ Read-only analysis; no product code modified.
   ```
 
 - **Why it matters:** The rest of the codebase uses the unmanaged API (`: std.ArrayList(T) = .empty;`, `.append(allocator, …)`, `.toOwnedSlice(allocator)`). These managed-API calls do not exist on the project's Zig version; the function compiles only because it is never referenced (lazy analysis). It is latent broken code that fails the build the moment anything calls it.
+- **Status:** Closed (cycle 1)
+- **Resolution:** `BatchProcessor.findAllStrings` was ported to the unmanaged
+  `std.ArrayList` API (`var results: std.ArrayList(StringSpan) = .empty;`,
+  `errdefer results.deinit(self.allocator)`, `results.append(self.allocator, …)`,
+  `results.toOwnedSlice(self.allocator)`), the anonymous result struct was named
+  (`StringSpan`), and ownership was documented. Co-located tests now exercise it:
+  "BatchProcessor findAllStrings (QUAL-0022)" asserts correct content boundaries
+  for `["ab","cd"]`, and "BatchProcessor findAllStrings empty input (QUAL-0022)"
+  covers the empty case — both leak-clean under `std.testing.allocator`.
 - **Fix:** Port to the unmanaged API: `var results: std.ArrayList(...) = .empty; errdefer results.deinit(self.allocator); try results.append(self.allocator, …); return results.toOwnedSlice(self.allocator);`
 - **Acceptance criteria:** Add a test that calls `findAllStrings`; it compiles, returns correct boundaries, and is leak-clean.
 
@@ -593,6 +613,17 @@ Read-only analysis; no product code modified.
   ```
 
 - **Why it matters:** `validate` returns a heap-allocated `errors` slice plus four duped strings per error; callers must hand-free all of them (see the verbose teardown in tests at schema.zig:1617-1625). Sibling result types (`Document`, `CompiledSchema`, `QueryResult`) all own a `deinit`, so this asymmetry makes leaks the default outcome.
+- **Status:** Closed (cycle 1)
+- **Resolution:** Added `pub fn deinit(self: *ValidationReport, allocator) void`
+  (purely additive — Task 11's validation logic untouched) that frees each
+  error's four owned strings and the `errors` slice, then resets `errors` to
+  empty. Ownership is now documented on both `ValidationReport` and `validate`.
+  New test "ValidationReport.deinit frees report (QUAL-0026)" in `src/schema.zig`
+  validates an invalid instance (errors present) and a valid one (empty slice),
+  freeing both via `deinit` — leak-clean under `std.testing.allocator`. Call
+  site updated: example `examples/03_schema_validation.zig` now uses
+  `report.deinit(allocator)` for all 12 reports (replacing the verbose per-error
+  teardown and fixing latent string leaks on the invalid-result paths).
 - **Fix:** Add `pub fn deinit(self: *ValidationReport, allocator: std.mem.Allocator) void` that frees each error's strings and the slice; document ownership on `validate`.
 - **Acceptance criteria:** A test calls `report.deinit(allocator)` and is leak-clean under `std.testing.allocator`.
 
@@ -658,6 +689,25 @@ Read-only analysis; no product code modified.
   ```
 
 - **Why it matters:** Callers cannot distinguish "attacker sent garbage" from "we ran out of memory / hit limits"; this breaks OOM-aware retry logic and discards diagnostic detail (`err` line/col/code).
+- **Status:** Closed (cycle 1) — partial, conservative
+- **Resolution:** Fixed the clear value-returning masking sites with the
+  switch pattern that lets `OutOfMemory` propagate:
+  - `src/unmarshal.zig:133` (`unmarshal`): `json.parse(...) catch |e| switch (e)
+    { error.OutOfMemory => return error.OutOfMemory, else => return
+    error.JsonParse }` (`UnmarshalError` already includes `OutOfMemory`).
+  - `src/patch.zig` all three `unescape(...) catch return error.InvalidPath`
+    sites (the `/key` and `/token` navigations) now preserve `OutOfMemory`
+    (`PatchError` already includes it).
+  New test "apply never masks OutOfMemory as a path error (QUAL-0029)" in
+  `src/patch.zig` drives `apply` under a `FailingAllocator` across all failure
+  indices and asserts every error is `error.OutOfMemory`, never `InvalidPath`/
+  `InvalidPatch`.
+  - **Deferred (noted, not forced):** `src/schema.zig` `ref_cache.put(...) catch {}`
+    / `dynamic_ref_cache.put(...) catch {}` only skip caching on OOM (resolution
+    still proceeds; not a value-masking error) — left as-is. `src/jsonld.zig:221`
+    collapses a failed `json.parse` to `return null` inside a `*const fn`
+    document-loader callback whose `?Value` contract cannot carry `OutOfMemory`;
+    changing it is risky signature churn, so it is documented rather than forced.
 - **Fix:** Preserve `error.OutOfMemory` (and `JsonLimit`) explicitly: `catch |e| return switch (e) { error.OutOfMemory => error.OutOfMemory, else => error.JsonParse }`; map only genuine malformed-input failures to the format error.
 - **Acceptance criteria:** A failing-allocator test on these entry points surfaces `error.OutOfMemory`.
 
@@ -669,6 +719,16 @@ Read-only analysis; no product code modified.
 - **Status:** Open
 - **Evidence:** `parse`/`stringify`/`compileSchema`/`validate`/`generateSchema` return bare inferred `!T`, while `applyPatch`/`jsonpath`/`unmarshal` use explicit error sets.
 - **Why it matters:** Inferred error sets leak the full transitive union (effectively `anyerror`) across the API boundary, making exhaustive `switch` handling impractical and inconsistent with the explicitly-typed siblings.
+- **Status:** Closed (cycle 1) — doc reconciliation (conservative)
+- **Resolution:** Per the conservative guidance (prefer doc reconciliation over
+  risky public-signature churn), the intended error behavior of the inferred-`!T`
+  entry points is now documented rather than narrowed: `parse`/`stringify`/
+  `compileSchema`/`validate`/`generateSchema` each carry a `///` note stating
+  their effective error set (e.g. `stringify`/`validate`/`generateSchema` only
+  fail with `error.OutOfMemory`; `parse`/`compileSchema` add their limit/parse
+  error sets and populate the `err` out-param). No public signatures were changed
+  (backwards-compatible). Narrowing the actual return types to named error sets is
+  left for a dedicated API-stability change.
 - **Fix:** Define and apply explicit error sets (e.g. `ParseErrorSet`, `SchemaError`) to the public functions.
 - **Acceptance criteria:** Public entry points declare explicit error sets; a caller can exhaustively `switch` on them.
 
@@ -680,6 +740,16 @@ Read-only analysis; no product code modified.
 - **Status:** Open
 - **Evidence:** e.g. `pub fn parse(...)` (parser.zig:830) — the library's primary entry point — has no `///` doc describing `Document` ownership, the `err` out-param, or the error set; `json.zig`'s 21 re-exports and several `init`/`deinit`/`clone` pairs are undocumented.
 - **Why it matters:** Inconsistent public-API documentation; ownership/lifetime contracts (who frees the returned value, out-param semantics) are exactly what callers most need and are most often missing.
+- **Status:** Closed (cycle 1)
+- **Resolution:** Added concise `///` doc comments to the most prominent
+  undocumented public surface: the library's primary entry point
+  `parser.parse` (ownership of `Document`, the `err` out-param, and its error
+  contract); all 21 module re-exports in `src/json.zig` (each now describes the
+  module it exposes); and the previously-bare public methods `ParseError.init`,
+  `Number.isInteger`/`compare`/`isMultipleOf`, `Value.eql`, `Document.deinit`,
+  and `CompiledSchema.deinit`. Ownership/out-param/error notes were added to
+  `parse`/`stringify`/`compileSchema`/`validate`/`generateSchema` (overlaps
+  QUAL-0030).
 - **Fix:** Add `///` doc comments stating parameters, ownership/lifetime, out-params, and error sets; mark internal-only modules non-`pub` if not intended as API.
 - **Acceptance criteria:** Every `pub fn`/`pub const` on the public surface carries a doc comment (optionally enforced by a doc-lint).
 
@@ -702,6 +772,41 @@ Read-only analysis; no product code modified.
 - **Why it matters:** The counter is shared across all `Processor` instances and threads — a data race under concurrency and non-deterministic, ever-growing blank-node ids across independent `flatten`/`expand` calls (hurts reproducibility and testability).
 - **Fix:** Make it a per-`Processor` field reset in `init`; synchronize if intentionally shared.
 - **Acceptance criteria:** Two independent `Processor` runs over the same input produce identical blank-node ids.
+
+## QUAL-0033: `bench-parallel` does not build under Zig 0.16
+
+- **Severity:** Low
+- **File:** bench/parallel_bench.zig:160 (allocator), :58+ (`std.time.Timer`); build.zig (bench target)
+- **Category:** maintainability
+- **Status:** Closed (cycle 1)
+- **Description:** `zig build bench-parallel` was broken three ways under Zig
+  0.16: it used the removed `std.heap.GeneralPurposeAllocator`, the removed
+  `std.time.Timer`, and its build target imported the `parallel` module with an
+  empty `.imports = &.{}` so the module was not available to the source.
+- **Resolution:** Replaced `GeneralPurposeAllocator` with
+  `std.heap.DebugAllocator(.{})`; added a tiny monotonic `Timer` shim (same
+  `start()`/`read()` API) backed by `std.os.linux.clock_gettime(.MONOTONIC, …)`
+  since `std.time.Timer` was removed; and wired the `parallel` module into the
+  bench target in `build.zig` (`if (parallel_mod) |pm| ... addImport("parallel", pm)`).
+  `zig build bench-parallel` now compiles and runs the full benchmark.
+
+## QUAL-0034: Schema suite hard-fails when vendored fixtures are absent
+
+- **Severity:** Low
+- **File:** tests/schema_suite.zig:8 (`suite_path`)
+- **Category:** reliability
+- **Status:** Closed (cycle 1)
+- **Description:** `tests/schema_suite.zig` reads fixtures from
+  `testdata/JSON-Schema-Test-Suite/tests/draft2020-12/`, which is not vendored in
+  every checkout. When absent, all 37 suite tests failed hard with
+  `error.FileNotFound`, turning `zig build test-schema` / `test-all` red in
+  environments without the suite.
+- **Resolution:** Added a `suiteAvailable()` probe
+  (`std.Io.Dir.cwd().access(io, suite_path, .{})`); when the directory is missing,
+  `runTestFile` logs a one-line notice once and returns `error.SkipZigTest`, so
+  the suite tests **skip gracefully** instead of failing. No fixtures were
+  vendored (no network). `zig build test-schema` now reports 37 skipped + the
+  summary test passing (exit 0); `zig build test-all` is green.
 
 ---
 

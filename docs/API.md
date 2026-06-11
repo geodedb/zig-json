@@ -101,6 +101,7 @@ pub fn parse(
 Parse JSON input into a `Document` containing a `Value` tree.
 
 **Example**:
+
 ```zig
 var err = json.ParseError.init();
 var doc = try json.parse(allocator, "{\"key\": \"value\"}", .{}, &err);
@@ -145,6 +146,7 @@ pub fn encode(
 Encode any Zig value to a JSON string.
 
 **Supported Types**:
+
 | Zig Type | JSON Output |
 |----------|-------------|
 | `bool` | `true` / `false` |
@@ -159,6 +161,7 @@ Encode any Zig value to a JSON string.
 | `union(enum)` | `{"tag": payload}` |
 
 **Example**:
+
 ```zig
 const Point = struct { x: i32, y: i32 };
 const p = Point{ .x = 10, .y = 20 };
@@ -311,6 +314,7 @@ pub fn unmarshalWithInfo(
 ```
 
 **Example**:
+
 ```zig
 const result = json.unmarshalWithInfo(MyType, allocator, input);
 switch (result) {
@@ -420,6 +424,7 @@ const s = try ts.format(allocator);
 ```
 
 **Available Formats**:
+
 - `TimeFormat.rfc3339` - `"%Y-%m-%dT%H:%M:%SZ"`
 - `TimeFormat.rfc3339_ms` - `"%Y-%m-%dT%H:%M:%S.%fZ"`
 - `TimeFormat.iso8601_date` - `"%Y-%m-%d"`
@@ -455,6 +460,7 @@ pub fn validate(
 ```
 
 **Example**:
+
 ```zig
 const schema_json =
     \\{
@@ -530,6 +536,7 @@ pub fn applyMergePatch(
 ```
 
 **Example**:
+
 ```zig
 const ops = [_]json.PatchOperation{
     .{ .op = .add, .path = "/tags", .value = .{ .arr = &[_]json.Value{} } },
@@ -570,6 +577,7 @@ pub fn jsonlIterator(
 ```
 
 **Example**:
+
 ```zig
 const input =
     \\{"name": "Alice"}
@@ -600,6 +608,7 @@ pub fn jsonpath(
 ```
 
 **Supported Syntax**:
+
 - `$` - Root element
 - `.name` or `['name']` - Child element
 - `..` - Recursive descent
@@ -610,6 +619,7 @@ pub fn jsonpath(
 - `[a,b,c]` or `[0,1,2]` - Union expressions
 
 **Example**:
+
 ```zig
 var result = try json.jsonpath(allocator, doc.root, "$.users[*].name");
 defer result.deinit();
@@ -636,6 +646,7 @@ pub fn generateSchema(
 ```
 
 **Example**:
+
 ```zig
 const Person = struct {
     name: []const u8,
@@ -660,13 +671,15 @@ defer allocator.free(output);
 Low-level token-based parsing:
 
 ```zig
-var tokenizer = json.Tokenizer.init(input, .{});
+var tokenizer = json.Tokenizer.init(allocator, input, .{});
 
 while (tokenizer.next()) |token| {
+    if (token.type == .eof) break;
     switch (token.type) {
-        .object_begin => std.debug.print("{\n", .{}),
-        .string => std.debug.print("String: {s}\n", .{token.value.?}),
+        .object_start => std.debug.print("{{\n", .{}),
+        .string => std.debug.print("String: {s}\n", .{token.bytes}),
         // ...
+        else => {},
     }
 } else |err| {
     // Handle error
@@ -694,10 +707,13 @@ while (try tokenizer.next()) |token| {
 Read complete values from tokenizer:
 
 ```zig
-var tokenizer = json.Tokenizer.init(input, .{});
-const value = try json.readValue(allocator, &tokenizer);
+var tokenizer = json.Tokenizer.init(allocator, input, .{});
+const value = try json.readValue(&tokenizer);
 defer json.freeValue(allocator, value);
 ```
+
+`readValue` takes only the tokenizer (it allocates through the tokenizer's
+allocator); the returned value is freed with `json.freeValue(allocator, value)`.
 
 ---
 
@@ -780,14 +796,23 @@ std.debug.print("Recovered from {d} errors\n", .{parser.errors_recovered});
 Iterate over streaming JSON values:
 
 ```zig
-var iter = json.AsyncIterator.init(allocator);
+var iter = json.AsyncIterator.init(allocator, .{});
 defer iter.deinit();
 
-while (try iter.feed(chunk)) |value| {
+// Feed input in one or more chunks (`feed` is an alias for `addInput`).
+try iter.feed(chunk);
+iter.endInput();
+
+// Pull complete values one at a time. A single top-level array is unwrapped
+// into its elements; whitespace-separated top-level values are each yielded.
+while (iter.next()) |value| {
     defer iter.freeValue(value);
     // Process complete value
 }
 ```
+
+Note: `feed` returns `!void` (it buffers input); values are retrieved with
+`next()`, which returns `?json.Value`.
 
 ---
 
@@ -920,6 +945,7 @@ pub fn cborToDiagnostic(
 ```
 
 **Example**:
+
 ```zig
 const json_val = doc.root;
 const cbor_bytes = try json.cborEncode(allocator, json_val, .{});
@@ -1011,17 +1037,30 @@ pub const ErrorRecoveryMode = enum {
 
 ### `CborEncodeOptions` / `CborDecodeOptions`
 
+`CborEncodeOptions` is `cbor.EncodeOptions`; `CborDecodeOptions` is
+`cbor.DecodeOptions`:
+
 ```zig
 pub const CborEncodeOptions = struct {
-    use_definite_length: bool = true,
-    tag_datetime: bool = false,
+    /// Use canonical CBOR encoding (deterministic)
     canonical: bool = false,
+    /// Maximum nesting depth
+    max_depth: u16 = 256,
+    /// Encode numbers as minimal size
+    minimal_encoding: bool = true,
+    /// Add self-describe tag (55799)
+    self_describe: bool = false,
 };
 
 pub const CborDecodeOptions = struct {
+    /// Maximum nesting depth
     max_depth: u16 = 256,
-    max_bytes: usize = 8 * 1024 * 1024,
-    allow_unknown_tags: bool = true,
+    /// Maximum string length
+    max_string_len: usize = 1024 * 1024,
+    /// Allow indefinite length items
+    allow_indefinite: bool = true,
+    /// Strict mode (reject unknown tags)
+    strict: bool = false,
 };
 ```
 

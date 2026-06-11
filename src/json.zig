@@ -14,26 +14,51 @@
 
 const std = @import("std");
 
+// Implementation modules re-exported for advanced/direct access. Most callers
+// should use the flat API below (`parse`, `stringify`, `validate`, …); these
+// expose the underlying modules for users who need their lower-level types.
+
+/// RFC 8259 / JSON5 recursive-descent parser (`parse`, `Document`).
 pub const parser = @import("parser.zig");
+/// Minified/pretty `Value` serializer and streaming `Encoder`.
 pub const emitter = @import("emitter.zig");
+/// Type-safe encoding of arbitrary Zig values to JSON.
 pub const encode_mod = @import("encode.zig");
+/// Type-safe unmarshaling of JSON into Zig types.
 pub const unmarshal_mod = @import("unmarshal.zig");
+/// Streaming tokenizer and value readers.
 pub const tokenizer_mod = @import("tokenizer.zig");
+/// Time/Duration/Timestamp types (RFC 3339, ISO 8601).
 pub const time_mod = @import("time.zig");
+/// UTF-8 helpers.
 pub const unicode = @import("unicode.zig");
+/// Normalized base-10 decimal number model and comparison.
 pub const number_mod = @import("number.zig");
+/// URI parsing/resolution helpers.
 pub const uri_mod = @import("uri.zig");
+/// RFC 6901 JSON Pointer helpers.
 pub const pointer_mod = @import("pointer.zig");
+/// ECMA-262 regular-expression engine used for schema `pattern` validation.
 pub const regex = @import("regex_ecma262.zig");
+/// JSON Schema draft 2020-12 compilation and validation.
 pub const schema_mod = @import("schema.zig");
+/// Debug/canonical JSON rendering.
 pub const debug_mod = @import("debug.zig");
+/// RFC 6902 JSON Patch and RFC 7386 merge-patch.
 pub const patch_mod = @import("patch.zig");
+/// JSON Lines (JSONL) reading/writing.
 pub const jsonl_mod = @import("jsonl.zig");
+/// Schema generation from Zig types.
 pub const schema_gen_mod = @import("schema_gen.zig");
+/// JSONPath (RFC 9535) query evaluation.
 pub const jsonpath_mod = @import("jsonpath.zig");
+/// SIMD-accelerated scanning primitives.
 pub const simd_mod = @import("simd.zig");
+/// Incremental/asynchronous parsing.
 pub const async_mod = @import("async.zig");
+/// JSON-LD expansion/compaction/framing.
 pub const jsonld_mod = @import("jsonld.zig");
+/// CBOR (RFC 8949) encode/decode.
 pub const cbor_mod = @import("cbor.zig");
 
 /// Parallel operations (requires `thread_pool`).
@@ -67,6 +92,8 @@ pub const ParseError = struct {
     col: u32,
     offset: u32,
 
+    /// Create a zeroed/default error to pass as the `err` out-parameter to
+    /// `parse`/`compileSchema`; it is overwritten on failure.
     pub fn init() ParseError {
         return .{ .code = .UnexpectedEof, .line = 1, .col = 1, .offset = 0 };
     }
@@ -90,14 +117,19 @@ pub const Number = struct {
     digits: []const u8,
     exp10: i32,
 
+    /// True if this number has no fractional part (an exact integer value).
     pub fn isInteger(self: Number) bool {
         return number_mod.isInteger(self);
     }
 
+    /// Numerically compare two normalized numbers. Returns -1, 0, or 1
+    /// (a < b, a == b, a > b) regardless of lexeme spelling.
     pub fn compare(a: Number, b: Number) i32 {
         return number_mod.compare(a, b);
     }
 
+    /// True if `self` is an exact integer multiple of `divisor`
+    /// (used for JSON Schema `multipleOf`).
     pub fn isMultipleOf(self: Number, divisor: Number) bool {
         return number_mod.isMultipleOf(self, divisor);
     }
@@ -118,6 +150,8 @@ pub const Value = union(enum) {
     arr: []Value,
     obj: []Member,
 
+    /// Deep structural equality. Numbers compare by value (not lexeme), so
+    /// `1`, `1.0`, and `10e-1` are equal.
     pub fn eql(a: Value, b: Value) bool {
         return valueEqual(a, b);
     }
@@ -162,17 +196,22 @@ pub const Document = struct {
     arena: std.heap.ArenaAllocator,
     root: Value,
 
+    /// Free the document's arena, releasing the entire `root` value tree.
     pub fn deinit(self: *Document) void {
         self.arena.deinit();
     }
 };
 
-/// Parse JSON input into a Document
+/// Parse `in` into a `Document`. The returned document owns its value tree;
+/// call `Document.deinit()` to free it. On failure `err` carries the location
+/// and `ErrorCode`. See `parser.parse` for the full error contract.
 pub fn parse(a: std.mem.Allocator, in: []const u8, o: ParseOptions, err: *ParseError) !Document {
     return parser.parse(a, in, o, err);
 }
 
-/// Stringify a value to minified JSON
+/// Stringify a value to minified JSON. Caller owns the returned slice and must
+/// free it with `a`. Returns an inferred error set whose only failure mode is
+/// `error.OutOfMemory` (QUAL-0030).
 pub fn stringify(a: std.mem.Allocator, v: Value) ![]u8 {
     return emitter.stringify(a, v);
 }
@@ -392,12 +431,18 @@ pub const CompiledSchema = struct {
     /// Schema options used for compilation
     opts: SchemaOptions = .{},
 
+    /// Free the compiled schema's arena (all compiled nodes and registries).
     pub fn deinit(self: *CompiledSchema) void {
         self.arena.deinit();
     }
 };
 
-/// Compile a JSON Schema document
+/// Compile a JSON Schema document into a reusable `CompiledSchema`.
+///
+/// The result owns an arena; call `CompiledSchema.deinit()` to free it. On a
+/// schema-construction problem `err` carries the location/`ErrorCode`. Returns
+/// an inferred error set including `error.OutOfMemory` and the schema-compile
+/// error set (QUAL-0030).
 pub fn compileSchema(a: std.mem.Allocator, doc: *const Document, o: SchemaOptions, r: ?Resolver, err: *ParseError) !CompiledSchema {
     return schema_mod.compile(a, doc, o, r, err);
 }
@@ -410,13 +455,38 @@ pub const ValidationError = struct {
     message: []const u8,
 };
 
-/// Validation result with errors
+/// Validation result with errors.
+///
+/// `validate` returns a heap-allocated report: the `errors` slice and the four
+/// strings owned by each `ValidationError` are allocated with the allocator
+/// passed to `validate`. Call `deinit` with that same allocator to release
+/// them (QUAL-0026).
 pub const ValidationReport = struct {
     ok: bool,
     errors: []ValidationError,
+
+    /// Free the `errors` slice and every string owned by each error.
+    ///
+    /// Pass the same allocator that was given to `validate`. After this call
+    /// the report's `errors` slice is invalid; the report must not be reused.
+    pub fn deinit(self: *ValidationReport, allocator: std.mem.Allocator) void {
+        for (self.errors) |e| {
+            allocator.free(e.instance_ptr);
+            allocator.free(e.schema_ptr);
+            allocator.free(e.keyword);
+            allocator.free(e.message);
+        }
+        allocator.free(self.errors);
+        self.errors = &.{};
+    }
 };
 
-/// Validate a value against a compiled schema
+/// Validate a value against a compiled schema.
+///
+/// The returned `ValidationReport` is heap-allocated; free it with
+/// `ValidationReport.deinit(a)`. Returns an inferred error set whose only
+/// failure mode is `error.OutOfMemory` (validation failures are reported via
+/// `report.errors`, not as Zig errors) (QUAL-0030).
 pub fn validate(a: std.mem.Allocator, sch: *const CompiledSchema, inst: Value, o: SchemaOptions) !ValidationReport {
     return schema_mod.validate(a, sch, inst, o);
 }
@@ -503,7 +573,9 @@ pub fn jsonlIterator(allocator: std.mem.Allocator, input: []const u8, options: J
 /// Options for schema generation
 pub const SchemaGenOptions = schema_gen_mod.GenOptions;
 
-/// Generate JSON Schema from a Zig type
+/// Generate a JSON Schema `Value` describing the Zig type `T`. The returned
+/// value is allocated with `allocator`. Returns an inferred error set whose
+/// only failure mode is `error.OutOfMemory` (QUAL-0030).
 pub fn generateSchema(comptime T: type, allocator: std.mem.Allocator, options: SchemaGenOptions) !Value {
     return schema_gen_mod.generate(T, allocator, options);
 }

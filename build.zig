@@ -172,14 +172,19 @@ pub fn build(b: *std.Build) void {
     // ============================================================
 
     const parallel_bench_step = b.step("bench-parallel", "Run parallel operations benchmark");
+    const parallel_bench_mod = b.createModule(.{
+        .root_source_file = b.path("bench/parallel_bench.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+        .imports = &.{},
+    });
+    // The benchmark imports the `parallel` module, which is only built when the
+    // thread-pool backend is enabled (the default). Wire it in so the bench
+    // compiles (NEW-1 / QUAL-0033).
+    if (parallel_mod) |pm| parallel_bench_mod.addImport("parallel", pm);
     const parallel_bench_exe = b.addExecutable(.{
         .name = "parallel_bench",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("bench/parallel_bench.zig"),
-            .target = target,
-            .optimize = .ReleaseFast,
-            .imports = &.{},
-        }),
+        .root_module = parallel_bench_mod,
     });
     const run_parallel_bench = b.addRunArtifact(parallel_bench_exe);
     parallel_bench_step.dependOn(&run_parallel_bench.step);

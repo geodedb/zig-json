@@ -946,6 +946,16 @@ const Parser = struct {
     }
 };
 
+/// Parse `input` into a `Document`.
+///
+/// The returned `Document` owns an arena holding the entire value tree; the
+/// caller must call `Document.deinit()` to free it. On failure, `err` is
+/// populated with the error `code`, line, column, and byte offset of the first
+/// problem (so `err` is an out-parameter even on the error path).
+///
+/// Errors: `error.JsonLimit` when a configured limit in `opts` is exceeded
+/// (size, depth, node count); `error.OutOfMemory` on allocation failure; and
+/// the tokenizer/parse error set for malformed input.
 pub fn parse(a: std.mem.Allocator, input: []const u8, opts: ParseOptions, err: *ParseError) !Document {
     if (input.len > opts.max_bytes) {
         err.* = .{ .code = .ByteLimit, .line = 1, .col = 1, .offset = 0 };

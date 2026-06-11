@@ -130,7 +130,13 @@ pub const UnmarshalOptions = struct {
 /// Parse JSON string and unmarshal to type T
 pub fn unmarshal(comptime T: type, allocator: std.mem.Allocator, input: []const u8) UnmarshalError!T {
     var err = json.ParseError.init();
-    var doc = json.parse(allocator, input, .{}, &err) catch return error.JsonParse;
+    // Preserve OutOfMemory rather than masking it as a malformed-input error
+    // (QUAL-0029): callers must be able to distinguish "bad JSON" from "out of
+    // memory" for OOM-aware retry logic.
+    var doc = json.parse(allocator, input, .{}, &err) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.JsonParse,
+    };
     defer doc.deinit();
 
     return fromValue(T, allocator, doc.root);

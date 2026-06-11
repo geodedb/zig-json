@@ -52,7 +52,31 @@ fn readTestFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     return try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(10 * 1024 * 1024));
 }
 
+/// Whether the vendored JSON-Schema-Test-Suite fixtures are present in this
+/// checkout. The suite is not vendored in every environment (no network is used
+/// to fetch it), so when the directory is absent the suite tests skip gracefully
+/// (`error.SkipZigTest`) instead of producing hard `error.FileNotFound`
+/// failures (NEW-2 / QUAL-0034).
+fn suiteAvailable() bool {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    std.Io.Dir.cwd().access(io, suite_path, .{}) catch return false;
+    return true;
+}
+
+var logged_missing_suite = false;
+
 fn runTestFile(allocator: std.mem.Allocator, filename: []const u8) !void {
+    if (!suiteAvailable()) {
+        if (!logged_missing_suite) {
+            logged_missing_suite = true;
+            std.debug.print(
+                "JSON-Schema-Test-Suite fixtures not found at '{s}'; skipping suite tests.\n",
+                .{suite_path},
+            );
+        }
+        return error.SkipZigTest;
+    }
+
     var path_buf: [512]u8 = undefined;
     const path = std.fmt.bufPrint(&path_buf, "{s}{s}", .{ suite_path, filename }) catch return;
 

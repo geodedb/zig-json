@@ -17,10 +17,10 @@ reproductions were compiled and run where noted.
 | GAP-0002 | ECMA-262 regex ignores alternation `\|` and groups `()` → wrong JSON Schema `pattern` results | High | Closed (cycle 1) |
 | GAP-0003 | `AsyncIterator` is a stub: `next()` always returns `null`; documented `feed()` API does not exist | Medium | Closed (cycle 1) |
 | GAP-0004 | JSON-LD remote context loading is a no-op placeholder | Medium | Closed (cycle 1) |
-| GAP-0005 | Examples do not build — `examples/build.zig.zon` is missing | Medium | Broken |
+| GAP-0005 | Examples do not build — `examples/build.zig.zon` is missing | Medium | Closed (cycle 1) |
 | GAP-0006 | CBOR tag support absent; documented `tag_datetime`/`use_definite_length`/`allow_unknown_tags` options do not exist | Medium | Partial |
 | GAP-0007 | `diffPatch` compares numbers by lexeme → spurious `replace` ops for numerically-equal numbers | Low | Closed (cycle 1) |
-| GAP-0008 | API.md signatures drift from the implementation (Tokenizer/readValue arity, AsyncIterator, CBOR options) | Low | Broken (docs) |
+| GAP-0008 | API.md signatures drift from the implementation (Tokenizer/readValue arity, AsyncIterator, CBOR options) | Low | Closed (cycle 1) |
 
 ---
 
@@ -153,8 +153,22 @@ reproductions were compiled and run where noted.
 
 - **Severity:** Medium
 - **Requirement:** `README.md` links Examples and ships an `examples/` tree with a `build.zig` and `examples/README.md`; the examples are presented as runnable.
-- **Status:** Broken
-- **Evidence:** `examples/build.zig:11` calls `b.dependency("json", .{...})`, but **`examples/build.zig.zon` does not exist** (`wc examples/build.zig.zon` → "No such file or directory"). `zig build` in `examples/` aborts:
+- **Status:** Closed (cycle 1)
+- **Resolution:** Added `examples/build.zig.zon` declaring `json` as a path
+  dependency on the repo root (`.json = .{ .path = ".." }`) with the required
+  `name`/`version`/`fingerprint`/`paths` fields. The example sources were then
+  brought up to the current Zig 0.16 + library API: `std.heap.GeneralPurposeAllocator`
+  → `std.heap.DebugAllocator` (all 10), `Tokenizer.init` now takes the allocator
+  first, `readValue(&tokenizer)` (no allocator arg), `freeValue(allocator, value)`
+  (value not pointer), the streaming `Encoder` API (`writeKey`/`writeInt`,
+  `std.Io.Writer.Allocating`, `enc.deinit()`), Token field renames
+  (`.type`/`.bytes`), and `*const Document` capture fixes. Example 03 now uses the
+  new `ValidationReport.deinit` (QUAL-0026). Example 07 dropped a bare-`@`
+  equality filter the RFC 9535 evaluator now rejects (QUAL-0028, cycle 1); example
+  10 dropped `-Infinity` (a JSON5 number form the parser does not yet accept).
+  `cd examples && zig build` compiles all 10 executables and `zig build run-all`
+  runs them all successfully.
+- **Evidence (original):** `examples/build.zig:11` calls `b.dependency("json", .{...})`, but **`examples/build.zig.zon` does not exist** (`wc examples/build.zig.zon` → "No such file or directory"). `zig build` in `examples/` aborts:
 
 ```text
   thread panic: no dependency named 'json' in '.../examples/build.zig.zon'.
@@ -219,8 +233,23 @@ reproductions were compiled and run where noted.
 
 - **Severity:** Low
 - **Requirement:** `docs/API.md` is the "Complete API documentation" (`docs/API.md:1`).
-- **Status:** Broken (docs)
-- **Evidence:** Several documented snippets will not compile against the public API:
+- **Status:** Closed (cycle 1)
+- **Resolution:** Reconciled `docs/API.md` with the current public API
+  (docs fixed to match the code):
+  - `Tokenizer.init` snippets now pass the allocator first
+    (`json.Tokenizer.init(allocator, input, .{})`) and use the current Token
+    fields (`.type`/`.bytes`, `.object_start`, `.eof` loop termination).
+  - The `readValue` snippet is now `json.readValue(&tokenizer)` (no allocator
+    arg) with a note that it allocates through the tokenizer and is freed via
+    `json.freeValue(allocator, value)`.
+  - The `AsyncIterator` snippet uses the real shape: `init(allocator, .{})`,
+    `feed`/`endInput` to buffer input (returns `!void`), and `next()` to pull
+    `?json.Value` (with `freeValue`), plus a note on the array-unwrap behavior.
+  - The `CborEncodeOptions`/`CborDecodeOptions` blocks now match
+    `cbor.EncodeOptions`/`cbor.DecodeOptions` field-for-field
+    (`canonical`/`max_depth`/`minimal_encoding`/`self_describe` and
+    `max_depth`/`max_string_len`/`allow_indefinite`/`strict`).
+- **Evidence (original):** Several documented snippets will not compile against the public API:
   - `docs/API.md:663` `json.Tokenizer.init(input, .{})` — the real signature requires an allocator first: `Tokenizer.init(allocator, input, options)` (used as 3-arg in working code).
   - `docs/API.md:697-699` `json.readValue(allocator, &tokenizer)` — the real `readValue` takes only the tokenizer (`src/json.zig:294`, `src/tokenizer.zig:501` → `pub fn readValue(tokenizer: *Tokenizer)`).
   - `docs/API.md:786` `iter.feed(chunk)` — `AsyncIterator` has no `feed` method (see GAP-0003).

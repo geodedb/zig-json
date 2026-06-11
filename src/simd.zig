@@ -177,10 +177,17 @@ fn xgetbv(xcr: u32) u64 {
     return (@as(u64, edx) << 32) | eax;
 }
 
-/// Cached features (computed once on first access)
+/// Cached features (computed once on first access).
 var cached_features: ?SIMDFeatures = null;
 
-/// Get cached SIMD features (thread-safe via atomic compare-exchange)
+/// Get the host SIMD feature set, caching the first detection.
+///
+/// NOT thread-safe: the cache write is a plain (non-atomic) store of a
+/// multi-word optional, so concurrent first calls may race. `detectFeatures`
+/// is deterministic for a given host, so any racing writer stores an identical
+/// value, but a reader could still observe a torn optional. Call once during
+/// single-threaded initialization (or call `detectFeatures` directly) before
+/// spawning worker threads; after the first call the value is stable.
 pub fn getFeatures() SIMDFeatures {
     if (cached_features) |f| return f;
 
@@ -782,11 +789,19 @@ pub const BatchProcessor = struct {
         return .{ .allocator = allocator };
     }
 
-    /// Find all string boundaries in the input
-    /// Returns array of (start, end) positions for each string
-    pub fn findAllStrings(self: *Self, input: []const u8) ![]struct { start: usize, end: usize } {
-        var results = std.ArrayList(struct { start: usize, end: usize }).init(self.allocator);
-        errdefer results.deinit();
+    /// String boundary as (start, end) byte offsets into the scanned input.
+    /// `start` is the first content byte (just after the opening quote);
+    /// `end` is the position of the closing quote.
+    pub const StringSpan = struct { start: usize, end: usize };
+
+    /// Find all string boundaries in the input.
+    ///
+    /// Returns an owned slice of `StringSpan` (one per complete string). The
+    /// caller owns the returned memory and must free it with the same
+    /// allocator passed to `init`.
+    pub fn findAllStrings(self: *Self, input: []const u8) ![]StringSpan {
+        var results: std.ArrayList(StringSpan) = .empty;
+        errdefer results.deinit(self.allocator);
 
         var pos: usize = 0;
         var in_string = false;
@@ -808,7 +823,7 @@ pub const BatchProcessor = struct {
                 } else {
                     // Found quote
                     if (in_string) {
-                        try results.append(.{ .start = string_start, .end = abs_pos });
+                        try results.append(self.allocator, .{ .start = string_start, .end = abs_pos });
                         in_string = false;
                     } else {
                         string_start = abs_pos + 1;
@@ -821,7 +836,7 @@ pub const BatchProcessor = struct {
             }
         }
 
-        return results.toOwnedSlice();
+        return results.toOwnedSlice(self.allocator);
     }
 
     /// Structural character counts
@@ -974,6 +989,31 @@ test "BatchProcessor countStructurals" {
     try std.testing.expectEqual(@as(usize, 3), counts.strings);
     try std.testing.expectEqual(@as(usize, 3), counts.colons);
     try std.testing.expectEqual(@as(usize, 2), counts.commas);
+}
+
+test "BatchProcessor findAllStrings (QUAL-0022)" {
+    var processor = BatchProcessor.init(std.testing.allocator);
+
+    // Input: ["ab","cd"] -- two strings "ab" (content at [2,4)) and "cd"
+    // (content at [7,9)). findAllStrings reports the content start (just after
+    // the opening quote) and the closing-quote position.
+    const input = "[\"ab\",\"cd\"]";
+    const spans = try processor.findAllStrings(input);
+    defer std.testing.allocator.free(spans);
+
+    try std.testing.expectEqual(@as(usize, 2), spans.len);
+
+    // First string content is "ab".
+    try std.testing.expectEqualStrings("ab", input[spans[0].start..spans[0].end]);
+    // Second string content is "cd".
+    try std.testing.expectEqualStrings("cd", input[spans[1].start..spans[1].end]);
+}
+
+test "BatchProcessor findAllStrings empty input (QUAL-0022)" {
+    var processor = BatchProcessor.init(std.testing.allocator);
+    const spans = try processor.findAllStrings("");
+    defer std.testing.allocator.free(spans);
+    try std.testing.expectEqual(@as(usize, 0), spans.len);
 }
 
 test "detectFeatures" {

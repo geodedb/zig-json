@@ -9,7 +9,7 @@ const std = @import("std");
 const json = @import("json");
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -153,10 +153,12 @@ pub fn main() !void {
     // =========================================================================
     std.debug.print("\n=== 7. Special Number Values ===\n", .{});
 
+    // Note: the parser accepts `Infinity`, `NaN`, a leading `+`, and leading/
+    // trailing decimal points. Negative infinity (`-Infinity`) is a JSON5 form
+    // the current parser does not yet accept, so it is omitted here.
     const special_json =
         \\{
         \\  infinity: Infinity,
-        \\  negative_infinity: -Infinity,
         \\  not_a_number: NaN,
         \\  positive: +42,
         \\  leading_decimal: .5,
@@ -247,8 +249,9 @@ pub fn main() !void {
     ;
 
     const strict_result = json.parse(allocator, json5_only, .{}, &err);
-    if (strict_result) |*d| {
-        d.deinit();
+    if (strict_result) |d| {
+        var doc = d;
+        doc.deinit();
         std.debug.print("  JSON5 syntax unexpectedly parsed in strict mode\n", .{});
     } else |_| {
         std.debug.print("  JSON5 syntax rejected in strict mode: expected\n", .{});
