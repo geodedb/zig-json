@@ -21,6 +21,8 @@ reproductions were compiled and run where noted.
 | GAP-0006 | CBOR tag support absent; documented `tag_datetime`/`use_definite_length`/`allow_unknown_tags` options do not exist | Medium | Partial |
 | GAP-0007 | `diffPatch` compares numbers by lexeme → spurious `replace` ops for numerically-equal numbers | Low | Closed (cycle 1) |
 | GAP-0008 | API.md signatures drift from the implementation (Tokenizer/readValue arity, AsyncIterator, CBOR options) | Low | Closed (cycle 1) |
+| GAP-0009 | JSON5 `-Infinity` rejected though ROADMAP #22 lists "NaN and Infinity literals" as completed (cycle-1 example deleted it instead of fixing) | Medium | Open (cycle 2) |
+| GAP-0010 | JSON-Schema-Test-Suite is an uninitialized gitlink with no `.gitmodules`; suite tests skip (0 cases run), so GAP-0002's `pattern` suite acceptance criterion is unverified in CI | Medium | Open (cycle 2) |
 
 ---
 
@@ -256,3 +258,52 @@ reproductions were compiled and run where noted.
   - `docs/API.md:1014-1025` CBOR option structs list fields that do not exist (see GAP-0006).
 - **What's needed:** Bring `docs/API.md` examples in line with the actual exported signatures (or fix the signatures). Consider a doc-test pass that compiles representative snippets.
 - **Acceptance criteria:** Each code block in `docs/API.md` for Tokenizer, readValue, AsyncIterator, and CBOR compiles against the current public API (verified by a compiled doc-snippet test).
+
+---
+
+## GAP-0009: JSON5 `-Infinity` is rejected although ROADMAP advertises it (cycle-1 example dropped the feature instead of fixing the parser)
+
+- **Severity:** Medium
+- **Requirement:** ROADMAP #22 "JSON5 Support" — **Status: Completed** — lists under **Features**: *"NaN and **Infinity** literals"* (`docs/ROADMAP.md:440`, section heading `docs/ROADMAP.md:425`). JSON5 §7 (the spec the feature claims to implement) defines the number grammar as `[+-]?(Infinity|NaN|...)`, so negative infinity is a first-class JSON5 number.
+- **Status:** Open (cycle 2). Surfaced by the GAP-0005 cycle-1 remediation, which "fixed" `examples/10_json5.zig` by **deleting** the `negative_infinity: -Infinity` line rather than implementing it (`examples/10_json5.zig` diff `284b139..HEAD`: the `-Infinity` member was removed with the comment *"Negative infinity (`-Infinity`) is a JSON5 form the current parser does not yet accept, so it is omitted here"*). The example no longer demonstrates a feature the ROADMAP still claims as Completed.
+- **Evidence:**
+  - Parser dispatch routes a leading `-` to `parseNumber`, **not** to `parseJson5Literal`: `src/parser.zig:200` `'-' => self.parseNumber()`. `parseJson5Literal` (`src/parser.zig:225-246`) only recognizes bare `Infinity`/`NaN` (no sign), and `parseNumber` (`src/parser.zig:589-597`) consumes the `-` then only handles hex / leading-decimal / digit forms — there is no `-Infinity` branch. So after the sign is eaten, the `I` of `Infinity` falls through to `error.InvalidNumber`/`UnexpectedToken`.
+  - Empirical probe (compiled against the `json` module, run via a temporary build step):
+
+    ```text
+    JSON5 -Infinity: REJECTED err=error.JsonParse
+    JSON5 Infinity:  PARSED (ok)
+    JSON5 NaN:       PARSED (ok)
+    ```
+
+  - Test coverage confirms the asymmetry: `src/parser.zig` has `test "json5: Infinity"` (`:1321`) and `test "json5: NaN"` (`:1328`) but **no** `-Infinity` test.
+- **Why this is a gap:** The ROADMAP advertises "NaN and Infinity literals" as a *completed* JSON5 feature, and JSON5 numbers are signed; `-Infinity` is part of the advertised surface. The library parses `Infinity` and `NaN` but rejects `-Infinity`, so the claim is only partially true. The cycle-1 example edit hid the failure instead of resolving it.
+- **Impact/Risk:** JSON5 documents containing `-Infinity` (a valid JSON5 number, commonly emitted by JavaScript `JSON5.stringify`) fail to parse with a generic `error.JsonParse`. Low blast radius (JSON5 opt-in, edge value) but a real correctness/claim mismatch.
+- **What's needed:** Add a `-Infinity` branch — either in `parseNumber` (after consuming `-`, peek for `Infinity` and emit a number with `sign = -1`, `lexeme = "-Infinity"`), or have `parseJson5Literal` handle an optional leading sign — **or** drop "Infinity literals" → "positive Infinity literal only" from `docs/ROADMAP.md:440` and document the limitation.
+- **Acceptance criteria:** `json.parse(a, "-Infinity", .{ .json5 = true }, &err)` succeeds and yields a number whose lexeme is `"-Infinity"` (sign `-1`); a co-located `test "json5: -Infinity"` asserts it; `examples/10_json5.zig` restores the `negative_infinity: -Infinity` member and still runs. (If instead the docs are corrected, the ROADMAP no longer claims `-Infinity` and the example comment references the documented limitation.)
+
+---
+
+## GAP-0010: JSON-Schema-Test-Suite gitlink is uninitialized (no `.gitmodules`); the suite test runs **0** cases, so GAP-0002's `pattern`-suite acceptance criterion is unverified
+
+- **Severity:** Medium
+- **Requirement:** GAP-0002's own acceptance criterion (this document) requires *"Add the JSON-Schema-Test-Suite `pattern` cases"*; `tests/schema_suite.zig` is wired as the `test-schema` build step (`build.zig:126-140`) to run the draft2020-12 suite, and README/ROADMAP advertise *"JSON Schema 2020-12 Validation — Full draft support"* (`README.md:18`, `docs/ROADMAP.md:18`). A vendored conformance suite is the evidence backing that claim.
+- **Status:** Open (cycle 2). Introduced/exposed by the cycle-1 change to `tests/schema_suite.zig` (`284b139..HEAD`) that added `suiteAvailable()` to **skip** (`error.SkipZigTest`) when the fixture directory is absent — a reasonable guard, but it converts a hard failure into a silent no-op given the suite is not actually present.
+- **Evidence:**
+  - `testdata/JSON-Schema-Test-Suite` is a git **gitlink** (submodule commit pointer), not a populated tree: `git ls-tree HEAD testdata/JSON-Schema-Test-Suite` → `160000 commit 910af732e8cd8ff294887ce41fdb16d710f62907`.
+  - There is **no `.gitmodules`** file (`cat .gitmodules` → No such file or directory), so `git submodule update --init` has no mapping and cannot fetch it: `git submodule status` → `fatal: no submodule mapping found in .gitmodules for path 'testdata/JSON-Schema-Test-Suite'`.
+  - The working-tree directory is empty — `find testdata/JSON-Schema-Test-Suite -name '*.json'` returns nothing; `testdata/JSON-Schema-Test-Suite/tests/draft2020-12/` (the path `suite_path` in `tests/schema_suite.zig:8` points at) does not exist.
+  - Running the step proves the suite is inert:
+
+    ```text
+    $ zig build test-schema
+    JSON-Schema-Test-Suite fixtures not found at 'testdata/JSON-Schema-Test-Suite/tests/draft2020-12/'; skipping suite tests.
+    JSON Schema Test Suite Results:
+      Total: 0   Passed: 0   Failed: 0   Skipped: 0
+    ```
+
+  - `tests/schema_suite.zig:60-79` — `suiteAvailable()` returns `false` → every `runTestFile` returns `error.SkipZigTest`, so 0 conformance cases execute.
+- **Why this is a gap:** The schema conformance suite — including the `pattern` cases that GAP-0002's acceptance criterion calls for — never runs in this checkout or in CI (the submodule cannot be initialized without a `.gitmodules` mapping). The regex-alternation closure (GAP-0002) is verified only by the small co-located engine tests and a manual probe, **not** by the official suite it claims. "Full draft support" is asserted without executable conformance evidence here.
+- **Impact/Risk:** Regressions in schema validation (including regex `pattern`/`patternProperties`) are invisible to the only suite-level gate. Anyone cloning the repo gets an empty fixtures dir and a green-but-empty `test-schema`. Medium: correctness-evidence gap, not a runtime bug.
+- **What's needed:** Either (a) commit a `.gitmodules` mapping `testdata/JSON-Schema-Test-Suite` → the upstream JSON-Schema-Org/JSON-Schema-Test-Suite repo at commit `910af732…` and document `git submodule update --init` (and wire it in CI), or (b) vendor the needed `draft2020-12/*.json` fixtures (at least `pattern.json`, `patternProperties.json`) directly into `testdata/`, or (c) if neither, downgrade the README/ROADMAP "Full draft support" claim to reflect that only the bundled subset is verified. The skip should additionally **fail** (not silently pass) in CI when fixtures are expected.
+- **Acceptance criteria:** `zig build test-schema` runs a non-zero number of suite cases (`Total > 0`) on a fresh clone after the documented init step, the draft2020-12 `pattern` cases are among them, and CI fails if the suite is unexpectedly empty. GAP-0002's "Add the JSON-Schema-Test-Suite pattern cases" criterion is then backed by executed tests.

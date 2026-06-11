@@ -22,6 +22,8 @@ Reviewed: `src/parser.zig`, `src/tokenizer.zig`, `src/number.zig`, `src/simd.zig
 | PERF-0007 | P2 | concurrency | parallel.zig:89 | Chunk rounding drops the tail + reads uninitialized results; pool mutex on every call |
 | PERF-0008 | P3 | algorithmic | simd.zig:608 | SIMD "find first" scalarizes the vector; `isMultipleOf` uses page_allocator per call |
 | PERF-0009 | P3 | memory | json.zig:87 | `Value`/`Number` (~48 B) copied by value through every array/object element |
+| PERF-0010 | P2 | allocation | regex_ecma262.zig:538,605,638 | NFA match() allocates 5 page_allocator scratch buffers per call; anchored patterns re-seed a dead thread every byte |
+| PERF-0011 | P3 | algorithmic | parser.zig:444,457,94 | SIMD fast paths re-scan the same span scalar (validate / line-col), making string + whitespace skips multi-pass |
 
 ---
 
@@ -448,6 +450,140 @@ Reviewed: `src/parser.zig`, `src/tokenizer.zig`, `src/number.zig`, `src/simd.zig
 - **Acceptance criteria:** Compare `@sizeOf(Value)` before/after and bench parse of
   a large primitive-heavy array for reduced copy volume; all consumers updated and
   tests green.
+
+---
+
+## PERF-0010: NFA `match()` allocates page_allocator scratch per call; anchored patterns re-seed a dead thread every byte
+
+- **Severity:** P2
+- **File:** src/regex_ecma262.zig:537-552 (`executeMatch` scratch alloc), :605 (per-position re-seed), :638-641 (`addState` work-list append)
+- **Category:** allocation / algorithmic
+- **Status:** Open (introduced/left by cycle-1 Pike-NFA rewrite)
+- **Context — what the rewrite fixed:** The cycle-1 rewrite is a net win: the old
+  engine called `runNFA` once per start offset (`for (0..input.len+1)`), allocating
+  all 5 scratch buffers from `page_allocator` **inside each call** — O(n)
+  mmap-backed allocations and up to `(n+1)·max_steps` total work per `match()`.
+  The new single-pass `executeMatch` allocates the scratch **once** and bounds work
+  with one global `Budget`. That part is a genuine improvement, not a regression.
+- **Residual finding:** Two costs survive on the now-hotter single entry point, and
+  `match()` is the schema hot path (called once per validated string and once per
+  object key — `schema.zig:1192,1335,1356`):
+  1. **page_allocator per match.** `executeMatch` still pulls every scratch buffer
+     from `std.heap.page_allocator`:
+
+     ```zig
+     const a = std.heap.page_allocator;          // regex_ecma262.zig:538
+     var work: std.ArrayList(u32) = .empty;      // grows via page_allocator
+     var in_current = try a.alloc(bool, n_insts);// mmap syscall
+     var in_next = try a.alloc(bool, n_insts);   // mmap syscall
+     var current/next: std.ArrayList(u32) ...    // grow via page_allocator
+     ```
+
+     and `addState` appends the work-list through the same allocator on every
+     epsilon expansion (`regex_ecma262.zig:638-641,657-674`). A document that
+     validates N strings against a `pattern`/`patternProperties` schema pays ~5
+     `page_allocator` round-trips × N — a fixed per-call tax that is now the
+     dominant cost for small inputs (the common JSON-Schema case: short keys,
+     small patterns).
+  2. **Anchored patterns re-seed a dead start thread every byte.** To support
+     unanchored matching, the loop unconditionally seeds a fresh start thread at
+     each position (`regex_ecma262.zig:605`,
+     `try addState(..., 0, sp + 1, ...)`). For the overwhelmingly common
+     `^...$`-anchored schema pattern, that start thread enters `addState`, hits the
+     `anchor_start` guard with `sp != 0`, and dies — but still costs an
+     epsilon-closure call and a `budget.spend()` **per input byte** (n wasted
+     closure expansions per match).
+- **Cost:** Per `match()`: ~2 `alloc` + ~3 ArrayList growth allocations against a
+  page allocator (each a syscall-class cost), independent of how small the input or
+  pattern is; plus, for anchored patterns, O(n) dead start-thread closures. On a
+  validation-heavy payload (many short keys/strings) this fixed allocation cost can
+  dominate the actual matching work.
+- **Optimization:** (1) Thread a caller-supplied allocator (or a reusable per-`Regex`
+  / per-validation-context scratch arena) into `executeMatch`/`addState` instead of
+  hard-coding `std.heap.page_allocator`; the four index buffers and two bool maps
+  can be sized once (`n_insts`) and reused across `match()` calls since `Regex` is
+  compiled once and matched many times. A `FixedBufferAllocator` over a stack/`Regex`
+  buffer removes the syscalls entirely for typical instruction counts. (2) Skip the
+  per-position start re-seed when `compiled.instructions[0].op == .anchor_start`
+  (only seed at `sp == 0`), eliminating the O(n) dead-thread work for anchored
+  patterns.
+- **How to verify:** Micro-bench `re.match` in a loop (e.g. validate 100k short
+  strings against `^[a-z]+$`) under a counting allocator; expect allocations/match
+  to drop from ~5 to 0 with a reused scratch arena, and a throughput gain on the
+  anchored corpus once the dead re-seed is removed. Existing regex tests
+  (regex_ecma262.zig:749+) stay green.
+- **Confidence:** `confidence::confirmed` for the page_allocator-per-call cost and
+  the anchored re-seed (both read directly at the cited lines; `match` → `executeMatch`
+  is the only path, and schema calls it per element). `confidence::suspected` for the
+  net magnitude (needs the micro-bench above to size the win).
+
+---
+
+## PERF-0011: SIMD fast paths re-scan the same span scalar (validate / line-col), making string + whitespace skips multi-pass
+
+- **Severity:** P3
+- **File:** src/parser.zig:444-460 (`parseStringRaw` no-escape fast path + `validateStringSpan`), :94-110 (`skipPlainWhitespaceSIMD`)
+- **Category:** algorithmic
+- **Status:** Open (introduced by cycle-1 PERF-0001/0002 SIMD wiring)
+- **Context — what the rewrite fixed:** The no-escape string fast path is a real win
+  on allocation: it replaces the old per-byte `appendSlice` + per-byte `advance()`
+  into a doubling ArrayList (≈log₂L reallocs) with a single `dupe` + `@memcpy`. That
+  closure (PERF-0002) is sound.
+- **Residual finding:** The fast path now makes **three passes** over every
+  no-escape string body where the old code made one:
+
+  ```zig
+  const first = simd.scanStringSIMD(self.input[self.pos..]); // pass 1: SIMD scan to quote
+  ...
+  if (!first.is_escape) {
+      try self.validateStringSpan(first_abs);                // pass 2: SCALAR per-byte revalidate
+      self.advance();
+      return try self.alloc().dupe(u8, self.input[body_start..first_abs]); // pass 3: @memcpy
+  }
+  ```
+
+  `validateStringSpan` (parser.zig:405-430) walks the span byte-by-byte calling
+  `unicode.utf8SeqLen` + `unicode.isValidUtf8Seq` and bumping `col` per codepoint —
+  it does **not** use SIMD and does **not** fast-skip ASCII runs. The old single-pass
+  loop (284b139) folded validation, the `appendSlice`, and the advance into one walk.
+  So the SIMD scan added in cycle-1 is a *redundant extra pass*: the validate pass
+  alone already touches every byte and could itself find the quote. For pure-ASCII
+  strings (the common case) pass 2 dominates and is fully scalar, so the net per-byte
+  work is *scan(SIMD) + validate(scalar)* rather than the single scalar walk before.
+
+  The same double-pass exists for whitespace: `skipPlainWhitespaceSIMD`
+  (parser.zig:94-110) finds the run end with `simd.skipWhitespaceSIMD` (pass 1) then
+  loops the **same span** scalar byte-by-byte to update line/col (pass 2,
+  lines 100-108). On whitespace-heavy input this re-walk partially negates the SIMD
+  skip.
+
+- **Cost:** For an L-byte no-escape string: one SIMD scan + one scalar
+  validate-walk + one memcpy = ~3L byte-touches vs. ~1L (+ append overhead) before.
+  The allocation win (1 dupe vs. log₂L reallocs) likely keeps it net-positive on
+  large strings, but on short ASCII strings the extra SIMD scan pass is pure overhead
+  with no offsetting realloc to save. Whitespace skip: ~2× the byte-touches of a pure
+  scalar skip.
+- **Optimization:** (1) Fold validation into the scan: have a single SIMD pass detect
+  the closing quote **and** any byte `< 0x20` / high-bit set, only dropping to scalar
+  UTF-8 validation for the multibyte sub-runs actually present (mirror the tokenizer,
+  which already gates UTF-8 work behind `c >= 0x80` at tokenizer.zig:297 and treats
+  ASCII as a fast bulk append). This removes the dedicated scalar `validateStringSpan`
+  pass for ASCII bodies. (2) For whitespace line/col, count `\n` over the skipped span
+  with `@popCount` of a SIMD equality mask (or skip the per-byte loop entirely when the
+  span contains no `\n`, which `skipWhitespaceSIMD` can report) instead of re-walking
+  byte-by-byte.
+- **How to verify:** Parse-throughput micro-bench (the co-located bench referenced by
+  PERF-0001) on (a) a long pure-ASCII no-escape string corpus and (b) a
+  whitespace-padded corpus; instrument byte-touch count or compare cycles/byte. Expect
+  the single-pass validate+scan variant to beat the current 3-pass on the ASCII corpus
+  and the popcount line-col variant to beat the re-walk on the whitespace corpus.
+  String/UTF-8 rejection tests (parser.zig:1090-1145) stay green.
+- **Confidence:** `confidence::confirmed` that the fast path is multi-pass and
+  `validateStringSpan`/the line-col loop are scalar per-byte (read at the cited
+  lines; old single-pass loop confirmed at 284b139). `confidence::suspected` that
+  the extra pass is a *net* slowdown — it is only clearly negative on short strings;
+  on long strings the dupe-vs-reallocs win likely dominates. Needs the micro-bench to
+  confirm sign and magnitude.
 
 ---
 

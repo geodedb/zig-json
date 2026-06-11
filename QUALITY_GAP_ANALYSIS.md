@@ -810,9 +810,165 @@ Read-only analysis; no product code modified.
 
 ---
 
+## Cycle-2 re-review (2026-06-11)
+
+Re-review of the Cycle-1 remediation (commits `284b139..HEAD`, +4285/-785 across `src/*.zig`).
+`zig build fmt-check` PASS (exit 0). `zig build` PASS (exit 0). `zig build test` PASS (exit 0).
+
+**Closure verification:** all QUAL-0001..QUAL-0034 findings marked `Closed (cycle 1)`
+were re-read against the new code and confirmed correctly fixed. In particular the
+high-value ones were traced end-to-end: QUAL-0001 (CBOR special-float lexemes now
+heap-owned), QUAL-0002 (`fetchRemove`-before-free eviction), QUAL-0003 (async number
+lexeme duped), QUAL-0004 (`@panic` gone; `getPool` returns `PoolError`, all three
+entry points degrade to sequential), QUAL-0005 (`std.enums.fromInt` guards both enum
+sites), QUAL-0006 (`allocPrint` exact-size, no `catch unreachable`), QUAL-0007/0008
+(CBOR `decodeTagged` depth + length bound by remaining bytes, `NestingTooDeep`),
+QUAL-0011/0015/0016 (unmarshal aliasing-aware `freeNumber`/`freeInternal` special-case,
+struct/slice partial-cleanup), QUAL-0013 (async `pending_key` transfer, single owner),
+QUAL-0024/0028 (jsonpath `resolveIndex` via `i128`, negative-step reverse, zero-step
+reject), QUAL-0017/0018 (encode formatter propagates / `encodeInt` arity). No closure
+was found incomplete; **no findings reopened.**
+
+**New findings:** six, all Low severity (no Critical/High/Medium introduced). They are
+error-path-only resource leaks (OOM-only), stale doc comments left after renames, and a
+minor semantic/observability gap. None affect the success path or normal inputs.
+
+| ID | Sev | File | Category | Title |
+|----|-----|------|----------|-------|
+| QUAL-0035 | Low | regex_ecma262.zig:178/184 | resource-leak | `parseAlternation` leaks moved `acc`/`branch` fragments on mid-build OOM |
+| QUAL-0036 | Low | regex_ecma262.zig:78 | maintainability | Stale `runNFA` doc reference after rename to `executeMatch` |
+| QUAL-0037 | Low | tokenizer.zig:175 | maintainability | Duplicated/stale `skipValue` doc comment stacked above new SEC-0002 block |
+| QUAL-0038 | Low | tokenizer.zig:188 | reliability | `skipValue` vs `readArray`/`readObject` depth check is off-by-one (semantic inconsistency) |
+| QUAL-0039 | Low | async.zig:1242 | api-contract | `AsyncIterator.next` returns `null` for parse error identically to EOF (no error accessor) |
+| QUAL-0040 | Low | regex_ecma262.zig:90 | reliability | `Frag.len()` `@intCast(... ) → u32` is an unchecked narrowing (OOM-gated, defensive only) |
+
+---
+
+## QUAL-0035: `parseAlternation` leaks moved `acc`/`branch` fragments on mid-build OOM
+
+- **Severity:** Low
+- **File:** src/regex_ecma262.zig:178, :184 (build loop :181-200)
+- **Category:** resource-leak
+- **Status:** Open
+- **Evidence:**
+
+  ```zig
+  var acc: Frag = branches.items[branches.items.len - 1];
+  branches.items[branches.items.len - 1] = .{};   // moved out; branches errdefer no longer covers acc
+
+  var idx: usize = branches.items.len - 1;
+  while (idx > 0) {
+      idx -= 1;
+      var branch = branches.items[idx];
+      branches.items[idx] = .{};                   // moved out; no errdefer on `branch`
+      var combined: Frag = .{};
+      errdefer combined.deinit(self.a);            // only `combined` is protected
+      ...
+      try combined.append(self.a, .{ .op = .split, ... });   // :192 can OOM
+      try combined.concat(self.a, &branch);                  // :193 can OOM
+      try combined.append(self.a, .{ .op = .jump, .x = 0 }); // :195 can OOM
+      try combined.concat(self.a, &acc);                     // :196 can OOM
+      acc = combined;
+  }
+  ```
+
+- **Why it matters:** `acc` (:178) and `branch` (:184) are moved out of `branches` (their slots zeroed, so the `branches` errdefer at :167-170 no longer frees them) but have **no errdefer of their own**. If any `try combined.append`/`try combined.concat` at :192-196 fails on OOM, only `combined` is freed — `acc` and `branch` leak their `Instruction` lists (and any `ranges` allocations). `Frag.concat` (:104-120) also does not `deinit`/zero `other` on its own partial-append failure, so a mid-`concat` OOM leaks `branch`/`acc` too. Regex patterns may be attacker-influenced (the SEC-0005 rationale), so leaking compiler fragments under memory pressure is a real defect on the error path. Contrast `applyBounded` (:335-348), which keeps a live errdefer on every moved fragment and gets this right.
+- **Fix:** Add `errdefer acc.deinit(self.a);` after :178 and `errdefer branch.deinit(self.a);` after :184 (scoped so they do not double-free once `concat` has zeroed the source). Cleanest: make `Frag.concat` `deinit`+zero `other` even on its own error so consumed sources are always reclaimed.
+- **Acceptance criteria:** A `FailingAllocator`-driven test that compiles an alternation pattern (e.g. `"a|b|c"`) across every `fail_index` returns `error.OutOfMemory` and is leak-clean under a checking allocator.
+
+## QUAL-0036: Stale `runNFA` doc reference after rename to `executeMatch`
+
+- **Severity:** Low
+- **File:** src/regex_ecma262.zig:78
+- **Category:** maintainability
+- **Status:** Open
+- **Evidence:**
+
+  ```zig
+  /// layout `runNFA`/`addState` already expect.
+  ```
+
+  `runNFA` was renamed to `executeMatch` in this changeset (`grep runNFA` matches only this comment; the function is now at :537 and called at :25).
+- **Why it matters:** Dangling identifier in a doc comment misleads readers grepping for the matcher entry point.
+- **Fix:** Replace `runNFA` with `executeMatch` in the comment.
+- **Acceptance criteria:** `grep -n runNFA src/regex_ecma262.zig` returns nothing.
+
+## QUAL-0037: Duplicated/stale `skipValue` doc comment stacked above the new SEC-0002 block
+
+- **Severity:** Low
+- **File:** src/tokenizer.zig:175-176 (above the new SEC-0002 doc at :177-181)
+- **Category:** maintainability
+- **Status:** Open
+- **Evidence:**
+
+  ```zig
+  /// Skip the current value (object, array, or primitive)
+  /// Useful for efficiently skipping over values you don't need
+  /// Skip the current value without building it. SEC-0002: the skip is fully
+  /// iterative (no native recursion) and the nesting `depth` is a `usize`
+  /// checked against `opts.max_depth`, ...
+  pub fn skipValue(self: *Tokenizer) TokenizerError!void {
+  ```
+
+- **Why it matters:** The old two-line doc was left in place when the new SEC-0002 paragraph was prepended, producing a single contradictory/duplicated doc comment ("Skip the current value …" appears twice).
+- **Fix:** Delete the stale lines :175-176; keep only the SEC-0002 paragraph.
+- **Acceptance criteria:** `skipValue` carries a single coherent doc comment.
+
+## QUAL-0038: `skipValue` and `readArray`/`readObject` apply the depth bound off-by-one relative to each other
+
+- **Severity:** Low
+- **File:** src/tokenizer.zig:188 and :1169-1170 (`skipValue`) vs :630/:665 and reader twins :1515/:1550 (`readArray`/`readObject`)
+- **Category:** reliability
+- **Status:** Open
+- **Evidence:** `skipValue` starts `var depth: usize = 1;` and errors when `depth > self.opts.max_depth`; `readArray`/`readObject` start `depth` at 0 for the root and error when `depth >= max_depth`. The two public entry points therefore accept a slightly different maximum nesting for the same configured `max_depth`.
+- **Why it matters:** Each path is self-consistent and neither overflows or panics (so this is not a crash), but for a given `max_depth` the build path and the skip path disagree on the exact boundary by one level — a subtle behavioral inconsistency that can surprise callers who rely on `skipValue` and `readValue` rejecting the same documents.
+- **Fix:** Normalize both to the same convention (e.g. both check `depth > max_depth` with `depth` counting containers entered), and add a test asserting `skipValue` and `readValue` reject/accept the same nesting boundary.
+- **Acceptance criteria:** A test feeding a document nested exactly at `max_depth` and at `max_depth + 1` produces the same accept/reject verdict from `readValue` and `skipValue`.
+
+## QUAL-0039: `AsyncIterator.next` cannot distinguish a parse error from end-of-stream
+
+- **Severity:** Low
+- **File:** src/async.zig:1242 (`next` returns `?json.Value`; error recorded in `parser.last_error`)
+- **Category:** api-contract
+- **Status:** Open
+- **Evidence:** The newly-implemented `next` (QUAL-0023) returns `null` for end-of-stream, "need more data", **and** a malformed-input parse error alike; `AsyncIterator` exposes no public accessor for `parser.last_error`, so a consumer cannot tell "stream finished" from "the stream was malformed and truncated."
+- **Why it matters:** This is not a regression (the prior stub always returned `null`), but the real implementation now silently truncates a malformed stream as if it were a clean EOF — the same data-integrity footgun flagged for the synchronous reader in QUAL-0014, but on the async iterator surface.
+- **Fix:** Add `pub fn lastError(self: *Self) ?ParseError { return self.parser.last_error; }` (or have `next` return `!?json.Value`) and document that `next() == null` may indicate an error the caller must check.
+- **Acceptance criteria:** A test that feeds malformed JSON to the iterator can observe the error (via `lastError()` or a returned error) rather than only an indistinguishable `null`.
+
+## QUAL-0040: `Frag.len()` narrows `usize → u32` with an unchecked `@intCast`
+
+- **Severity:** Low
+- **File:** src/regex_ecma262.zig:89-90
+- **Category:** reliability
+- **Status:** Open
+- **Evidence:**
+
+  ```zig
+  fn len(self: *const Frag) u32 {
+      return @intCast(self.items.items.len);
+  }
+  ```
+
+- **Why it matters:** Deeply nested bounded repetitions (e.g. `((a{1000}){1000}){1000}…`) multiply the instruction count; exceeding `maxInt(u32)` would make this `@intCast` a safety-checked panic. In practice OOM triggers first (>2^32 `Instruction`s needs >100 GB), so it is allocator-gated rather than crafted-input-reachable in realistic environments — hence Low/defensive. The bounded-repetition multiplier is already capped via checked `std.math.mul`/`add` (:295-311), which makes the `u32` instruction count the remaining unguarded narrowing.
+- **Fix:** Use `std.math.cast(u32, self.items.items.len) orelse return error.InvalidPattern` (requires making `len` fallible) or document the OOM gating explicitly so the invariant is intentional.
+- **Acceptance criteria:** Either `len` returns an error on overflow, or a comment documents that the instruction count is provably `< 2^32` before any allocator could satisfy it.
+
+---
+
 ### Notes on patterns checked and judged safe (to bound false positives)
 
 - The `parser.zig` and `schema.zig compile` paths use arena allocators with `errdefer arena.deinit()`, so per-allocation leaks there are covered by arena teardown (not flagged).
 - The 20 remaining `catch unreachable` on `bufPrint` (time.zig, schema_gen.zig:323/336, patch.zig:601, encode.zig string paths) format bounded integers into ≥32/64-byte buffers and are safe.
 - CBOR `readBytes` bounds-checks before slicing and clamps string lengths by `max_string_len`; the streaming decoder appends incrementally and is not subject to QUAL-0008.
 - Patch `.move`/`.copy` deep-clone the borrowed source before removing it; no double-free found there.
+
+### Cycle-2 notes on changed code judged safe (to bound false positives)
+
+- **encode.zig surrogate sites** (:653-654, emitter.zig:284-285/:474-475): reached only after `decoded.valid == true` and `cp > 0xFFFF`; validity flows from `unicode.isValidUtf8Seq`, which rejects surrogates and `cp > 0x10FFFF`, so `cp - 0x10000` cannot underflow and the `@intCast` to `u16` cannot overflow. Lone/invalid surrogates take the `�` branch.
+- **encode.zig `toValueInternal`** `lexeme = try allocPrint(...)` then `normalizeDigits`/`parseNumber` has an OOM-only leak of `lexeme`, but it is **pre-existing** (the old code had the identical `const lexeme = try allocator.dupe(...)` before `normalizeDigits` with no `errdefer`); Cycle-1 only swapped `dupe(bufPrint)` for `allocPrint`. Not introduced by this changeset — not a new finding.
+- **time.zig** `@intCast(year)`/`@intCast(date.year)` to `u32` (:526/:797/:804) are all guarded by `validateUnixSeconds` (years 0..9999, so non-negative) called from every public entry; the MONOTONIC `@intCast(ts.sec)` is bench-only and non-negative since boot.
+- **number.zig** modular-arithmetic `@intCast` narrowings (`r = @intCast((@as(u128, r) * 10 + (c - '0')) % div_val)` etc.) are provably in range (`x % div_val < div_val ≤ maxInt(u64)`); `n.digits` contains only validated ASCII digits so `c - '0'` is safe; `exp_diff` is `i64`-guarded and fed to O(log n) `powMod`/`bigIntMultipleOf`.
+- **cbor.zig** `length > self.data.len - self.pos`: `readArgument` runs first and `readByte` guards `pos >= data.len`, so `data.len - pos` never underflows; the `@intCast(length)` to `ensureTotalCapacityPrecise` runs only after the bound check.
+- **jsonld.zig** `processContextDepth` `.arr` branch: the inner errdefer frees `current` only when `current != result`, and the success path frees `result` (≠ `current`) once; `acc`/`result` are always distinct objects, so no double-free across the inner/outer errdefers.
+- **schema.zig** `addError`: each duped field has its own immediately-following `errdefer`, freed in reverse order on a later-field OOM; on append-success no errdefer fires. Both `$ref` and `$dynamicRef` record the unresolved-ref error; no `catch {}`/`catch continue` survives in the `if`/`not`/`anyOf`/`oneOf`/`contains` evaluators (only the benign best-effort cache `put` catches remain).

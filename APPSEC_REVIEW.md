@@ -347,3 +347,99 @@ recurrence; add fuzz targets (parse, cborDecode, unmarshal, regex compile) under
 *Cross-references:* `SECURITY_GAP_ANALYSIS.md` (SEC-0001..SEC-0021) and
 `QUALITY_GAP_ANALYSIS.md` (QUAL-0001..QUAL-0032). Net-new findings from this pass:
 **SEC-0016..SEC-0021**.
+
+---
+
+## Cycle-2 addendum — re-review of the cycle-1 remediation (2026-06-11)
+
+**Scope.** Independent defensive re-review of the cycle-1 remediation diff
+`284b139..HEAD` (14 commits, +4285/-785 across `src/`), threat model unchanged
+(untrusted JSON/CBOR/JSON-LD/JSONPath/schema/pattern/timestamp bytes; Debug/ReleaseSafe
+= panic-on-UB-trigger, ReleaseFast = UB). Method: read every changed file's diff +
+current state, grep changed lines for risky casts/negations/indexing, and
+confirm-or-refute each cycle-1 High fix and each rewrite for **new** vulnerabilities,
+with `file:line` code evidence. Special attention (per the rewrite risk surface): the
+regex Pike-NFA rewrite, the parser no-escape SIMD fast-path, new input-reachable
+integer casts, and depth-limit consistency across every recursive walker.
+
+### Risk-posture delta — improved, materially
+
+Cycle-1 closed the entire SEC-0001..SEC-0021 set (and the QUAL memory-safety
+criticals). All **High** items were independently re-confirmed fixed and **not
+bypassable** (evidence below). The dominant residual class is no longer
+memory-corruption or trivially-triggered DoS — it is two **incomplete-coverage**
+recursion/expansion gaps that the rewrites themselves introduced. Net posture:
+**HIGH → MEDIUM** for a service feeding untrusted bytes to this library, gated on
+closing SEC-0025 (the one new High).
+
+### Cycle-1 High-severity items RE-CONFIRMED fixed (8 of 8)
+
+- **SEC-0001** (CBOR tag depth) — `decodeTagged` increments `self.depth` (defer dec)
+  before recursing on **both** the self-describe and generic tag paths (one-shot
+  cbor.zig:771-781; streaming :1463); `decodeValue` re-checks `depth > max_depth`
+  (:444). No tag path bypasses the cap. **Sound.**
+- **SEC-0002** (streaming tokenizer depth) — depth threaded through
+  `readValueDepth`/`readArray`/`readObject` + reader twins, checked on every container
+  entry; `skipValue` rewritten iterative with a `usize` depth (no u16 overflow); partial
+  containers freed via `errdefer`. **Sound.**
+- **SEC-0003** (`multipleOf` zero-pad) — `isMultipleOf` uses modular exponentiation
+  (`powMod`, O(log exp_diff)); no `page_allocator` append loop sized by `exp_diff`.
+  **Sound.**
+- **SEC-0004** (i32 exponent overflow) — saturating `*|`/`+|`/saturating-negation +
+  checked fractional-digit subtract in both `number.zig` and the streaming
+  `parseNumberToken`. **Sound.**
+- **SEC-0005** (regex `{n}` cap) — `applyBounded` enforces `max_repeat=1000` on both
+  `n` and `m` with overflow-checked `std.math.mul/add` **before** appending. **Sound for
+  a single quantifier** — but see SEC-0025: the cap does not bound the *product* of
+  nested quantifiers.
+- **SEC-0008** (regex O(n·budget)) — `executeMatch` is now a single-pass Pike-NFA with
+  one **global** `Budget` decremented on every epsilon-closure expansion
+  (regex_ecma262.zig:646, inside the closure `while`) and every per-thread char
+  transition (:575); per-PC dedup (`in_list`, :651-652) caps closure work at O(program)
+  per position and prevents quadratic thread blow-up; PC always bounds-checked before
+  deref (:650). Worst-case work is O(max_steps), independent of input length. The matcher
+  indexes input safely (`sp >= input.len` guard at :568). **Sound.**
+- **SEC-0017** (JSONPath slice overflow) — both positive- and negative-step loops advance
+  via `std.math.add(i64, i, step) catch break`; every `i64→usize` array index is guarded
+  by `i >= 0 and i < len`; minInt negation done in i128. **Sound.**
+- **SEC-0021** (serialize/clone depth) — `emitValue`, `encode.encodeValue`/
+  `encodeJsonValue`, and `unmarshal` clone/free walkers thread depth vs
+  `max_serialize_depth`/`max_value_depth` (256) → `error.DepthLimit`. **Sound for the
+  buffered paths** — but see SEC-0026: the *streaming* `Encoder.writeValue` sibling was
+  missed.
+
+Also re-confirmed sound: SEC-0006/0009 (CBOR bounded alloc + leak-clean errdefer; no
+`data.len - pos` underflow), SEC-0007 (time range-validation + closed-form
+days-to-date), SEC-0010 (u128/big-int modulus, bounded work), SEC-0011/0012/0013/0014
+(jsonpath depth, O(n) leading-zero, reader UTF-8 validation, owned fractional digits),
+SEC-0016 (parallel ceiling-division full coverage + `assert(i == len)`, no
+uninitialized read), SEC-0018/0019 (JSON-LD `@context` depth + dup-`@id` getOrPut leak
+fix + eviction-UAF fix), SEC-0020 (U+2028/2029 always escaped via validating
+`decodeScalar` in **both** emitter and encode paths), QUAL-0001/0003 memory-safety
+(CBOR NaN/Inf owned lexeme; async owned number bytes). **The parser no-escape SIMD
+fast-path is bounds-safe:** `scanStringSIMD` returns `null` or an index strictly
+`< slice.len`, so `first_abs < input.len` and every `input[body_start..first_abs]`
+slice is in-bounds; `validateStringSpan` preserves the exact reject-set (control
+`< 0x20`, `utf8SeqLen` + `pos+seq_len > input.len` bound + `isValidUtf8Seq` rejecting
+overlongs/surrogates) before advancing.
+
+### NEW findings (4) — all in the rewrite/coverage surface
+
+| ID | Sev | File:line | Class |
+|----|-----|-----------|-------|
+| **SEC-0025** | **High** | regex_ecma262.zig:287 | Nested bounded quantifiers multiply at compile time (`(((a{1000}){1000}){1000})` → ~40 GB); `max_repeat` caps each `{n}` but not the product. **Introduced by the cycle-1 alternation/groups rewrite.** |
+| **SEC-0026** | Medium | emitter.zig:178 | Streaming `Encoder.writeValue` (public `json.streamingEncoder`) recurses with no depth bound — SEC-0021 fixed only the buffered walkers. **Incomplete cycle-1 fix.** |
+| **SEC-0027** | Medium | regex_ecma262.zig:145 | Regex compiler recursive descent (groups) has no depth bound → stack overflow on `(((…)))`. **Introduced by the cycle-1 rewrite** (groups were no-ops at base). |
+| **SEC-0028** | Low | schema.zig:1070 | `$ref` depth cap is a bare `return;` (no `addError`) → fail-OPEN validation bypass past `max_ref_depth`. Pre-existing, but contradicts the cycle-1 fail-closed `$ref` claim. |
+
+SEC-0025 is the only release-blocker introduced by the remediation; it is the natural
+(and anticipated) hazard of giving the regex engine real group + bounded-repetition
+semantics. SEC-0026/0027 are one-line/one-counter fixes that extend the existing depth
+convention to the two walkers the cycle-1 work did not reach. SEC-0028 should record an
+error on the depth-cap path so `$ref` truncation fails closed like the unresolved-`$ref`
+branch. None are memory-corruption; all are bounded-resource / fail-open DoS-class.
+
+**Conclusion.** The cycle-1 remediation is sound: every High is genuinely closed and
+none are bypassable. The residual risk is the rewrite's own new recursion/expansion
+coverage gaps (SEC-0025..0027) plus one pre-existing fail-open (SEC-0028) — recorded in
+`SECURITY_GAP_ANALYSIS.md` for a cycle-3 pass. Net direction: **risk reduced**.

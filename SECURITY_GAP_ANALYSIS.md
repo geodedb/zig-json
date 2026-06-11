@@ -38,6 +38,13 @@ memory-safety defects.
 | SEC-0019 | Medium | dos / memory-leak | src/jsonld.zig:956 | `generateNodeMap` deep-clones each ancestor subtree (O(n²) memory) and leaks the prior node on duplicate `@id` overwrite |
 | SEC-0020 | Low | injection / output-encoding | src/emitter.zig:259 | U+2028/U+2029 emitted raw by default (JS string-literal breakout when JSON is embedded in `<script>`/JSONP); escape path uses non-validating `decodeUtf8` |
 | SEC-0021 | Medium | dos | src/emitter.zig:329 | `emitValue` / `encode.encodeJsonValue` / `unmarshal.cloneValue` / `freeClonedValue` serialization+clone tree-walkers recurse with no depth bound over attacker `Value` |
+| SEC-0022 | High | memory-safety / use-after-free | src/tokenizer.zig:622 | Reader-path `Number.lexeme` aliases the reused/freed `number_buffer` (cycle-1 owned `digits` but not `lexeme`) → dangling pointer; serializing a `readValueFromReader` value is a UAF |
+| SEC-0023 | Medium | dos / validation-bypass | src/number.zig:217 | New `isMultipleOf` fast/slow paths assume digit-only `digits`; CBOR `NaN`/`Infinity`/float `digits` (`.`/`e`) make `(c - '0')` underflow → panic / wrong modulus via schema `multipleOf` |
+| SEC-0024 | Low | dos | src/tokenizer.zig:1108 | Reader-stream `Token.offset`/`line`/`col` are `u32`; `@intCast(total_read)` / `+= 1` overflow → panic on >4 GiB attacker streams (newly reachable via SEC-0002 streaming) |
+| SEC-0025 | High | dos / resource-exhaustion | src/regex_ecma262.zig:287 | **Net-new (cycle-1 regex rewrite).** Nested bounded quantifiers multiply at compile time: `applyBounded` clones the whole inner fragment `n` times, and the new group support lets `((a{1000}){1000}){1000}` expand to ~10⁹ instructions (~40 GB). `max_repeat=1000` caps each `{n}` individually but there is no total-instruction ceiling → OOM at `Regex.compile` of a ~25-byte schema `pattern`. |
+| SEC-0026 | Medium | dos | src/emitter.zig:178 | **Net-new (incomplete SEC-0021 fix).** Streaming `emitter.Encoder.writeValue` (public via `json.streamingEncoder`) recurses on `.arr`/`.obj` with no depth bound; SEC-0021 added `max_serialize_depth` only to the buffered `emitValue`/`encodeJsonValue` walkers, missing this sibling. A deep attacker/hand-built `Value` overflows the native stack. |
+| SEC-0027 | Medium | dos / resource-exhaustion | src/regex_ecma262.zig:145 | **Net-new (cycle-1 regex rewrite).** The recursive-descent regex compiler (`parseAlternation`→`parseConcat`→`parseAtom`→`parseAlternation` for groups) has no recursion-depth bound; a deeply nested-group `pattern` (`(((…)))`) overflows the native stack at compile time. Groups were inert no-ops at base 284b139, so this recursion path is new. |
+| SEC-0028 | Low | validation-bypass | src/schema.zig:1070 | **Pre-existing; contradicts the cycle-1 fail-closed `$ref` claim.** `validateNode`'s `max_ref_depth` cap is a bare `return;` with no `addError`, so a `$ref` chain exceeding the cap drops all deeper constraints and the subtree validates with zero errors (fail-OPEN). The cycle-1 QUAL-0009 fix made the *unresolved*-`$ref` branch fail closed but left the *depth-exhausted* branch fail open. |
 
 ---
 
@@ -909,3 +916,343 @@ not cover.
   configurable limit (consistent with the parser's `max_depth`).
 - **Acceptance criteria:** `stringify` / `encode` / clone of a programmatically built
   1e6-deep array returns an error rather than crashing.
+
+---
+
+## Net-new findings — cycle-2 re-review 2026-06-11
+
+Cycle-2 verified all of SEC-0001..SEC-0021 against the post-remediation code and
+confirmed every `Closed (cycle 1)` resolution is real and complete (depth bounds,
+checked arithmetic, the regex Pike-NFA global budget + `{n,m}` cap, the CBOR
+length/leak/depth fixes, the parser SIMD no-escape fast-path bounds, async number
+ownership, time range validation, JSONPath overflow-safe slice advance). The
+following are **new** defects introduced or left by the cycle-1 changes.
+
+## SEC-0022: Reader-path `Number.lexeme` is a dangling pointer into the reused/freed number buffer
+
+- **Severity:** High
+- **File:** src/tokenizer.zig:622 (`parseNumberToken` sets `.lexeme = lexeme`),
+  fed by the reader `scanNumber` returns at src/tokenizer.zig:1424, 1447, 1473
+  (`.bytes = self.number_buffer.items`); buffer cleared at src/tokenizer.zig:1393
+  (`number_buffer.clearRetainingCapacity()`) and freed at src/tokenizer.zig:1086
+  (`number_buffer.deinit`); reader entry src/tokenizer.zig:1503
+  (`parseNumberToken(tokenizer.allocator, token.bytes)`).
+- **Category:** memory-safety (use-after-free / dangling pointer) — CWE-416,
+  CWE-825. Regression introduced by the SEC-0014 / GAP-0001 ownership change.
+- **Status:** Open
+- **Evidence:**
+
+```zig
+// tokenizer.zig:507-509 — freeValue, the cycle-1 contract:
+//   "parseNumberToken now owns the digit buffer; lexeme is a borrowed slice
+//    into the tokenizer input/number buffer and is not freed."
+.num => |n| allocator.free(n.digits),
+
+// tokenizer.zig:618-626 — parseNumberToken: digits is duped (owned) but
+// lexeme is stored borrowed:
+const digits = allocator.dupe(u8, normalized) catch return error.OutOfMemory;
+...
+return .{ .lexeme = lexeme, .sign = sign, .digits = digits, .exp10 = exp10 };
+
+// tokenizer.zig:1424 (reader scanNumber) — token.bytes aliases the buffer:
+.bytes = self.number_buffer.items,
+// tokenizer.zig:1393 — cleared at the start of EVERY number scan:
+self.number_buffer.clearRetainingCapacity();
+```
+
+On the **in-memory** path `token.bytes = self.input[num_start..self.pos]`
+(tokenizer.zig:464) aliases the caller-owned input, which outlives the value, so
+the borrow is safe. On the **reader** path `token.bytes` aliases
+`number_buffer.items`, which is `clearRetainingCapacity()`'d and overwritten on
+the next number token and `deinit`'d when the tokenizer is destroyed. The
+cycle-1 fix duped `digits` to make it owned but left `lexeme` borrowing this
+ephemeral buffer.
+
+- **Why exploitable:** `json.readValueFromReader` over `[1.5, 2.5]` decodes the
+  first number (`arr[0].num.lexeme` → buffer), then `readArrayFromReader` calls
+  `next()` for the second number, which `clearRetainingCapacity()`s and
+  rewrites the buffer — so `arr[0].num.lexeme` now reads `"2.5"` (corruption),
+  and after the tokenizer is `deinit`'d every reader-produced number's `lexeme`
+  is freed memory. The serializers read `lexeme` directly
+  (`emitter.zig:182,347,370`; `encode.zig:788,1072`), so `stringify`/`encode`/
+  `debugJson` of any value obtained from `readValueFromReader` emits corrupted
+  bytes or reads freed heap (UAF). Single untrusted stream → use-after-free.
+- **Remediation:** On the reader path, dupe the lexeme too (own it exactly like
+  `digits`) and free it in `freeValue` for reader-produced values; or set
+  `.lexeme = digits` (alias the owned buffer) so it is never the ephemeral
+  number buffer. Do not change the in-memory path (its borrow is sound). If a
+  unified `freeValue` must serve both paths, track lexeme ownership explicitly.
+- **Acceptance criteria:** Under `std.testing.allocator`, build a `Value` from
+  `readValueFromReader` of `[1.5, 2.5]`, `deinit` the tokenizer, then `stringify`
+  the value: it must emit `[1.5,2.5]` byte-exact with no UAF/leak. A test that
+  reads `arr[0].num.lexeme` after the second number is decoded must still see
+  `"1.5"`.
+
+## SEC-0023: `isMultipleOf` fast/slow paths assume digit-only `digits`; CBOR-decoded floats/NaN/Infinity underflow `(c - '0')` → panic / validation bypass
+
+- **Severity:** Medium
+- **File:** src/number.zig:217 (u64 fast-path hot loop `(c - '0')`),
+  src/number.zig:315 (`setFromDecimal` big-int fallback `c - '0'`), reached from
+  src/schema.zig:1167 (`isMultipleOf(num, mult)`); non-digit `digits` produced by
+  src/cbor.zig:835/839/842 (`"NaN"`/`"Infinity"`) and src/cbor.zig:849-853 /
+  1482/1490/1498 (float `bufPrint("{d}")` yields `.`/`e`).
+- **Category:** dos (panic) / validation-bypass — CWE-191 (integer underflow),
+  CWE-754. The cycle-1 rewrite of `isMultipleOf` (SEC-0003/0010) made this
+  digit-only loop the primary path while marking the finding Closed, but never
+  enforced the `digits`-is-decimal-only invariant that CBOR violates.
+- **Status:** Open
+- **Evidence:**
+
+```zig
+// number.zig:215-222 — new u64 fast path, no digit validation:
+var r: u64 = 0;
+for (n.digits) |c| {
+    r = @intCast((@as(u128, r) * 10 + (c - '0')) % div_val);  // c may be '.', 'e', 'N'…
+}
+// number.zig:315 — big-int fallback, same assumption:
+try m.addScalar(m, @as(u64, c - '0'));
+
+// cbor.zig:835 — NaN sets digits to "NaN":
+return .{ .num = .{ .lexeme = lexeme, .sign = 1, .digits = lexeme, .exp10 = 0 } }; // lexeme = "NaN"
+// cbor.zig:849-853 — finite float digits = bufPrint("{d}", f64)  → e.g. "3.14", "1.5e20"
+```
+
+`json.validate(a, schema, inst, o)` (src/json.zig:490) accepts an arbitrary
+`Value`. A CBOR-decoded number reaches `validateNumber` → `isMultipleOf` whenever
+the schema has `multipleOf` (no `isInteger` guard at schema.zig:1166-1170). For
+`digits = "NaN"`, `'N' - '0' = 0x4E - 0x30 = 30` (no underflow but a nonsense
+modulus → wrong result); for `digits = "3.14"`, `'.' - '0' = 0x2E - 0x30`
+underflows `u8` → **safety-checked panic** in Debug/ReleaseSafe, UB/wrong result
+in ReleaseFast.
+
+- **Why exploitable:** A service that `cborDecode`s untrusted CBOR and validates
+  the result against a schema containing `multipleOf` crashes (DoS) on any
+  fractional or NaN/Infinity CBOR number, or — in ReleaseFast — computes a bogus
+  modulus and accepts/rejects values incorrectly (validation bypass). The JSON
+  parser path is unaffected because `parseNumber` guarantees decimal-only
+  `digits`; the defect is the unenforced cross-producer invariant.
+- **Remediation:** Make `isMultipleOf` defensive: short-circuit (return `false`,
+  i.e. "not a multiple") when `n.digits` or `div.digits` contains a non-`[0-9]`
+  byte, or when the number is non-finite (NaN/Infinity). Better, normalize the
+  CBOR float producer so `digits` is always decimal-only with `exp10` carrying
+  the scale (mirroring `number.parseNumber`), and treat NaN/Infinity as an
+  explicit non-numeric kind that schema numeric keywords reject up front.
+- **Acceptance criteria:** Validating a CBOR-decoded `3.14`, `NaN`, and
+  `Infinity` against `{"type":"number","multipleOf":2}` returns a defined result
+  (not a multiple) with no panic in Debug/ReleaseSafe.
+
+## SEC-0024: Reader-stream `Token.offset` (`u32`) and `line`/`col` (`u32`) overflow on >4 GiB streams → panic
+
+- **Severity:** Low
+- **File:** src/tokenizer.zig:48 (`offset: u32`), :46 (`col: u32`), :44 (`line: u32`);
+  reader token returns at src/tokenizer.zig:1108 (`.offset = @intCast(self.total_read)`),
+  1120-1476; reader `col`/`line` increments at src/tokenizer.zig:1219-1222
+  (`self.col += 1` / `self.line += 1`).
+- **Category:** dos (panic) — CWE-190 (integer overflow). Pre-existing field
+  widths; reachable specifically because the cycle-1 SEC-0002 work enabled
+  bounded, indefinitely-long streaming reads from an attacker Reader.
+- **Status:** Open
+- **Evidence:**
+
+```zig
+// tokenizer.zig:48 — Token.offset is u32, but pos/total_read are usize:
+offset: u32,
+// tokenizer.zig:1108 — reader path casts the running stream offset:
+.offset = @intCast(self.total_read),   // total_read: usize, panics once > maxInt(u32)
+// tokenizer.zig:1219-1222 — per-byte u32 increments on the reader path:
+self.col += 1;                          // overflows at 2^32 cols on one line
+```
+
+- **Why exploitable:** The in-memory path is bounded by `ParseOptions.max_bytes`,
+  but `readValueFromReader` consumes an attacker-controlled Reader with no byte
+  cap. After the stream passes 4 GiB (`total_read > maxInt(u32)`), the next
+  token's `@intCast(self.total_read)` to `u32` is a checked illegal cast →
+  process abort (DoS) in Debug/ReleaseSafe (UB in ReleaseFast). The `col`/`line`
+  `+= 1` increments overflow on a single >4 Gi-byte line slightly earlier. An
+  attacker streaming a multi-GB whitespace/array prefix crashes the consumer
+  before a complete document is ever delivered.
+- **Remediation:** Widen `Token.offset`/`line`/`col` to `u64`/`usize`, or
+  saturate (`std.math.cast(u32, x) orelse maxInt(u32)`) and use `+|=` for the
+  increments; alternatively impose a configurable byte budget on the reader path.
+- **Acceptance criteria:** A reader tokenizer that has consumed > 4 GiB returns
+  tokens (or a defined limit error) without panicking on the offset cast or the
+  `col`/`line` increment.
+
+---
+
+## Net-new findings — appsec CYCLE-2 pass 2026-06-11
+
+The following were found by an independent OWASP-2025 + memory-safety re-review of
+the cycle-1 remediation diff (`284b139..HEAD`, +4285/-785 across `src/`). The
+cycle-1 High-severity fixes were all independently re-confirmed sound (see the
+`APPSEC_REVIEW.md` Cycle-2 addendum). These four are defects **introduced by the
+cycle-1 rewrites** (SEC-0025/0026/0027) or a **fail-open gap the cycle-1 fix did not
+close** (SEC-0028). The rewrites — the regex Pike-NFA + alternation/groups rewrite
+and the serialization depth-bound work — were, as expected, the highest new-vuln
+risk surface.
+
+## SEC-0025: Nested bounded quantifiers multiply at compile time → ~40 GB instruction allocation
+
+- **Severity:** High
+- **File:** src/regex_ecma262.zig:287 (`applyBounded`, clone loops :335-349); no
+  total-instruction ceiling in `compilePattern` (src/regex_ecma262.zig:515); reached
+  from src/schema.zig:401 (`pattern`) and :457 (`patternProperties`).
+- **Category:** dos / resource-exhaustion (OWASP A04 Insecure Design; CWE-1333
+  ReDoS-adjacent / CWE-400 Uncontrolled Resource Consumption)
+- **Status:** Open — **net-new (introduced by the cycle-1 regex rewrite)**
+- **Why net-new:** At base `284b139`, bounded repetition repeated only the **single
+  last instruction** (`last_inst`) and `(`/`)`/`|` were inert "simplified handling"
+  no-ops, so a group could not compose a fragment and `{n}` could not multiply. The
+  cycle-1 rewrite (commit `902e5c8`, "alternation+groups") introduced real group
+  fragments plus `cloneFrag`/`concat` composition — correct ECMA-262 behavior, but
+  it makes nested `{n}` quantifiers multiply.
+- **Evidence:**
+
+```zig
+// applyBounded clones the ENTIRE inner fragment `min` (+ optional) times:
+for (0..min) |_| {
+    var copy = try self.cloneFrag(atom);   // deep-copies all of `atom`'s instructions
+    try out.concat(self.a, &copy);
+}
+const optional = max - min;
+for (0..optional) |_| {
+    var copy = try self.cloneFrag(atom);
+    var opt = try self.applyOptional(&copy);
+    try out.concat(self.a, &opt);
+}
+```
+
+`max_repeat = 1000` (src/regex_ecma262.zig:72) is checked only on the **per-quantifier
+digit value** (`if (min > max_repeat) ...`, :297/:311), never on the cumulative emitted
+instruction count. There is no ceiling in `compilePattern` (the only post-parse work is
+appending one `match_end`, :523).
+
+- **Why exploitable:** A schema `pattern` of `(((a{1000}){1000}){1000})` (~25 bytes)
+  expands `1000 → 10⁶ → 10⁹` `Instruction` structs (~40 bytes each → ~40 GB) through
+  the schema arena allocator **before** `executeMatch` / the global step budget ever
+  runs (the budget bounds match-time work, not compile-time expansion). Even the
+  two-level `(a{1000}){1000}` (~10⁶ instructions, tens of MB) is a cheap amplifier.
+  Trivial remote DoS against any service compiling an attacker-supplied `pattern` /
+  `patternProperties`.
+- **Remediation:** Track a running total instruction count across all
+  `concat`/`cloneFrag` operations (or check `out.len()` after each expansion in
+  `applyBounded`, and a program-wide budget in `compilePattern`) and return
+  `error.InvalidPattern` once a hard ceiling (e.g. `max_repeat`, or a few × 10⁴) is
+  exceeded.
+- **Acceptance criteria:** `Regex.compile("(((a{1000}){1000}){1000})", a)` returns
+  `error.InvalidPattern` in O(1) memory; `(a{50}){50}` still compiles and matches.
+
+## SEC-0026: Streaming `Encoder.writeValue` recurses with no depth bound (incomplete SEC-0021 fix)
+
+- **Severity:** Medium
+- **File:** src/emitter.zig:178 (`Encoder.writeValue`, recursive calls :187 array,
+  :195 object); public via src/json.zig:232-237 (`StreamingEncoder` / `streamingEncoder`).
+- **Category:** dos (OWASP A04 Insecure Design; CWE-674 Uncontrolled Recursion)
+- **Status:** Open — **net-new (incomplete cycle-1 SEC-0021 remediation)**
+- **Why net-new:** SEC-0021 (commit `c658e24`) added `max_serialize_depth` (256) +
+  `error.DepthLimit` to the buffered `emitValue` (src/emitter.zig:365) and
+  `encode.encodeJsonValue` walkers, and the `unmarshal` clone/free walkers — but the
+  **streaming** `emitter.Encoder.writeValue` is a separate `Value` walker that was not
+  touched. `self.depth` is maintained by `beginArray`/`beginObject` (src/emitter.zig:76,99)
+  purely for indentation and is **never** compared against `max_serialize_depth`.
+- **Evidence:**
+
+```zig
+pub fn writeValue(self: *Self, value: Value) Error!void {   // no depth check
+    switch (value) {
+        .arr => |arr| { try self.beginArray(); for (arr) |item| try self.writeValue(item); ... },
+        .obj => |obj| { try self.beginObject(); for (obj) |m| { ...; try self.writeValue(m.v); } ... },
+        ...
+    }
+}
+```
+
+- **Why exploitable:** `json.streamingEncoder(a, writer, .{}).writeValue(v)` on a
+  hand-built or CBOR-decoded (raised-`max_depth`) `Value` nested ~300 deep overflows the
+  native stack → SIGSEGV / panic. Parser-produced trees are bounded by `max_depth=256`,
+  but the public streaming-encoder API accepts any `Value`, exactly the gap SEC-0021 was
+  meant to close for serialization.
+- **Remediation:** Add `if (self.depth > max_serialize_depth) return error.DepthLimit;`
+  at the top of `writeValue` (the `error.DepthLimit` is already in the `Error` set), or
+  thread an explicit structural depth counter as `emitValue` does.
+- **Acceptance criteria:** `streamingEncoder(...).writeValue` of a ~261-deep array
+  returns `error.DepthLimit` rather than crashing; a within-bound tree still encodes.
+
+## SEC-0027: Regex compiler recursive descent has no depth bound → stack overflow on nested groups
+
+- **Severity:** Medium
+- **File:** src/regex_ecma262.zig:145 (`parseAlternation`), :208 (`parseConcat`),
+  :370 (`parseAtom` — recurses into `parseAlternation` for `(`); reached from
+  src/schema.zig:401/:457.
+- **Category:** dos / resource-exhaustion (OWASP A04 Insecure Design; CWE-674
+  Uncontrolled Recursion)
+- **Status:** Open — **net-new (introduced by the cycle-1 regex rewrite)**
+- **Why net-new:** At base `284b139` the parser was a flat byte loop with `(`/`)`
+  treated as inert no-ops (no nesting). The cycle-1 rewrite made the compiler a proper
+  recursive-descent parser (`parseAtom` recurses into `parseAlternation` on `(`,
+  src/regex_ecma262.zig:387) with **no depth counter** anywhere.
+- **Evidence:**
+
+```zig
+fn parseAtom(self: *Parser) ParseError!Frag {
+    switch (c) {
+        '(' => {
+            ...
+            var inner = try self.parseAlternation();   // unbounded recursion per group level
+            ...
+```
+
+- **Why exploitable:** An attacker `pattern` of `N` nested groups (`"(" ** N ++ "a" ++ ")" ** N`)
+  drives one `parseAtom`→`parseAlternation`→`parseConcat`→`parseQuantified`→`parseAtom`
+  cycle per level; a few tens of thousands of `(` overflow the thread stack at
+  `Regex.compile` time (before matching). DoS from a small schema `pattern`.
+- **Remediation:** Thread a `depth` field through `Parser` (incremented in `parseAtom`'s
+  `(` branch) checked against a configurable limit (e.g. 256, matching the parser's
+  `max_depth`); return `error.InvalidPattern` past it.
+- **Acceptance criteria:** `Regex.compile("(" ** 100000 ++ "a" ++ ")" ** 100000, a)`
+  returns `error.InvalidPattern` instead of crashing; small nested groups still compile.
+
+## SEC-0028: Schema `$ref` depth cap fails OPEN → validation bypass
+
+- **Severity:** Low
+- **File:** src/schema.zig:1070 (`validateNode`: `if (depth > ctx.opts.max_ref_depth) return;`)
+- **Category:** correctness / validation-bypass (OWASP A04/A10; CWE-755 Improper
+  Handling of Exceptional Conditions)
+- **Status:** Open — pre-existing (present at base `284b139:src/schema.zig:1058`), but
+  it **contradicts the cycle-1 fail-closed `$ref` claim** (QUAL-0009 / `APPSEC_REVIEW.md`
+  §4 "schema `$ref` recursion … bounded"), so it is recorded here as a distinct gap.
+- **Evidence:**
+
+```zig
+fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, inst_ptr: []const u8, depth: u16) !void {
+    if (depth > ctx.opts.max_ref_depth) return;   // bare return, NO addError → fail OPEN
+    ...
+    if (node.ref) |ref| {
+        if (ctx.getCachedRef(ref, node.base_uri)) |ref_node| {
+            try validateNode(ctx, inst, ref_node, inst_ptr, depth + 1);
+        } else {
+            try ctx.addError(...);                 // cycle-1 fixed the *unresolved* branch only
+        }
+    }
+}
+```
+
+The cycle-1 QUAL-0009 work made the **unresolved-`$ref`** branch fail closed
+(`addError`), but the **depth-exhausted** branch (`:1070`) still returns with no error,
+so any subschema reached past `max_ref_depth` (default 64) is skipped and contributes
+zero errors. (Note: `depth` is incremented **only** on the two `$ref`/`$dynamicRef` hops,
+:1087/:1097; the ~15 structural recursion sites pass `depth` unchanged, so the cap is a
+`$ref`-chain cap, not a structural-nesting cap — the structural-recursion DoS facet
+overlaps SEC-0021 / QUAL-0027's systemic-depth gap and is not re-numbered here.)
+
+- **Why exploitable:** A self-referential `$ref` cycle whose mandatory constraints sit
+  below depth 64 —
+  `{"$defs":{"a":{"allOf":[{"type":"string"},{"$ref":"#/$defs/a"}]}},"$ref":"#/$defs/a"}` —
+  validates instance `123` (a number) with **zero errors** once the cycle exceeds the cap:
+  the deep `type:string` constraint is silently dropped. A crafted schema can thus make
+  invalid instances pass.
+- **Remediation:** Make the depth-cap path record an error (`addError(... "$ref",
+  "max $ref depth exceeded")`) or return `error.MaxRefDepthExceeded`, so truncation fails
+  closed exactly like the unresolved-`$ref` branch.
+- **Acceptance criteria:** Validating the cyclic-`$ref` schema above against a
+  type-violating instance yields `ok = false`.
