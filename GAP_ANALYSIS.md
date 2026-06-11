@@ -15,7 +15,7 @@ reproductions were compiled and run where noted.
 |----|-------|----------|--------|
 | GAP-0001 | Streaming tokenizer mis-normalizes fractional numbers (`readValue`/`readValueFromReader`) | High | Broken |
 | GAP-0002 | ECMA-262 regex ignores alternation `\|` and groups `()` → wrong JSON Schema `pattern` results | High | Broken |
-| GAP-0003 | `AsyncIterator` is a stub: `next()` always returns `null`; documented `feed()` API does not exist | Medium | Stub |
+| GAP-0003 | `AsyncIterator` is a stub: `next()` always returns `null`; documented `feed()` API does not exist | Medium | Closed (cycle 1) |
 | GAP-0004 | JSON-LD remote context loading is a no-op placeholder | Medium | Stub |
 | GAP-0005 | Examples do not build — `examples/build.zig.zon` is missing | Medium | Broken |
 | GAP-0006 | CBOR tag support absent; documented `tag_datetime`/`use_definite_length`/`allow_unknown_tags` options do not exist | Medium | Partial |
@@ -95,7 +95,8 @@ reproductions were compiled and run where noted.
   ```
 
   Exposed as public API `json.AsyncIterator` (`src/json.zig:583`).
-- **Status:** Stub
+- **Status:** Closed (cycle 1)
+- **Resolution:** `AsyncIterator.next` is implemented: it drives a new trailing-tolerant `AsyncParser.parseNextValue` and yields one JSON value per call. Feeding `"[1,2,3]"` (in one or more chunks) yields `1`, `2`, `3` then `null` (the top-level array is unwrapped into its elements); a sequence of whitespace-separated top-level values (`1 2 3`, `{...}{...}`) yields each in turn. A `feed()` method was added as an alias for `addInput` (so the `docs/API.md:786` snippet now has a method to call), alongside `endInput` and an `iter.freeValue(value)` convenience; `addInput` remains and still works. Ownership of each yielded value transfers to the caller. Tests in `src/async.zig`: "AsyncIterator yields successive values (QUAL-0023/GAP-0003)" and "AsyncIterator unwraps array elements across chunks (GAP-0003)". Note: the documented `while (try iter.feed(chunk)) |value|` form (feed returning the value) is not adopted; `feed` returns `!void` and values are pulled via `next()` — reconciled additively without breaking `addInput`.
 - **Evidence:** `src/async.zig:1054-1058`:
 
   ```zig

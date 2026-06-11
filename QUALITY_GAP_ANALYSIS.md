@@ -111,7 +111,8 @@ Read-only analysis; no product code modified.
 - **Severity:** Critical
 - **File:** src/async.zig:819-823 (returned to caller via `parseAsync`/`AsyncParser`, buffer at :219 `appendSlice`, freed at :209 `deinit`)
 - **Category:** correctness
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** `parseNumber` now dupes the number lexeme into owned memory (`self.allocator.dupe(u8, self.input.items[start..self.pos])`) and points both `.lexeme` and `.digits` at that single allocation — mirroring how strings are duped. The async `freeValue` frees `.num.lexeme` once. Number Values returned from `parseAsync`/`AsyncParser.parse` now outlive the parser (no longer alias `self.input`), eliminating the use-after-free. Tests: "AsyncParser number lexeme survives parser deinit (QUAL-0003)" asserts the bytes are valid after deinit and that the returned slice is not a subslice of `self.input`, leak-clean under `std.testing.allocator`.
 - **Evidence:**
 
   ```zig
@@ -299,7 +300,8 @@ Read-only analysis; no product code modified.
 - **Severity:** High
 - **File:** src/async.zig:928-931 (field declared :163; only ever assigned `null` at :844, :883, :930)
 - **Category:** correctness
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** When an object member's value is itself a container parsed incrementally (`parseValue` returns `error.ContinueContainer`, pushing a new stack entry), the parent object entry's `pending_key` is now set to the member key instead of the key being freed/lost. This is done at both incremental sites — `continueContainer`'s object-value branch and `parseObject`'s first key/value — re-indexing the parent at `value_stack.len - 2` (the push may realloc the stack). `addValueToParent` then attaches the completed value to that key and clears `pending_key`, transferring key ownership to the new member (no double-free; `StackEntry.deinit` still frees a stranded `pending_key` on mid-parse failure). Test: "AsyncParser keeps nested-container members (QUAL-0013)" feeds `{"a":[1,2],"b":{"c":3}}` split across awkward chunk boundaries and asserts all members (including nested) are present, leak-clean.
 - **Evidence:**
 
   ```zig
@@ -494,7 +496,8 @@ Read-only analysis; no product code modified.
 - **Severity:** Medium
 - **File:** src/async.zig:1053-1058
 - **Category:** api-contract
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** `AsyncIterator.next` now drives a new `AsyncParser.parseNextValue` helper (a trailing-content-tolerant variant of `parseInternal`) that parses one top-level value at a time. The iterator yields a stream of whitespace-separated top-level values, and additionally unwraps a single top-level array into its elements (so `[1,2,3]` yields `1,2,3`). A `feed` alias for `addInput` and an `endInput` passthrough were added to match `docs/API.md`, plus an `iter.freeValue(value)` convenience; `addInput` is unchanged and still works. Tests: "AsyncIterator yields successive values (QUAL-0023/GAP-0003)" and "AsyncIterator unwraps array elements across chunks (GAP-0003)", both leak-clean.
 - **Evidence:**
 
   ```zig
@@ -532,7 +535,8 @@ Read-only analysis; no product code modified.
 - **Severity:** Medium
 - **File:** src/async.zig:722-746
 - **Category:** correctness
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** The `\u` escape handler in async `parseString` now replicates `parser.zig`/`tokenizer.zig` surrogate logic: a high surrogate (`0xD800–0xDBFF`) must be followed by `\uXXXX` with a low surrogate (`0xDC00–0xDFFF`); the pair is combined into the code point `0x10000 + ((cp1-0xD800)<<10) + (cp2-0xDC00)` and UTF-8 encoded via `std.unicode.utf8Encode`. Lone high or low surrogates return `error.InvalidEscape`. Test: "AsyncParser parseString surrogate pair (QUAL-0025)" asserts `"😀"` decodes to the 4 UTF-8 bytes `F0 9F 98 80` (😀) and that a lone surrogate errors.
 - **Evidence:** `\u` handling encodes the raw `u16` to UTF-8 with no surrogate-pair logic (unlike `tokenizer.parseUnicodeEscape`); a high/low surrogate `0xD800–0xDFFF` is emitted as a 3-byte sequence.
 - **Why it matters:** The async path produces malformed UTF-8 for inputs like `"😀"` (emoji) instead of the correct code point, and accepts lone surrogates that the synchronous tokenizer rejects — inconsistent, invalid output.
 - **Fix:** Decode surrogate pairs as in `tokenizer.parseUnicodeEscape`; reject lone surrogates with `error.InvalidEscape`.

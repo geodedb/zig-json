@@ -445,6 +445,59 @@ pub const AsyncParser = struct {
         return .{ .completed = value };
     }
 
+    /// Parse a single top-level value from the current position, leaving the
+    /// parser positioned (after trailing whitespace) at the start of the next
+    /// value. Unlike `parseInternal`, this does NOT reject trailing content —
+    /// it is the driver for `AsyncIterator`, which yields a stream of
+    /// whitespace-separated top-level values. (QUAL-0023 / GAP-0003)
+    fn parseNextValue(self: *Self) AsyncParseResult {
+        if (self.canceled) {
+            return .{ .err = .{
+                .code = .canceled,
+                .line = self.line,
+                .col = self.col,
+                .offset = self.pos,
+                .message = "Parse canceled",
+            } };
+        }
+
+        // Resume an in-progress container (e.g. split across chunks).
+        if (self.value_stack.items.len > 0) {
+            self.state = .parsing;
+            const result = self.continueContainer();
+            if (result == .completed) {
+                self.skipWhitespace();
+                self.state = .ready;
+            }
+            return result;
+        }
+
+        self.skipWhitespace();
+        if (self.pos >= self.input.items.len) {
+            self.state = .waiting_for_data;
+            return .{ .need_data = 1 };
+        }
+
+        self.state = .parsing;
+        const value = self.parseValue() catch |err| {
+            if (err == error.ContinueContainer) {
+                // Container parse started; finish it (possibly needing more
+                // data). continueContainer reports completion itself.
+                const result = self.continueContainer();
+                if (result == .completed) {
+                    self.skipWhitespace();
+                    self.state = .ready;
+                }
+                return result;
+            }
+            return self.handleError(err);
+        };
+
+        self.skipWhitespace();
+        self.state = .ready;
+        return .{ .completed = value };
+    }
+
     fn continueContainer(self: *Self) AsyncParseResult {
         while (self.value_stack.items.len > 0) {
             if (self.canceled) {
@@ -594,11 +647,27 @@ pub const AsyncParser = struct {
 
                     // Parse value
                     const val = self.parseValue() catch |err| {
+                        if (err == error.ContinueContainer) {
+                            // The value is itself a container parsed
+                            // incrementally; it was pushed onto the stack as the
+                            // new top. Stash `key` on this object entry (now the
+                            // parent, one below the new top) so the completed
+                            // value attaches to it via addValueToParent.
+                            // (QUAL-0013) The push may have reallocated
+                            // value_stack, so re-index rather than reuse `entry`.
+                            self.value_stack.items[self.value_stack.items.len - 2].pending_key = key;
+                            return self.handleError(err);
+                        }
                         self.allocator.free(key);
                         return self.handleError(err);
                     };
 
-                    entry.members.append(self.allocator, .{ .k = key, .v = val }) catch {
+                    // Re-index: parseValue does not push for primitives, but
+                    // guard against any stack growth invalidating `entry`.
+                    self.value_stack.items[self.value_stack.items.len - 1].members.append(
+                        self.allocator,
+                        .{ .k = key, .v = val },
+                    ) catch {
                         self.allocator.free(key);
                         freeValue(self.allocator, val);
                         return self.handleError(error.OutOfMemory);
@@ -725,23 +794,51 @@ pub const AsyncParser = struct {
                             return error.InvalidEscape;
                         }
                         const hex = self.input.items[self.pos..][0..4];
-                        const cp = std.fmt.parseInt(u16, hex, 16) catch return error.InvalidEscape;
+                        const cp1 = std.fmt.parseInt(u16, hex, 16) catch return error.InvalidEscape;
                         self.pos += 4;
                         self.col += 4;
                         self.bytes_since_yield += 4;
                         self.total_bytes_processed += 4;
 
-                        // Handle codepoint
-                        if (cp < 0x80) {
-                            try result.append(self.allocator, @intCast(cp));
-                        } else if (cp < 0x800) {
-                            try result.append(self.allocator, @intCast(0xC0 | (cp >> 6)));
-                            try result.append(self.allocator, @intCast(0x80 | (cp & 0x3F)));
-                        } else {
-                            try result.append(self.allocator, @intCast(0xE0 | (cp >> 12)));
-                            try result.append(self.allocator, @intCast(0x80 | ((cp >> 6) & 0x3F)));
-                            try result.append(self.allocator, @intCast(0x80 | (cp & 0x3F)));
+                        // Decode surrogate pairs into a single code point
+                        // (mirrors parser.zig/tokenizer.zig); reject lone
+                        // surrogates rather than emitting invalid UTF-8.
+                        // (QUAL-0025)
+                        var codepoint: u21 = cp1;
+                        if (cp1 >= 0xD800 and cp1 <= 0xDBFF) {
+                            // High surrogate must be followed by \uXXXX low.
+                            if (self.pos + 6 > self.input.items.len or
+                                self.input.items[self.pos] != '\\' or
+                                self.input.items[self.pos + 1] != 'u')
+                            {
+                                return error.InvalidEscape;
+                            }
+                            self.pos += 2;
+                            self.col += 2;
+                            self.bytes_since_yield += 2;
+                            self.total_bytes_processed += 2;
+
+                            const hex2 = self.input.items[self.pos..][0..4];
+                            const cp2 = std.fmt.parseInt(u16, hex2, 16) catch return error.InvalidEscape;
+                            if (cp2 < 0xDC00 or cp2 > 0xDFFF) {
+                                return error.InvalidEscape;
+                            }
+                            self.pos += 4;
+                            self.col += 4;
+                            self.bytes_since_yield += 4;
+                            self.total_bytes_processed += 4;
+
+                            codepoint = 0x10000 +
+                                (@as(u21, cp1 - 0xD800) << 10) +
+                                @as(u21, cp2 - 0xDC00);
+                        } else if (cp1 >= 0xDC00 and cp1 <= 0xDFFF) {
+                            // Lone low surrogate is invalid.
+                            return error.InvalidEscape;
                         }
+
+                        var utf8_buf: [4]u8 = undefined;
+                        const len = std.unicode.utf8Encode(codepoint, &utf8_buf) catch return error.InvalidEscape;
+                        try result.appendSlice(self.allocator, utf8_buf[0..len]);
                         continue;
                     },
                     else => return error.InvalidEscape,
@@ -816,7 +913,12 @@ pub const AsyncParser = struct {
             }
         }
 
-        const lexeme = self.input.items[start..self.pos];
+        // Dupe the lexeme into owned memory. Strings are duped in parseString,
+        // but numbers previously aliased `self.input.items`, which `addInput`
+        // can realloc and `deinit` frees — leaving the returned Value dangling
+        // (use-after-free). Own the bytes so the Value outlives the parser.
+        // (QUAL-0003 / PERF-0006 dangling part)
+        const lexeme = try self.allocator.dupe(u8, self.input.items[start..self.pos]);
         return .{ .num = .{
             .lexeme = lexeme,
             .sign = if (lexeme[0] == '-') @as(i8, -1) else @as(i8, 1),
@@ -907,7 +1009,18 @@ pub const AsyncParser = struct {
         }
         self.advance();
 
-        const val = try self.parseValue();
+        const val = self.parseValue() catch |err| {
+            if (err == error.ContinueContainer) {
+                // First member's value is itself a container parsed
+                // incrementally; it was pushed on top of this object entry.
+                // Stash `key` on the object entry (now one below the new top)
+                // so the completed value attaches to it. (QUAL-0013)
+                self.value_stack.items[self.value_stack.items.len - 2].pending_key = key;
+            } else {
+                self.allocator.free(key);
+            }
+            return err;
+        };
         self.value_stack.items[self.value_stack.items.len - 1].members.append(self.allocator, .{ .k = key, .v = val }) catch {
             self.allocator.free(key);
             freeValue(self.allocator, val);
@@ -999,7 +1112,13 @@ pub const AsyncParser = struct {
 /// Free a JSON value and all its children
 fn freeValue(allocator: std.mem.Allocator, value: json.Value) void {
     switch (value) {
-        .null, .bool, .num => {},
+        .null, .bool => {},
+        .num => |n| {
+            // The async parser dupes the number lexeme into owned memory and
+            // points `digits` at the same allocation (see parseNumber). Free it
+            // once. (QUAL-0003)
+            allocator.free(n.lexeme);
+        },
         .str => |s| allocator.free(s),
         .arr => |arr| {
             for (arr) |item| {
@@ -1017,32 +1136,49 @@ fn freeValue(allocator: std.mem.Allocator, value: json.Value) void {
     }
 }
 
+/// File-scope alias so `AsyncIterator.freeValue` (which shadows the name for
+/// `self.`-qualified access) can delegate to the free implementation.
+const asyncFreeValue = freeValue;
+
 // =============================================================================
 // Async Iterator Interface
 // =============================================================================
 
 /// Async JSON value iterator
-/// Yields one value at a time from an array or object stream
+///
+/// Yields one JSON value at a time from a fed input stream. Two streaming
+/// shapes are supported (GAP-0003 / QUAL-0023):
+///   - A sequence of whitespace-separated top-level values (`1 2 3`,
+///     `{...}{...}`) yields each value in turn.
+///   - A single top-level array (`[1,2,3]`) yields each element in turn.
+/// `next()` returns `null` once the fed input is exhausted (or when more data
+/// is required at end of stream). Ownership of each yielded value transfers to
+/// the caller; free it with `freeValue` (or `iter.freeValue(value)`).
 pub const AsyncIterator = struct {
     const Self = @This();
 
     parser: AsyncParser,
-    in_container: bool,
-    container_type: ?ContainerType,
     items_yielded: usize,
-
-    const ContainerType = enum { array, object };
+    /// Elements buffered from a single top-level array, yielded one at a time.
+    pending: std.ArrayList(json.Value),
+    /// Read cursor into `pending`.
+    pending_pos: usize,
 
     pub fn init(allocator: std.mem.Allocator, opts: AsyncParseOptions) Self {
         return .{
             .parser = AsyncParser.init(allocator, opts),
-            .in_container = false,
-            .container_type = null,
             .items_yielded = 0,
+            .pending = .empty,
+            .pending_pos = 0,
         };
     }
 
     pub fn deinit(self: *Self) void {
+        // Free any buffered-but-unyielded array elements.
+        for (self.pending.items[self.pending_pos..]) |v| {
+            asyncFreeValue(self.parser.allocator, v);
+        }
+        self.pending.deinit(self.parser.allocator);
         self.parser.deinit();
     }
 
@@ -1050,11 +1186,77 @@ pub const AsyncIterator = struct {
         try self.parser.addInput(data);
     }
 
-    /// Get the next value from the stream
+    /// Feed a chunk of input to the iterator. Alias for `addInput`, matching the
+    /// streaming API documented in docs/API.md. (GAP-0003)
+    pub fn feed(self: *Self, data: []const u8) !void {
+        try self.parser.addInput(data);
+    }
+
+    /// Signal that no further input will be fed. After this, `next()` will not
+    /// report `need_data` for a partially-available value at end of stream.
+    pub fn endInput(self: *Self) void {
+        self.parser.endInput();
+    }
+
+    /// Free a value previously returned by `next()`. Convenience matching the
+    /// documented `iter.freeValue(value)` usage. (GAP-0003)
+    pub fn freeValue(self: *Self, value: json.Value) void {
+        asyncFreeValue(self.parser.allocator, value);
+    }
+
+    /// Get the next value from the stream, or `null` when the fed input is
+    /// exhausted (or more data is needed and none is coming). (QUAL-0023 /
+    /// GAP-0003)
     pub fn next(self: *Self) ?json.Value {
-        _ = self;
-        // Simplified implementation - full implementation would track state
-        return null;
+        // Drain any buffered array elements first.
+        if (self.pending_pos < self.pending.items.len) {
+            const v = self.pending.items[self.pending_pos];
+            self.pending_pos += 1;
+            if (self.pending_pos == self.pending.items.len) {
+                self.pending.clearRetainingCapacity();
+                self.pending_pos = 0;
+            }
+            self.items_yielded += 1;
+            return v;
+        }
+
+        const result = self.parser.parseNextValue();
+        switch (result) {
+            .completed => |value| {
+                // A single top-level array is unwrapped into its elements; each
+                // element is yielded in turn (GAP-0003 `[1,2,3]` -> 1,2,3).
+                if (value == .arr) {
+                    if (self.bufferArray(value)) {
+                        return self.next();
+                    }
+                    // Buffering failed (OOM): yield the array whole rather than
+                    // dropping it.
+                    self.items_yielded += 1;
+                    return value;
+                }
+                self.items_yielded += 1;
+                return value;
+            },
+            // No (more) complete value available with the input fed so far.
+            .need_data, .yielded => return null,
+            .err => return null,
+        }
+    }
+
+    /// Move the array's elements into `pending` and free the (now-empty) array
+    /// backing slice, transferring element ownership to the buffer. Returns
+    /// false on allocation failure (caller keeps the array intact).
+    fn bufferArray(self: *Self, value: json.Value) bool {
+        const arr = value.arr;
+        self.pending.ensureTotalCapacity(self.parser.allocator, arr.len) catch return false;
+        self.pending.clearRetainingCapacity();
+        self.pending_pos = 0;
+        for (arr) |elem| {
+            self.pending.appendAssumeCapacity(elem);
+        }
+        // Elements are now owned by `pending`; free only the backing slice.
+        self.parser.allocator.free(arr);
+        return true;
     }
 };
 
@@ -1227,6 +1429,7 @@ test "parseAsync convenience function" {
     const allocator = std.testing.allocator;
 
     const value = try parseAsync(allocator, "42", .{}, null);
+    defer freeValue(allocator, value); // number bytes are now owned (QUAL-0003)
     try std.testing.expect(value == .num);
 }
 
@@ -1312,5 +1515,177 @@ test "AsyncParser error recovery" {
         const recovered = parser.tryRecover(err);
         try std.testing.expect(!recovered);
         try std.testing.expectEqual(@as(usize, 0), parser.errors_recovered);
+    }
+}
+
+// QUAL-0003 / PERF-0006 (dangling part): number lexeme/digits must be owned,
+// not aliasing the growable input buffer, or they dangle once the parser frees
+// or reallocs `self.input`.
+test "AsyncParser number lexeme survives parser deinit (QUAL-0003)" {
+    const allocator = std.testing.allocator;
+
+    // parseAsync deinits the parser (and frees self.input) via `defer` after
+    // returning the value. Reading the number bytes afterward must be valid.
+    {
+        const value = try parseAsync(allocator, "1.5e2", .{}, null);
+        defer freeValue(allocator, value);
+        try std.testing.expect(value == .num);
+        // These slices must point at owned memory, not freed input.
+        try std.testing.expectEqualStrings("1.5e2", value.num.lexeme);
+        try std.testing.expectEqualStrings("1.5e2", value.num.digits);
+    }
+
+    // The returned lexeme must NOT be a subslice of the parser's input buffer.
+    {
+        var parser = AsyncParser.init(allocator, .{});
+        defer parser.deinit();
+        try parser.addInput("123");
+        parser.endInput();
+
+        const result = parser.parse();
+        try std.testing.expect(result == .completed);
+        try std.testing.expect(result.completed == .num);
+        const lexeme = result.completed.num.lexeme;
+        try std.testing.expectEqualStrings("123", lexeme);
+
+        const input_ptr = @intFromPtr(parser.input.items.ptr);
+        const input_end = input_ptr + parser.input.items.len;
+        const lexeme_ptr = @intFromPtr(lexeme.ptr);
+        // Owned dupe lives outside the input buffer range.
+        try std.testing.expect(lexeme_ptr < input_ptr or lexeme_ptr >= input_end);
+
+        freeValue(allocator, result.completed);
+    }
+}
+
+// QUAL-0013: incremental object parse must keep nested-container members.
+test "AsyncParser keeps nested-container members (QUAL-0013)" {
+    const allocator = std.testing.allocator;
+
+    var parser = AsyncParser.init(allocator, .{});
+    defer parser.deinit();
+
+    // Feed across awkward boundaries: split inside the nested array, the nested
+    // object, and between members.
+    try parser.addInput("{\"a\":[1,");
+    try parser.addInput("2],\"b\":{\"c\"");
+    try parser.addInput(":3}}");
+    parser.endInput();
+
+    var result = parser.parse();
+    // Drive to completion (may yield / need data across chunk boundaries).
+    while (result == .need_data or result == .yielded) {
+        result = parser.parse();
+    }
+    try std.testing.expect(result == .completed);
+    const value = result.completed;
+    defer freeValue(allocator, value);
+
+    try std.testing.expect(value == .obj);
+    try std.testing.expectEqual(@as(usize, 2), value.obj.len);
+
+    // Member "a" -> [1, 2]
+    try std.testing.expectEqualStrings("a", value.obj[0].k);
+    try std.testing.expect(value.obj[0].v == .arr);
+    try std.testing.expectEqual(@as(usize, 2), value.obj[0].v.arr.len);
+    try std.testing.expectEqualStrings("1", value.obj[0].v.arr[0].num.lexeme);
+    try std.testing.expectEqualStrings("2", value.obj[0].v.arr[1].num.lexeme);
+
+    // Member "b" -> {"c": 3}
+    try std.testing.expectEqualStrings("b", value.obj[1].k);
+    try std.testing.expect(value.obj[1].v == .obj);
+    try std.testing.expectEqual(@as(usize, 1), value.obj[1].v.obj.len);
+    try std.testing.expectEqualStrings("c", value.obj[1].v.obj[0].k);
+    try std.testing.expectEqualStrings("3", value.obj[1].v.obj[0].v.num.lexeme);
+}
+
+// QUAL-0023 / GAP-0003: AsyncIterator.next yields successive values.
+test "AsyncIterator yields successive values (QUAL-0023/GAP-0003)" {
+    const allocator = std.testing.allocator;
+
+    var iter = AsyncIterator.init(allocator, .{});
+    defer iter.deinit();
+
+    try iter.feed("1 2 ");
+    try iter.feed("3");
+    iter.endInput();
+
+    const v1 = iter.next();
+    try std.testing.expect(v1 != null);
+    try std.testing.expectEqualStrings("1", v1.?.num.lexeme);
+    freeValue(allocator, v1.?);
+
+    const v2 = iter.next();
+    try std.testing.expect(v2 != null);
+    try std.testing.expectEqualStrings("2", v2.?.num.lexeme);
+    freeValue(allocator, v2.?);
+
+    const v3 = iter.next();
+    try std.testing.expect(v3 != null);
+    try std.testing.expectEqualStrings("3", v3.?.num.lexeme);
+    freeValue(allocator, v3.?);
+
+    try std.testing.expect(iter.next() == null);
+}
+
+// GAP-0003: feeding "[1,2,3]" (split across chunk boundaries) yields 1, 2, 3
+// then null — the documented array-element streaming behavior.
+test "AsyncIterator unwraps array elements across chunks (GAP-0003)" {
+    const allocator = std.testing.allocator;
+
+    var iter = AsyncIterator.init(allocator, .{});
+    defer iter.deinit();
+
+    // Split mid-array so the boundary falls inside the container.
+    try iter.feed("[1,");
+    try iter.feed("2,3");
+    try iter.feed("]");
+    iter.endInput();
+
+    const v1 = iter.next();
+    try std.testing.expect(v1 != null);
+    try std.testing.expectEqualStrings("1", v1.?.num.lexeme);
+    iter.freeValue(v1.?);
+
+    const v2 = iter.next();
+    try std.testing.expect(v2 != null);
+    try std.testing.expectEqualStrings("2", v2.?.num.lexeme);
+    iter.freeValue(v2.?);
+
+    const v3 = iter.next();
+    try std.testing.expect(v3 != null);
+    try std.testing.expectEqualStrings("3", v3.?.num.lexeme);
+    iter.freeValue(v3.?);
+
+    try std.testing.expect(iter.next() == null);
+}
+
+// QUAL-0025: surrogate-pair escapes decode to the correct UTF-8 code point.
+test "AsyncParser parseString surrogate pair (QUAL-0025)" {
+    const allocator = std.testing.allocator;
+
+    // "😀" == U+1F600 == surrogate pair 😀 -> F0 9F 98 80
+    {
+        var parser = AsyncParser.init(allocator, .{});
+        defer parser.deinit();
+        try parser.addInput("\"\\uD83D\\uDE00\"");
+        parser.endInput();
+
+        const result = parser.parse();
+        try std.testing.expect(result == .completed);
+        try std.testing.expect(result.completed == .str);
+        defer freeValue(allocator, result.completed);
+        try std.testing.expectEqualSlices(u8, &[_]u8{ 0xF0, 0x9F, 0x98, 0x80 }, result.completed.str);
+    }
+
+    // Lone high surrogate must be rejected.
+    {
+        var parser = AsyncParser.init(allocator, .{});
+        defer parser.deinit();
+        try parser.addInput("\"\\uD83D\"");
+        parser.endInput();
+
+        const result = parser.parse();
+        try std.testing.expect(result == .err);
     }
 }

@@ -235,7 +235,8 @@ Reviewed: `src/parser.zig`, `src/tokenizer.zig`, `src/number.zig`, `src/simd.zig
 - **Severity:** P2
 - **File:** src/async.zig:132 (`input: std.ArrayList(u8)`), 219 (`feed`), 819 (`parseNumber` lexeme aliasing)
 - **Category:** memory
-- **Status:** Open
+- **Status:** Partially closed (cycle 1): dangling fixed; prefix compaction deferred
+- **Resolution:** The dangling/use-after-free part is closed — `parseNumber` now dupes the number lexeme/digits into owned memory (see QUAL-0003), so emitted number Values survive subsequent `addInput` reallocs and parser `deinit` and no longer alias `self.input`. The full streaming-input compaction (reclaiming the consumed prefix so peak memory tracks the active window rather than O(total bytes fed)) is a larger change and is **deferred to a follow-up**: `self.input` still grows monotonically and `self.pos` only advances. Now that values are owned, periodic `replaceRange(0, self.pos, &.{})` (or a ring buffer) at a safe boundary is safe to add later.
 - **Evidence:**
 
   ```zig
