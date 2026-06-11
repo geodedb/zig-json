@@ -220,7 +220,8 @@ Read-only analysis; no product code modified.
 - **Severity:** High
 - **File:** src/schema.zig:1069-1073 (compile-time external path: src/schema.zig:148-185)
 - **Category:** correctness
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** `validateNode` now fails CLOSED on an unresolvable reference: when `getCachedRef`/`getCachedDynamicRef` returns null, it records a validation error (`$ref` / `$dynamicRef` "unresolved …") instead of silently skipping the subschema. A dangling internal `$ref` (e.g. `#/$defs/DoesNotExist`) therefore yields `ok = false` for any instance, closing the validation-bypass. The resolvable-ref path is unchanged and still applies the referenced constraints. Covered by co-located tests `unresolved $ref fails closed` and `resolvable $ref still validates`.
 - **Evidence:**
 
   ```zig
@@ -240,7 +241,8 @@ Read-only analysis; no product code modified.
 - **Severity:** High
 - **File:** src/schema.zig:1472 (`if`), :1462 (`not`), :1397 (`anyOf`), :1427 (`oneOf`), :1245 (`contains`); ref-depth at :1057-1058
 - **Category:** correctness
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** The `if`/`not`/`anyOf`/`oneOf`/`contains` evaluators now call `try validateNode(&sub_ctx, ...)` instead of `catch {}`/`catch continue`, so a genuine `error.OutOfMemory` propagates out of the public `validate` (`!ValidationReport`) rather than being misread as a match/no-match verdict. Branch decisions are still made solely from `sub_ctx.errors`. A latent OOM leak in `addError` (partial `dupe` failure) was also fixed with per-field `errdefer`, making `validate` allocation-failure-safe. Covered by `checkAllAllocationFailures`-driven tests `anyOf/oneOf/not/if-then/contains propagates OutOfMemory`. (The ref-depth `return` at the top of `validateNode` is a deliberate recursion-limit guard, not an error swallow, and is left as-is.)
 - **Evidence:**
 
   ```zig

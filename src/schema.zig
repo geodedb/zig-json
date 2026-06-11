@@ -698,11 +698,23 @@ const ValidationContext = struct {
     fn addError(self: *ValidationContext, inst_ptr: []const u8, schema_ptr: []const u8, keyword: []const u8, message: []const u8) !void {
         if (self.errors.items.len >= self.opts.max_errors) return;
 
+        // Dupe into locals with errdefer so a partial allocation failure (OOM)
+        // does not leak the slices that were already duped. Each is only owned
+        // by the appended ValidationError on success; on error we free them.
+        const dup_inst = try self.allocator.dupe(u8, inst_ptr);
+        errdefer self.allocator.free(dup_inst);
+        const dup_schema = try self.allocator.dupe(u8, schema_ptr);
+        errdefer self.allocator.free(dup_schema);
+        const dup_keyword = try self.allocator.dupe(u8, keyword);
+        errdefer self.allocator.free(dup_keyword);
+        const dup_message = try self.allocator.dupe(u8, message);
+        errdefer self.allocator.free(dup_message);
+
         try self.errors.append(self.allocator, .{
-            .instance_ptr = try self.allocator.dupe(u8, inst_ptr),
-            .schema_ptr = try self.allocator.dupe(u8, schema_ptr),
-            .keyword = try self.allocator.dupe(u8, keyword),
-            .message = try self.allocator.dupe(u8, message),
+            .instance_ptr = dup_inst,
+            .schema_ptr = dup_schema,
+            .keyword = dup_keyword,
+            .message = dup_message,
         });
     }
 };
@@ -1065,17 +1077,26 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
         return;
     }
 
-    // Handle $ref (using cached resolution)
+    // Handle $ref (using cached resolution).
+    // QUAL-0009: an unresolvable $ref must fail CLOSED. Silently skipping the
+    // subschema would let any instance validate against a dangling reference
+    // (e.g. a typo or a missing $def), i.e. a validation bypass. Record an
+    // error so the verdict is `ok = false` instead.
     if (node.ref) |ref| {
         if (ctx.getCachedRef(ref, node.base_uri)) |ref_node| {
             try validateNode(ctx, inst, ref_node, inst_ptr, depth + 1);
+        } else {
+            try ctx.addError(inst_ptr, node.location, "$ref", "unresolved $ref");
         }
     }
 
-    // Handle $dynamicRef (using cached resolution)
+    // Handle $dynamicRef (using cached resolution).
+    // QUAL-0009: same fail-closed treatment as $ref above.
     if (node.dynamic_ref) |dref| {
         if (ctx.getCachedDynamicRef(dref, node.base_uri)) |ref_node| {
             try validateNode(ctx, inst, ref_node, inst_ptr, depth + 1);
+        } else {
+            try ctx.addError(inst_ptr, node.location, "$dynamicRef", "unresolved $dynamicRef");
         }
     }
 
@@ -1242,7 +1263,10 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
             for (arr, 0..) |item, i| {
                 var sub_ctx = ValidationContext.init(ctx.allocator, ctx.schema, ctx.opts);
                 defer sub_ctx.deinit();
-                validateNode(&sub_ctx, item, contains_schema, "", depth) catch continue;
+                // QUAL-0010: propagate real errors (OutOfMemory) instead of
+                // treating them as "did not match". Mismatches are recorded in
+                // sub_ctx.errors, never returned as a Zig error.
+                try validateNode(&sub_ctx, item, contains_schema, "", depth);
                 if (sub_ctx.errors.items.len == 0) {
                     count += 1;
                     try ctx.evaluated_items.put(i, {});
@@ -1394,7 +1418,9 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
         for (schemas) |schema| {
             var sub_ctx = ValidationContext.init(ctx.allocator, ctx.schema, ctx.opts);
             defer sub_ctx.deinit();
-            validateNode(&sub_ctx, inst, schema, inst_ptr, depth) catch continue;
+            // QUAL-0010: propagate real errors (OutOfMemory) rather than
+            // mis-counting a failed allocation as a non-matching branch.
+            try validateNode(&sub_ctx, inst, schema, inst_ptr, depth);
             if (sub_ctx.errors.items.len == 0) {
                 valid = true;
                 // Merge evaluated tracking from successful branch
@@ -1424,7 +1450,9 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
         for (schemas) |schema| {
             var sub_ctx = ValidationContext.init(ctx.allocator, ctx.schema, ctx.opts);
             defer sub_ctx.deinit();
-            validateNode(&sub_ctx, inst, schema, inst_ptr, depth) catch continue;
+            // QUAL-0010: propagate real errors (OutOfMemory) rather than
+            // mis-counting a failed allocation as a non-matching branch.
+            try validateNode(&sub_ctx, inst, schema, inst_ptr, depth);
             if (sub_ctx.errors.items.len == 0) {
                 valid_count += 1;
                 if (valid_count == 1) {
@@ -1459,7 +1487,9 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
     if (node.not) |not_schema| {
         var sub_ctx = ValidationContext.init(ctx.allocator, ctx.schema, ctx.opts);
         defer sub_ctx.deinit();
-        validateNode(&sub_ctx, inst, not_schema, inst_ptr, depth) catch {};
+        // QUAL-0010: propagate real errors (OutOfMemory). An empty errors list
+        // must mean the subschema genuinely matched, not that evaluation OOM'd.
+        try validateNode(&sub_ctx, inst, not_schema, inst_ptr, depth);
         if (sub_ctx.errors.items.len == 0) {
             try ctx.addError(inst_ptr, node.location, "not", "must not match");
         }
@@ -1469,7 +1499,10 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
     if (node.if_schema) |if_sch| {
         var sub_ctx = ValidationContext.init(ctx.allocator, ctx.schema, ctx.opts);
         defer sub_ctx.deinit();
-        validateNode(&sub_ctx, inst, if_sch, inst_ptr, depth) catch {};
+        // QUAL-0010: propagate real errors (OutOfMemory). On OOM the if-branch
+        // must not silently be treated as "matched" (selecting then/else from a
+        // swallowed allocation failure).
+        try validateNode(&sub_ctx, inst, if_sch, inst_ptr, depth);
 
         // Merge evaluated tracking from if branch (regardless of result)
         var prop_it = sub_ctx.evaluated_props.keyIterator();
@@ -1720,4 +1753,141 @@ test "custom format validator" {
         }
         try std.testing.expect(!result.ok);
     }
+}
+
+// Helper to free a ValidationReport's owned error strings + slice.
+fn freeReport(allocator: std.mem.Allocator, result: ValidationReport) void {
+    for (result.errors) |e| {
+        allocator.free(e.instance_ptr);
+        allocator.free(e.schema_ptr);
+        allocator.free(e.keyword);
+        allocator.free(e.message);
+    }
+    allocator.free(result.errors);
+}
+
+// QUAL-0009: an unresolvable $ref must fail closed (validation failure),
+// never be silently skipped (which would let any instance pass).
+test "unresolved $ref fails closed" {
+    const allocator = std.testing.allocator;
+
+    const schema_json =
+        \\{"$ref":"#/$defs/DoesNotExist"}
+    ;
+    var err = json.ParseError.init();
+    var schema_doc = try json.parse(allocator, schema_json, .{}, &err);
+    defer schema_doc.deinit();
+
+    var compiled = try compile(allocator, &schema_doc, .{}, null, &err);
+    defer compiled.deinit();
+
+    // Any instance applied to a dangling $ref must NOT validate as ok.
+    const inst_json = "123";
+    var inst_doc = try json.parse(allocator, inst_json, .{}, &err);
+    defer inst_doc.deinit();
+
+    const result = try validate(allocator, &compiled, inst_doc.root, .{});
+    defer freeReport(allocator, result);
+    try std.testing.expect(!result.ok);
+}
+
+// Contrast: a resolvable internal $ref must keep working (no regression).
+test "resolvable $ref still validates" {
+    const allocator = std.testing.allocator;
+
+    const schema_json =
+        \\{"$defs":{"S":{"type":"string"}},"$ref":"#/$defs/S"}
+    ;
+    var err = json.ParseError.init();
+    var schema_doc = try json.parse(allocator, schema_json, .{}, &err);
+    defer schema_doc.deinit();
+
+    var compiled = try compile(allocator, &schema_doc, .{}, null, &err);
+    defer compiled.deinit();
+
+    // Valid string passes.
+    {
+        const inst_json = "\"hi\"";
+        var inst_doc = try json.parse(allocator, inst_json, .{}, &err);
+        defer inst_doc.deinit();
+        const result = try validate(allocator, &compiled, inst_doc.root, .{});
+        defer freeReport(allocator, result);
+        try std.testing.expect(result.ok);
+    }
+
+    // Non-string fails (ref constraint actually applied).
+    {
+        const inst_json = "123";
+        var inst_doc = try json.parse(allocator, inst_json, .{}, &err);
+        defer inst_doc.deinit();
+        const result = try validate(allocator, &compiled, inst_doc.root, .{});
+        defer freeReport(allocator, result);
+        try std.testing.expect(!result.ok);
+    }
+}
+
+// QUAL-0010: combinator evaluators must PROPAGATE error.OutOfMemory rather than
+// catching it into a (mis)verdict. checkAllAllocationFailures injects an OOM at
+// every allocation index of `validate` and requires the call to either succeed
+// or cleanly return error.OutOfMemory — never leak or return a bogus result.
+// If a combinator swallowed OOM, the sub-context's allocations would leak (the
+// branch wouldn't be re-run cleanly) and the harness would flag it.
+//
+// Only the `validate` call runs under the failing allocator; parse+compile are
+// done up front with the testing allocator so injected failures land squarely
+// in the validator path we own (parsing has its own error-mapping behaviour).
+fn validateOnlyAllocCheck(
+    allocator: std.mem.Allocator,
+    compiled: *const CompiledSchema,
+    inst: Value,
+) !void {
+    const result = try validate(allocator, compiled, inst, .{});
+    freeReport(allocator, result);
+}
+
+fn checkCombinatorOom(schema_json: []const u8, inst_json: []const u8) !void {
+    const allocator = std.testing.allocator;
+    var err = json.ParseError.init();
+    var schema_doc = try json.parse(allocator, schema_json, .{}, &err);
+    defer schema_doc.deinit();
+    var compiled = try compile(allocator, &schema_doc, .{}, null, &err);
+    defer compiled.deinit();
+    var inst_doc = try json.parse(allocator, inst_json, .{}, &err);
+    defer inst_doc.deinit();
+
+    try std.testing.checkAllAllocationFailures(
+        allocator,
+        validateOnlyAllocCheck,
+        .{ &compiled, inst_doc.root },
+    );
+}
+
+test "anyOf propagates OutOfMemory" {
+    try checkCombinatorOom(
+        \\{"anyOf":[{"type":"string"},{"type":"number"}]}
+    , "42");
+}
+
+test "oneOf propagates OutOfMemory" {
+    try checkCombinatorOom(
+        \\{"oneOf":[{"type":"string"},{"type":"number"}]}
+    , "42");
+}
+
+test "not propagates OutOfMemory" {
+    try checkCombinatorOom(
+        \\{"not":{"type":"string"}}
+    , "42");
+}
+
+test "if/then propagates OutOfMemory" {
+    try checkCombinatorOom(
+        \\{"if":{"type":"number"},"then":{"minimum":10}}
+    , "42");
+}
+
+test "contains propagates OutOfMemory" {
+    try checkCombinatorOom(
+        \\{"contains":{"type":"number"}}
+    , "[\"a\",1,\"b\"]");
 }
