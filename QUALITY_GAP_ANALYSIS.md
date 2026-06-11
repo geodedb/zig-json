@@ -288,9 +288,12 @@ Read-only analysis; no product code modified.
   (`*|`/`+|`, saturating negation, checked fractional-digit cast) so a long
   exponent run clamps to a finite `i32` sentinel instead of panicking — covered
   by the `parse number - absurdly large exponent ...` regression tests. The
-  `src/tokenizer.zig:577` twin is outside this task's file scope (number.zig +
-  patch.zig only) and is tracked for its owning task; the number.zig defect this
-  entry was filed against is resolved.
+  `src/tokenizer.zig` `parseNumberToken` twin is **now also closed** (cycle 1,
+  tokenizer task): it accumulates the exponent with the identical saturating ops
+  and a checked fractional-digit subtract (`exp10 -|= frac_i32`), so
+  `readValue("1e9999999999")` and the reader variant clamp instead of panicking.
+  Tests "readValue absurd exponent does not panic (QUAL-0012/SEC-0004)" and
+  "readValueFromReader absurd exponent does not panic" cover the streaming path.
 - **Evidence:**
 
   ```zig
@@ -334,8 +337,18 @@ Read-only analysis; no product code modified.
 - **Severity:** High
 - **File:** src/tokenizer.zig:994 (also :1151 `skipWhitespace`; `catch return error.UnexpectedEof` at :1164/:1177/:1201)
 - **Category:** correctness
-- **Status:** Open
-- **Evidence:**
+- **Status:** Closed (cycle 1)
+- **Resolution:** `ReaderTokenizer.next` now switches on the `peekByte` error:
+  only `error.EndOfStream` produces an `.eof` token; any other error (notably the
+  `error.IoError` that `ensureBuffer` raises on a real `readSliceShort` failure)
+  is propagated. `ensureBuffer` already distinguishes a clean end-of-stream
+  (n == 0 → sets `eof_reached`, returns `EndOfStream`) from a read failure
+  (`catch return error.IoError`) and does not set `eof_reached` on a read error,
+  so the error re-surfaces on the next attempt rather than being masked. Test
+  "ReaderTokenizer surfaces IoError instead of EOF (QUAL-0014)" uses a stub reader
+  that fails after delivering a truncated `"[1,"` and asserts
+  `readValueFromReader` returns `error.IoError` (not a silently-truncated success).
+- **Evidence (original):**
 
   ```zig
   const c = self.peekByte() catch {
@@ -573,7 +586,17 @@ Read-only analysis; no product code modified.
 - **Severity:** Medium
 - **File:** src/schema.zig:1057 (`validateNode` non-ref recursion); src/jsonld.zig:513/:1124/:1250; src/patch.zig:336/:471/:731 (`cloneValue`/`freeValue`/`mergePatch`/`diffValues`)
 - **Category:** reliability
-- **Status:** Open
+- **Status:** Open (streaming-tokenizer member Closed — cycle 1)
+- **Resolution (streaming part):** The streaming-tokenizer member of this
+  recursion class — `readValue`→`readArray`/`readObject` and the reader variants
+  (cross-referenced by SEC-0002) — is **closed** (cycle 1, tokenizer task): a
+  `depth` counter is threaded through both value-reader paths and checked against
+  `opts.max_depth`, returning `error.MaxDepthExceeded`, and both `skipValue`
+  paths are now iterative with a `usize` depth bounded by `max_depth` (no native
+  recursion, no `u16` overflow). See SEC-0002 for the full account and tests. The
+  remaining schema (`validateNode` non-ref recursion), JSON-LD
+  (`expand`/`compact`/`frame`), and patch (`clone`/`merge`/`diff`) walkers listed
+  above are **still open** (separate file scope).
 - **Evidence:** `validateNode`'s `depth` guard increments only for `$ref`/`$dynamicRef`; recursion through `properties`/`items`/`allOf` is unbounded. `expandInternal`/`compactInternal`/`frameInternal` and patch clone/merge/diff recurse once per nesting level with no limit.
 - **Why it matters:** For parser-produced values this is bounded by `ParseOptions.max_depth` (256), but a hand-constructed `Value` passed to public `validate`/`applyPatch`/JSON-LD APIs, or deeply nested untrusted documents on paths without the parser cap, can overflow the native stack and crash the process.
 - **Fix:** Thread a structural depth counter (independent of ref depth) through these recursions and return an error past a configurable limit; document the limit.

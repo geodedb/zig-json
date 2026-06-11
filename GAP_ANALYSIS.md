@@ -13,7 +13,7 @@ reproductions were compiled and run where noted.
 
 | ID | Title | Severity | Status |
 |----|-------|----------|--------|
-| GAP-0001 | Streaming tokenizer mis-normalizes fractional numbers (`readValue`/`readValueFromReader`) | High | Broken |
+| GAP-0001 | Streaming tokenizer mis-normalizes fractional numbers (`readValue`/`readValueFromReader`) | High | Closed (cycle 1) |
 | GAP-0002 | ECMA-262 regex ignores alternation `\|` and groups `()` → wrong JSON Schema `pattern` results | High | Broken |
 | GAP-0003 | `AsyncIterator` is a stub: `next()` always returns `null`; documented `feed()` API does not exist | Medium | Closed (cycle 1) |
 | GAP-0004 | JSON-LD remote context loading is a no-op placeholder | Medium | Closed (cycle 1) |
@@ -28,8 +28,20 @@ reproductions were compiled and run where noted.
 
 - **Severity:** High
 - **Requirement:** "Streaming Value Reader" (ROADMAP #20, `docs/ROADMAP.md:374-396`) and "Reader-based Streaming Tokenizer" (ROADMAP #30, `docs/ROADMAP.md:642-665`); `json.readValue` / `json.readValueFromReader` are public API (`src/json.zig:294,316`). "Normalized Numbers - Exact decimal representation without floating-point errors" (`README.md:22`).
-- **Status:** Broken
-- **Evidence:** `src/tokenizer.zig:588-592` builds the normalized `Number.digits` from the **integer part only** while still subtracting the fraction length from `exp10` (line 585):
+- **Status:** Closed (cycle 1)
+- **Resolution:** `parseNumberToken` now builds `Number.digits` from the **full
+  mantissa** (integer ++ fraction without the decimal point), normalizes
+  leading/trailing zeros exactly as `number.zig:parseNumber` does, and adjusts
+  `exp10` correctly. It takes an allocator and returns an owned `digits` buffer
+  (freed by `freeValue`, which now releases `.num.digits`); the reader path
+  duplicates the digits so reused number-buffer lexemes no longer alias. The
+  exponent is accumulated with saturating arithmetic (`*|`/`+|`, saturating
+  negation, saturating fractional-digit subtract) so an absurd exponent clamps to
+  the i32 limit instead of overflowing. New co-located tests
+  ("readValue fractional numbers match canonical parser", reader variant, and the
+  absurd-exponent tests) assert `Number.compare == 0` versus the canonical
+  `json.parse` for `3.14`, `0.5`, `123.456`, `1e3`, `2.5e-2`, `-0.001`, `42`.
+- **Evidence (original):** `src/tokenizer.zig:588-592` built the normalized `Number.digits` from the **integer part only** while still subtracting the fraction length from `exp10` (line 585):
 
   ```zig
   const digits = if (frac_end > frac_start)

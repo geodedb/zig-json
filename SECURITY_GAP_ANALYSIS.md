@@ -88,8 +88,22 @@ A CBOR major-type-6 byte (`0xC0`..`0xDB`) recurses straight back into
 - **Severity:** High
 - **File:** src/tokenizer.zig:501 (`readValue`/`readArray`/`readObject`), src/tokenizer.zig:1394 (`readValueFromReader`/`readArrayFromReader`/`readObjectFromReader`), src/tokenizer.zig:174 (`skipValue`)
 - **Category:** dos
-- **Status:** Open
-- **Evidence:**
+- **Status:** Closed (cycle 1)
+- **Resolution:** A `depth` counter is now threaded through both value-reader
+  paths (`readValueDepth`→`readArray`/`readObject` and
+  `readValueFromReaderDepth`→`readArrayFromReader`/`readObjectFromReader`) and is
+  checked against `opts.max_depth` (default 256) on entry to every container,
+  returning `error.MaxDepthExceeded` instead of recursing into a stack overflow.
+  The public `readValue`/`readValueFromReader` signatures are unchanged (they
+  delegate to the depth-tracking internals starting at depth 0). Both `skipValue`
+  paths were rewritten to a single fully **iterative** scan with a `usize` depth
+  bounded by `max_depth`, eliminating both the old `u16` counter overflow (panic
+  at >65535) and the `skipArrayContents` native recursion. Partial containers are
+  freed on the depth error via `errdefer`, so the limit path is leak-clean under
+  `std.testing.allocator`. Tests: "readValue enforces max_depth on deep nesting
+  (SEC-0002)" and "readValueFromReader enforces max_depth (SEC-0002)" feed 5000
+  `[` bytes and assert `error.MaxDepthExceeded`.
+- **Evidence (original):**
 
 ```zig
 pub fn readValue(tokenizer: *Tokenizer) TokenizerError!json.Value {
@@ -175,9 +189,14 @@ for (0..@intCast(exp_diff)) |_| {                       // exp_diff up to ~2.1e9
   fractional-digit adjustment uses a checked cast + saturating subtract
   (`exp10 -|= frac_i32`). `1e9999999999` clamps `exp10` to `maxInt(i32)` and
   `1e-9999999999` to `-maxInt(i32)` — both defined finite sentinels, no panic.
-  (Note: the streaming tokenizer copy at tokenizer.zig:577 is out of this task's
-  file scope — owned by another task.) Regression tests `parse number - absurdly
-  large exponent does not panic` (+ negative + leading-zero-run variants).
+  The streaming tokenizer twin at tokenizer.zig (`parseNumberToken`) is **now
+  also closed** (cycle 1, tokenizer task): it accumulates the exponent with the
+  same saturating ops (`*|`/`+|`, saturating negation) and a checked
+  fractional-digit subtract (`exp10 -|= frac_i32`). Tests "readValue absurd
+  exponent does not panic" and "readValueFromReader absurd exponent does not
+  panic" cover `1e9999999999`, `1e-9999999999`, `2.5e9999999999` via the streaming
+  path. Regression tests `parse number - absurdly large exponent does not panic`
+  (+ negative + leading-zero-run variants) cover the number.zig path.
 - **Evidence:**
 
 ```zig
@@ -491,8 +510,16 @@ while (digits_buf.items.len > 1 and digits_buf.items[0] == '0') {
 - **Severity:** Low
 - **File:** src/tokenizer.zig:1198
 - **Category:** input-validation
-- **Status:** Open
-- **Evidence:**
+- **Status:** Closed (cycle 1)
+- **Resolution:** The reader-based `scanString` UTF-8 branch now assembles the
+  full multi-byte sequence into a fixed `[4]u8` buffer and validates it with
+  `unicode.isValidUtf8Seq` (which rejects bad continuation bytes, overlong forms,
+  and surrogate encodings) **before** appending — mirroring the in-memory
+  tokenizer. Invalid sequences return `error.InvalidUtf8`. Test
+  "ReaderTokenizer rejects invalid UTF-8 in strings (SEC-0013)" feeds the
+  UTF-8-encoded surrogate `"\xED\xA0\x80"` inside a string and asserts
+  `error.InvalidUtf8`.
+- **Evidence (original):**
 
 ```zig
 } else if (c >= 0x80) {
@@ -525,8 +552,18 @@ length and copies the continuation bytes verbatim.
 - **Severity:** Low
 - **File:** src/tokenizer.zig:589
 - **Category:** correctness / validation-bypass
-- **Status:** Open
-- **Evidence:**
+- **Status:** Closed (cycle 1)
+- **Resolution:** `parseNumberToken` now builds `Number.digits` from the full
+  mantissa (integer ++ fraction without the decimal point) with leading/trailing
+  zero normalization matching `number.zig:parseNumber`, so the streaming value
+  equals the canonical parser's value. The function takes an allocator and
+  returns an owned `digits` buffer; `freeValue` now frees `.num.digits`, and the
+  reader path dupes the digits (the reused number buffer no longer aliases across
+  numbers). Tests "readValue fractional numbers match canonical parser
+  (SEC-0014/GAP-0001)" and its reader variant assert
+  `number_mod.compare == 0` against `json.parse` for `3.14`, `0.5`, `123.456`,
+  `1e3`, `2.5e-2`, `-0.001`, `42`. (See GAP-0001 for the full account.)
+- **Evidence (original):**
 
 ```zig
 // Build digits string (integer + fraction without decimal point)
