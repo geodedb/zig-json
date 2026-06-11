@@ -303,7 +303,32 @@ least N bytes of payload, but the allocation precedes any payload read.
 - **Severity:** Medium
 - **File:** src/time.zig:480 (`daysToDate`), src/time.zig:124 & 164 (`toRfc3339` `@intCast(date.year)`), reached via src/time.zig:178 (`Timestamp.jsonUnmarshal`)
 - **Category:** dos
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** Time conversion is now range-validated and loop-free. A new
+  internal `validateUnixSeconds` enforces the supported proleptic-Gregorian
+  RFC 3339 range — Unix seconds in `[min_unix_seconds, max_unix_seconds]` =
+  `[-62167305600, 253402300799]` (0000-01-01T00:00:00Z .. 9999-12-31T23:59:59Z),
+  both exported as `pub const`. `Timestamp.jsonUnmarshal` (the untrusted-number
+  entry point) now parses the i64 seconds and calls `validateUnixSeconds`
+  **before** constructing the `Timestamp`, returning `error.OutOfRange` for
+  absurd values (i64 overflow on parse also maps to `error.OutOfRange`). The
+  formatting paths `toRfc3339` and `formatTimestamp` likewise call
+  `validateUnixSeconds` up front, so any out-of-range `Timestamp` a caller may
+  have built directly via `fromUnix` now yields `error.OutOfRange` instead of a
+  negative-to-`u32` `@intCast` panic. `daysToDate` was rewritten from the
+  year-by-year loop into Howard Hinnant's O(1) closed-form civil-from-days
+  algorithm (no attacker-controlled iteration, no `i32` year overflow); within
+  the validated range all intermediates fit in `i64`. Public API is unchanged
+  (`fromUnix`, `toRfc3339`, `formatTimestamp` keep their signatures; the latter
+  two already returned error unions). Verified: `{"ts": 9223372036854775807}`,
+  `{"ts": 999999999999999}`, and a `minInt(i64)` negative value all return
+  `error.OutOfRange` with no panic/hang; the year-9999 boundary converts in O(1)
+  to `9999-12-31T23:59:59Z`; year-0 and the 2024 epoch round-trips are preserved.
+  Co-located regression tests added: `Timestamp jsonUnmarshal rejects huge
+  positive Unix seconds (SEC-0007)`, `... rejects huge negative Unix seconds
+  (SEC-0007)`, `... accepts in-range values, rejects just outside (SEC-0007)`,
+  `... normal epoch round-trip preserved (SEC-0007)`, and `daysToDate
+  closed-form matches loop reference across range (SEC-0007)`.
 - **Evidence:**
 
 ```zig

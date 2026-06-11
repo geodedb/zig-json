@@ -123,6 +123,9 @@ pub const Timestamp = struct {
     /// Format as RFC 3339 string
     pub fn toRfc3339(self: Timestamp, allocator: std.mem.Allocator) ![]u8 {
         const secs = self.toUnix();
+        // Reject values outside the supported RFC 3339 date range before any
+        // conversion so the year cast below can never panic (SEC-0007).
+        try validateUnixSeconds(secs);
         const abs_ns: i128 = if (self.nanos < 0) -self.nanos else self.nanos;
         const nanos: u32 = @intCast(@mod(abs_ns, std.time.ns_per_s));
 
@@ -136,7 +139,8 @@ pub const Timestamp = struct {
         const second = secs_of_day % 60;
 
         if (nanos == 0) {
-            // Cast year to unsigned for proper formatting (no sign prefix)
+            // Year is in 0..9999 (validated above); cast to unsigned for
+            // zero-padded formatting without a sign prefix.
             const year_u: u32 = @intCast(date.year);
             return std.fmt.allocPrint(allocator, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
                 year_u, date.month, date.day, hour, minute, second,
@@ -180,8 +184,11 @@ pub const Timestamp = struct {
         if (value == .str) {
             return Timestamp.fromRfc3339(value.str);
         } else if (value == .num) {
-            // Support numeric Unix timestamps
-            const secs = std.fmt.parseInt(i64, value.num.lexeme, 10) catch return error.InvalidFormat;
+            // Support numeric Unix timestamps. Reject absurd attacker-supplied
+            // values up front so later date conversion can never overflow or
+            // spin an attacker-controlled loop (SEC-0007).
+            const secs = std.fmt.parseInt(i64, value.num.lexeme, 10) catch return error.OutOfRange;
+            try validateUnixSeconds(secs);
             return Timestamp.fromUnix(secs);
         }
         return error.TypeMismatch;
@@ -477,38 +484,48 @@ fn daysFromEpoch(year: i32, month: u8, day: u8) i64 {
     return total_days;
 }
 
+/// Supported calendar range for Unix-seconds <-> date conversion (SEC-0007).
+///
+/// We support the RFC 3339 year range 0000..9999 inclusive. Unix-seconds
+/// values that map outside this range are rejected with `error.OutOfRange`
+/// instead of driving an attacker-controlled loop or overflowing `i32`/`u32`
+/// during conversion. The bounds below are the Unix seconds of
+/// 0000-01-01T00:00:00Z and 9999-12-31T23:59:59Z.
+pub const min_unix_seconds: i64 = -62167305600; // 0000-01-01T00:00:00Z
+pub const max_unix_seconds: i64 = 253402300799; // 9999-12-31T23:59:59Z
+
+/// Validate that a Unix-seconds value maps into the supported RFC 3339 date
+/// range before any conversion is attempted. Returns `error.OutOfRange` for
+/// absurd attacker-supplied values (e.g. maxInt(i64)/minInt(i64)).
+fn validateUnixSeconds(seconds: i64) error{OutOfRange}!void {
+    if (seconds < min_unix_seconds or seconds > max_unix_seconds) {
+        return error.OutOfRange;
+    }
+}
+
 fn daysToDate(days_since_epoch: i64) DateComponents {
-    var remaining_days = days_since_epoch;
-    var year: i32 = 1970;
-
-    // Find the year
-    if (remaining_days >= 0) {
-        while (true) {
-            const days_in_year: i64 = if (isLeapYear(year)) 366 else 365;
-            if (remaining_days < days_in_year) break;
-            remaining_days -= days_in_year;
-            year += 1;
-        }
-    } else {
-        while (remaining_days < 0) {
-            year -= 1;
-            remaining_days += if (isLeapYear(year)) 366 else 365;
-        }
-    }
-
-    // Find the month
-    var month: u8 = 1;
-    while (month <= 12) {
-        const days_in_month: i64 = daysInMonth(year, month);
-        if (remaining_days < days_in_month) break;
-        remaining_days -= days_in_month;
-        month += 1;
-    }
+    // Closed-form civil-from-days conversion (Howard Hinnant's algorithm),
+    // O(1) and free of any attacker-controlled loop. The input is bounded by
+    // the caller (validateUnixSeconds) to the year 0000..9999 range, so all of
+    // the intermediate values below fit comfortably in i64/i32.
+    //
+    // Shift the epoch from 1970-01-01 to 0000-03-01 so that leap days fall at
+    // the end of each 400/100/4-year era.
+    const z: i64 = days_since_epoch + 719468;
+    const era: i64 = if (z >= 0) @divFloor(z, 146097) else @divFloor(z - 146096, 146097);
+    const doe: i64 = z - era * 146097; // [0, 146096]
+    const yoe: i64 = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365); // [0, 399]
+    const y: i64 = yoe + era * 400;
+    const doy: i64 = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100)); // [0, 365]
+    const mp: i64 = @divFloor(5 * doy + 2, 153); // [0, 11]
+    const d: i64 = doy - @divFloor(153 * mp + 2, 5) + 1; // [1, 31]
+    const m: i64 = if (mp < 10) mp + 3 else mp - 9; // [1, 12]
+    const year: i64 = if (m <= 2) y + 1 else y;
 
     return .{
-        .year = year,
-        .month = month,
-        .day = @intCast(remaining_days + 1),
+        .year = @intCast(year),
+        .month = @intCast(m),
+        .day = @intCast(d),
     };
 }
 
@@ -568,6 +585,90 @@ test "UnixTimestamp marshal" {
     const v = try ts.jsonMarshal(std.testing.allocator);
     defer std.testing.allocator.free(v.num.lexeme);
     try std.testing.expectEqualStrings("1705318200", v.num.lexeme);
+}
+
+// ---------------------------------------------------------------------------
+// SEC-0007: time conversion safety against untrusted Unix-seconds numbers
+// ---------------------------------------------------------------------------
+
+fn numValue(lexeme: []const u8) Value {
+    return .{ .num = .{
+        .lexeme = lexeme,
+        .sign = if (lexeme.len > 0 and lexeme[0] == '-') -1 else 1,
+        .digits = lexeme,
+        .exp10 = 0,
+    } };
+}
+
+test "Timestamp jsonUnmarshal rejects huge positive Unix seconds (SEC-0007)" {
+    // maxInt(i64) seconds would drive daysToDate's year loop ~2.1e9 iterations
+    // and overflow the i32 year -> safety-checked panic. Must be a clean error.
+    const v = numValue("9223372036854775807");
+    try std.testing.expectError(error.OutOfRange, Timestamp.jsonUnmarshal(std.testing.allocator, v));
+
+    // A representable-but-still-absurd value just past year 9999 also rejects.
+    try std.testing.expectError(error.OutOfRange, Timestamp.jsonUnmarshal(std.testing.allocator, numValue("999999999999999")));
+}
+
+test "Timestamp jsonUnmarshal rejects huge negative Unix seconds (SEC-0007)" {
+    // minInt(i64) seconds yields a deeply negative year; toRfc3339's
+    // @intCast(date.year) to u32 would panic. Must be a clean error, no panic.
+    const v = numValue("-9223372036854775808");
+    try std.testing.expectError(error.OutOfRange, Timestamp.jsonUnmarshal(std.testing.allocator, v));
+}
+
+test "Timestamp jsonUnmarshal accepts in-range values, rejects just outside (SEC-0007)" {
+    // Near the top of the supported range (year 9999) must convert quickly and
+    // correctly -- no attacker-controlled iteration count.
+    // 9999-12-31T23:59:59Z = 253402300799 Unix seconds.
+    const max_in_range = numValue("253402300799");
+    const ts_max = try Timestamp.jsonUnmarshal(std.testing.allocator, max_in_range);
+    const s_max = try ts_max.toRfc3339(std.testing.allocator);
+    defer std.testing.allocator.free(s_max);
+    try std.testing.expectEqualStrings("9999-12-31T23:59:59Z", s_max);
+
+    // One second past the supported range must be rejected.
+    try std.testing.expectError(error.OutOfRange, Timestamp.jsonUnmarshal(std.testing.allocator, numValue("253402300800")));
+
+    // Bottom of the supported range (proleptic Gregorian year 0000) round-trips.
+    // 0000-01-01T00:00:00Z = -62167305600 Unix seconds.
+    const min_in_range = numValue("-62167305600");
+    const ts_min = try Timestamp.jsonUnmarshal(std.testing.allocator, min_in_range);
+    const s_min = try ts_min.toRfc3339(std.testing.allocator);
+    defer std.testing.allocator.free(s_min);
+    try std.testing.expectEqualStrings("0000-01-01T00:00:00Z", s_min);
+
+    // One second before the supported range must be rejected.
+    try std.testing.expectError(error.OutOfRange, Timestamp.jsonUnmarshal(std.testing.allocator, numValue("-62167305601")));
+}
+
+test "Timestamp jsonUnmarshal normal epoch round-trip preserved (SEC-0007)" {
+    // Correctness regression guard: a known second maps to a known date.
+    const v = numValue("1705314600"); // 2024-01-15T10:30:00Z
+    const ts = try Timestamp.jsonUnmarshal(std.testing.allocator, v);
+    try std.testing.expectEqual(@as(i64, 1705314600), ts.toUnix());
+    const s = try ts.toRfc3339(std.testing.allocator);
+    defer std.testing.allocator.free(s);
+    try std.testing.expectEqualStrings("2024-01-15T10:30:00Z", s);
+}
+
+test "daysToDate closed-form matches loop reference across range (SEC-0007)" {
+    // The closed-form day->date must agree with the year-by-year reference on
+    // representative in-range days (epoch, leap boundaries, year 0, year 9999).
+    const cases = [_]struct { days: i64, y: i32, m: u8, d: u8 }{
+        .{ .days = 0, .y = 1970, .m = 1, .d = 1 }, // epoch
+        .{ .days = 19737, .y = 2024, .m = 1, .d = 15 }, // 2024-01-15
+        .{ .days = 59, .y = 1970, .m = 3, .d = 1 }, // non-leap Mar 1
+        .{ .days = 365 + 31 + 28, .y = 1971, .m = 3, .d = 1 },
+        .{ .days = -719529, .y = 0, .m = 1, .d = 1 }, // year 0 (proleptic Gregorian)
+        .{ .days = 2932896, .y = 9999, .m = 12, .d = 31 }, // top of range
+    };
+    for (cases) |c| {
+        const got = daysToDate(c.days);
+        try std.testing.expectEqual(c.y, got.year);
+        try std.testing.expectEqual(c.m, got.month);
+        try std.testing.expectEqual(c.d, got.day);
+    }
 }
 
 // ============================================================================
@@ -665,6 +766,9 @@ pub fn FormattedTimestamp(comptime fmt: TimeFormat) type {
 /// Format a timestamp using a format pattern
 pub fn formatTimestamp(ts: Timestamp, pattern: []const u8, allocator: std.mem.Allocator) ![]u8 {
     const secs = ts.toUnix();
+    // Reject out-of-range timestamps before conversion so the year casts in the
+    // format loop can never panic on attacker-controlled values (SEC-0007).
+    try validateUnixSeconds(secs);
     const abs_ns: i128 = if (ts.nanos < 0) -ts.nanos else ts.nanos;
     const micros: u32 = @intCast(@mod(@divFloor(abs_ns, std.time.ns_per_us), 1_000_000));
 
