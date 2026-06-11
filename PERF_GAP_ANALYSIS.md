@@ -30,7 +30,22 @@ Reviewed: `src/parser.zig`, `src/tokenizer.zig`, `src/number.zig`, `src/simd.zig
 - **Severity:** P1
 - **File:** src/parser.zig:82 (`skipWhitespace`), src/parser.zig:362 (`parseStringRaw`); src/simd.zig:211/368 (unused fast paths)
 - **Category:** io / algorithmic
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** The strict parser now imports `simd.zig` and uses it on both hot
+  scan paths. `skipWhitespace` calls `simd.skipWhitespaceSIMD` to vectorize the
+  plain-whitespace run (a new `skipPlainWhitespaceSIMD` helper updates line/col
+  over the skipped span exactly as the old byte-at-a-time `advance()` did), then
+  falls back to the existing scalar logic for JSON5 comments. `parseStringRaw`
+  uses `simd.scanStringSIMD` to locate the closing quote / first escape in one
+  vectorized scan instead of a per-byte loop (see PERF-0002). Output is
+  byte-for-byte identical: a dedicated span validator preserves the original
+  control-char (`< 0x20` → InvalidString) and per-sequence UTF-8 rejection.
+  Verified with new co-located tests for whitespace/strings spanning the 16-byte
+  vector boundary, plus all accept (14) and testdata (34) suites green.
+  Bench (ReleaseFast parse-throughput micro-bench, co-located, flag-gated):
+  long-string corpus 43.1 → ~64 MB/s; small-object corpus 16.3 → ~24 MB/s;
+  the small-whitespace corpus (8-byte runs, below vector width) stayed ~26 MB/s
+  (no regression).
 - **Evidence:**
 
 ```text
@@ -77,7 +92,22 @@ Reviewed: `src/parser.zig`, `src/tokenizer.zig`, `src/number.zig`, `src/simd.zig
 - **Severity:** P1
 - **File:** src/parser.zig:362-408 (`parseStringRaw`); same shape at tokenizer.zig:275, async.zig:686
 - **Category:** allocation
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** `parseStringRaw` now fast-paths the common no-escape case to a
+  single `self.alloc().dupe(u8, span)` — the closing quote is found with one
+  `simd.scanStringSIMD` scan, the span is validated (control/UTF-8), and duped in
+  one allocation + one `@memcpy`, with zero per-byte `appendSlice`/`advance`
+  calls. The incremental builder is now only entered when an escape is actually
+  present, and in that path `ensureTotalCapacity(input.len - body_start)` is
+  reserved once up front so the realloc churn is gone; clean runs between escapes
+  are bulk-`appendSlice`d via the SIMD scanner rather than byte-by-byte. Observed
+  string behavior is unchanged (empty strings, all simple escapes, `\uXXXX`,
+  surrogate pairs, multibyte UTF-8 across the vector boundary, and the
+  control-char / invalid-UTF-8 / unterminated rejections all covered by new
+  co-located tests and the accept/testdata suites). Scope note: `tokenizer.zig`
+  and `async.zig` have the same shape but are **out of this task's file scope**
+  (parser.zig only) and are left for a follow-up. Bench: long-string corpus
+  43.1 → ~64 MB/s (ReleaseFast micro-bench).
 - **Evidence:**
 
   ```zig
@@ -119,7 +149,24 @@ Reviewed: `src/parser.zig`, `src/tokenizer.zig`, `src/number.zig`, `src/simd.zig
 - **Severity:** P1
 - **File:** src/parser.zig:723-760 (`parseObject`)
 - **Category:** allocation / memory
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** `parseObject` no longer builds a `StringHashMap` per object.
+  The dedup map is now `?std.StringHashMap(void)`, null by default. When
+  `unique_keys` is on (the default), small objects (member count below
+  `LINEAR_DEDUP_THRESHOLD = 32`) detect duplicates with an allocation-free linear
+  `std.mem.eql` scan over the already-collected `members`. Only when an object
+  grows past the threshold is a hash map lazily constructed (seeded from the
+  collected keys with `ensureTotalCapacity`/`putAssumeCapacity`) for O(1) lookups
+  on the remaining members. The common case — many small objects under default
+  options — now allocates **no** per-object dedup table in the document arena,
+  eliminating the residue that previously accumulated for the whole document
+  lifetime. The original semantics are preserved exactly: duplicate keys are
+  rejected with `DuplicateKey` (not last-wins), and `unique_keys = false` skips
+  dedup entirely. Verified by new tests: small-object duplicate rejection,
+  large-object (50 keys, above threshold) unique acceptance, large-object
+  duplicate (key reused after 40 uniques) rejection, and `unique_keys = false`
+  allowing duplicates — plus the existing accept/testdata duplicate-key tests.
+  Bench: small-object corpus 16.3 → ~24 MB/s (ReleaseFast micro-bench).
 - **Evidence:**
 
   ```zig
@@ -369,7 +416,17 @@ Reviewed: `src/parser.zig`, `src/tokenizer.zig`, `src/number.zig`, `src/simd.zig
 - **Severity:** P3
 - **File:** src/json.zig:87-124 (`Number`, `Value`); copied at parser.zig:676, 772; tokenizer.zig:614, 653
 - **Category:** memory
-- **Status:** Open
+- **Status:** Deferred (cycle 1)
+- **Resolution (deferred):** Closing this requires changing the layout of
+  `Number`/`Value` in **src/json.zig** (e.g. boxing `num: *Number`), which (a) is
+  outside the parser-only file scope of this task and (b) changes the **public
+  `Value` union API** and every consumer (emitter, unmarshal, schema, tokenizer).
+  Per the task's correctness-and-stability constraint ("only address if it does
+  NOT change the public Value API … otherwise mark Deferred"), this is deferred
+  to a dedicated cross-module change with full consumer updates and a
+  before/after `@sizeOf(Value)` + copy-volume benchmark. The three P1 hot-path
+  findings (PERF-0001/0002/0003) deliver the bulk of the parser win without
+  touching the public type layout.
 - **Evidence:**
 
   ```zig
