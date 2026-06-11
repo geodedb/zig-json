@@ -71,11 +71,32 @@ const CompiledRegex = struct {
 /// pre-existing implicit `{n,}` ceiling so behavior is backwards-compatible.
 const max_repeat: usize = 1000;
 
+/// Hard ceiling on the total number of compiled `Instruction`s in a program
+/// (SEC-0025). `max_repeat` caps each individual `{n}` quantifier, but nested
+/// bounded quantifiers (and the group support added in the cycle-1 rewrite)
+/// multiply at *compile* time: `((a{1000}){1000}){1000}` (~25 bytes) would
+/// otherwise expand to ~10^9 instructions (~40 GB) before any match runs. This
+/// ceiling is enforced *during* expansion (in `Frag.concat`, which every
+/// fragment merge funnels through, plus a final guard in `compilePattern`) so
+/// the multiplication is caught early — after at most ~2x this bound of
+/// transient allocation — and rejected with `error.InvalidPattern`. The value
+/// is generous enough for any realistic schema `pattern` while making the DoS
+/// vector cheap to reject.
+const max_program_insts: usize = 100_000;
+
+/// Maximum recursion depth of the recursive-descent parser, counted in nested
+/// groups (SEC-0027). `parseAtom` recurses into `parseAlternation` for each
+/// `(`; without a bound a pattern such as `"(" ** 100000` overflows the native
+/// stack at compile time. Patterns nesting groups beyond this depth are
+/// rejected with `error.InvalidPattern`. Mirrors the parser's structural
+/// `max_depth` convention.
+const max_parse_depth: usize = 256;
+
 /// A fragment of compiled instructions whose `split`/`jump` targets are
 /// expressed as absolute indices *within the fragment itself* (0-based). When
 /// fragments are concatenated, jump targets are rebased by the destination
 /// offset so the final program uses absolute program counters — exactly the
-/// layout `runNFA`/`addState` already expect.
+/// layout `executeMatch`/`addState` already expect.
 const Frag = struct {
     items: std.ArrayList(Instruction) = .empty,
 
@@ -86,8 +107,13 @@ const Frag = struct {
         self.items.deinit(a);
     }
 
-    fn len(self: *const Frag) u32 {
-        return @intCast(self.items.items.len);
+    /// Number of instructions in the fragment as a `u32` (the width of jump and
+    /// split targets). QUAL-0040: a checked conversion instead of a bare
+    /// `@intCast`, so an over-wide fragment returns `error.InvalidPattern`
+    /// rather than panicking. In practice the `max_program_insts` ceiling
+    /// rejects long before `u32` could overflow, so the error path is defensive.
+    fn len(self: *const Frag) ParseError!u32 {
+        return std.math.cast(u32, self.items.items.len) orelse error.InvalidPattern;
     }
 
     /// Append a copy of `inst`. Caller retains ownership of any `ranges` — this
@@ -101,10 +127,25 @@ const Frag = struct {
     /// current length of `self`. `other` is consumed (its backing storage is
     /// freed) but the per-instruction `ranges` allocations are transferred, not
     /// freed, so ownership moves into `self`.
-    fn concat(self: *Frag, a: std.mem.Allocator, other: *Frag) !void {
-        const base: u32 = self.len();
-        for (other.items.items) |inst| {
-            var copy = inst;
+    ///
+    /// Exception-safety (QUAL-0035): the `ranges` pointer of each instruction is
+    /// nulled in `other` as soon as ownership is handed to `self`, and an
+    /// `errdefer` reclaims whatever remains in `other` on any failure — so a
+    /// mid-append OOM neither leaks the untransferred fragment nor double-frees
+    /// the transferred `ranges`. `other` is always left empty once consumed.
+    ///
+    /// SEC-0025: every fragment merge funnels through here, so this is also the
+    /// choke point where the global program-size ceiling is enforced — caught
+    /// after each merge before nested bounded quantifiers can multiply away.
+    fn concat(self: *Frag, a: std.mem.Allocator, other: *Frag) ParseError!void {
+        errdefer {
+            other.deinit(a);
+            other.* = .{};
+        }
+        const base: u32 = try self.len();
+        var i: usize = 0;
+        while (i < other.items.items.len) : (i += 1) {
+            var copy = other.items.items[i];
             switch (copy.op) {
                 .split => {
                     copy.x += base;
@@ -114,9 +155,13 @@ const Frag = struct {
                 else => {},
             }
             try self.items.append(a, copy);
+            // Ownership of any `ranges` now belongs to `self`; clear it in
+            // `other` so the errdefer cannot double-free it.
+            other.items.items[i].ranges = null;
         }
         other.items.deinit(a);
         other.* = .{};
+        if (self.items.items.len > max_program_insts) return error.InvalidPattern;
     }
 };
 
@@ -129,6 +174,9 @@ const Parser = struct {
     pattern: []const u8,
     pos: usize = 0,
     a: std.mem.Allocator,
+    /// Current group-nesting recursion depth (SEC-0027). Incremented for each
+    /// `(` entered in `parseAtom`; bounded by `max_parse_depth`.
+    depth: usize = 0,
 
     fn peek(self: *const Parser) ?u8 {
         if (self.pos >= self.pattern.len) return null;
@@ -177,26 +225,33 @@ const Parser = struct {
         //   End:
         var acc: Frag = branches.items[branches.items.len - 1];
         branches.items[branches.items.len - 1] = .{};
+        // QUAL-0035: `acc` is moved out of `branches` (its slot zeroed), so the
+        // `branches` errdefer no longer covers it; guard it explicitly. Once a
+        // `concat` consumes `acc` it is left empty, making this a safe no-op.
+        errdefer acc.deinit(self.a);
 
         var idx: usize = branches.items.len - 1;
         while (idx > 0) {
             idx -= 1;
             var branch = branches.items[idx];
             branches.items[idx] = .{};
+            // QUAL-0035: same reasoning as `acc` — `branch` is moved out and
+            // must be reclaimed if any `combined` append/concat below OOMs.
+            errdefer branch.deinit(self.a);
 
             var combined: Frag = .{};
             errdefer combined.deinit(self.a);
 
-            const branch_len = branch.len();
+            const branch_len = try branch.len();
             // After split(1) + branch(branch_len) + jump(1) comes `acc`.
             const acc_start: u32 = 1 + branch_len + 1;
             try combined.append(self.a, .{ .op = .split, .x = 1, .y = acc_start });
             try combined.concat(self.a, &branch);
-            const jump_idx = combined.len();
+            const jump_idx = try combined.len();
             try combined.append(self.a, .{ .op = .jump, .x = 0 }); // patched below
             try combined.concat(self.a, &acc);
             // End == one past the end of the fully assembled fragment.
-            combined.items.items[jump_idx].x = combined.len();
+            combined.items.items[jump_idx].x = try combined.len();
             acc = combined;
         }
 
@@ -256,7 +311,7 @@ const Parser = struct {
     fn applyStar(self: *Parser, atom: *Frag) !Frag {
         var out: Frag = .{};
         errdefer out.deinit(self.a);
-        const atom_len = atom.len();
+        const atom_len = try atom.len();
         try out.append(self.a, .{ .op = .split, .x = 1, .y = 1 + atom_len + 1 });
         try out.concat(self.a, atom);
         try out.append(self.a, .{ .op = .jump, .x = 0 });
@@ -268,7 +323,7 @@ const Parser = struct {
         var out: Frag = .{};
         errdefer out.deinit(self.a);
         try out.concat(self.a, atom);
-        const split_idx = out.len();
+        const split_idx = try out.len();
         try out.append(self.a, .{ .op = .split, .x = 0, .y = split_idx + 1 });
         return out;
     }
@@ -277,7 +332,7 @@ const Parser = struct {
     fn applyOptional(self: *Parser, atom: *Frag) !Frag {
         var out: Frag = .{};
         errdefer out.deinit(self.a);
-        const atom_len = atom.len();
+        const atom_len = try atom.len();
         try out.append(self.a, .{ .op = .split, .x = 1, .y = 1 + atom_len });
         try out.concat(self.a, atom);
         return out;
@@ -372,6 +427,12 @@ const Parser = struct {
         switch (c) {
             '(' => {
                 self.pos += 1;
+                // SEC-0027: bound group-nesting recursion so a deeply nested
+                // `(((…)))` pattern cannot overflow the native stack at compile
+                // time. Checked *before* recursing into `parseAlternation`.
+                if (self.depth >= max_parse_depth) return error.InvalidPattern;
+                self.depth += 1;
+                defer self.depth -= 1;
                 // Support (?:...) non-capturing prefix; capture groups are
                 // treated as non-capturing (no capture extraction) which is all
                 // `pattern`/`patternProperties` validation needs.
@@ -520,9 +581,29 @@ fn compilePattern(pattern: []const u8, a: std.mem.Allocator) !CompiledRegex {
     // A leftover ')' (or any unconsumed input) means an unbalanced group.
     if (parser.pos != pattern.len) return error.InvalidPattern;
 
+    // SEC-0025: final guard on total program size. `Frag.concat` enforces the
+    // ceiling during every merge; this catches any single-fragment program that
+    // never went through a `concat` (and documents the invariant at the seam).
+    if (frag.items.items.len > max_program_insts) return error.InvalidPattern;
+
     try frag.items.append(a, .{ .op = .match_end });
 
     return .{ .instructions = try frag.items.toOwnedSlice(a) };
+}
+
+/// Size of the on-stack scratch buffer `executeMatch` uses for its NFA work
+/// lists (PERF-0010). Programs whose scratch fits here are matched with **zero**
+/// heap allocations — the schema hot path (short keys/patterns) stays on the
+/// stack instead of paying ~5 `page_allocator` (mmap-class) round-trips per
+/// `match()` call. Larger programs transparently fall back to `page_allocator`.
+const scratch_stack_bytes: usize = 16 * 1024;
+
+/// Worst-case scratch bytes for a program of `n_insts` instructions: two
+/// `bool` reachability maps (`n` each) plus three `u32` work lists capped at
+/// `2n+2`, `n+1`, `n+1`. Includes slack for `FixedBufferAllocator` alignment
+/// padding so the "fits on stack" decision never under-counts.
+fn scratchBytes(n_insts: usize) usize {
+    return (2 * n_insts) + ((2 * n_insts + 2) + (n_insts + 1) + (n_insts + 1)) * @sizeOf(u32) + 64;
 }
 
 /// Single-pass Thompson/Pike NFA matcher (SEC-0008).
@@ -532,14 +613,30 @@ fn compilePattern(pattern: []const u8, a: std.mem.Allocator) !CompiledRegex {
 /// This version scans the input left-to-right exactly once and seeds a fresh
 /// start thread at each position (so unanchored patterns still match anywhere),
 /// while a *single global* step counter bounds total work across all start
-/// positions. Exceeding `max_steps` returns `error.RegexLimit`. All scratch
-/// buffers are allocated once for the whole match rather than per start offset.
+/// positions. Exceeding `max_steps` returns `error.RegexLimit`.
+///
+/// PERF-0010: scratch is sized once and drawn from an on-stack
+/// `FixedBufferAllocator` when it fits (the common short-pattern case), removing
+/// the per-call `page_allocator` syscalls entirely; the work lists are reserved
+/// to their provable upper bounds so the matcher never reallocates mid-scan.
+/// When the program begins with an `anchor_start` the per-byte start re-seed is
+/// skipped — for a `^…`-anchored pattern that re-seeded thread always dies at
+/// the `anchor_start` guard (`sp != 0`), so skipping it is behavior-preserving
+/// while eliminating O(n) dead-thread epsilon closures.
 fn executeMatch(compiled: *const CompiledRegex, input: []const u8, max_steps: u32) !bool {
-    const a = std.heap.page_allocator;
     const n_insts = compiled.instructions.len;
+
+    // Prefer an on-stack arena; fall back to the heap only for large programs.
+    var stack_buf: [scratch_stack_bytes]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+    const a: std.mem.Allocator = if (scratchBytes(n_insts) <= scratch_stack_bytes)
+        fba.allocator()
+    else
+        std.heap.page_allocator;
 
     var work: std.ArrayList(u32) = .empty;
     defer work.deinit(a);
+    try work.ensureTotalCapacityPrecise(a, 2 * n_insts + 2);
 
     var in_current = try a.alloc(bool, n_insts);
     defer a.free(in_current);
@@ -548,15 +645,21 @@ fn executeMatch(compiled: *const CompiledRegex, input: []const u8, max_steps: u3
 
     var current: std.ArrayList(u32) = .empty;
     defer current.deinit(a);
+    try current.ensureTotalCapacityPrecise(a, n_insts + 1);
     var next: std.ArrayList(u32) = .empty;
     defer next.deinit(a);
+    try next.ensureTotalCapacityPrecise(a, n_insts + 1);
+
+    // A `^`-anchored program can only start a thread at position 0, so the
+    // per-byte start re-seed is dead work and is skipped (PERF-0010).
+    const anchored = n_insts > 0 and compiled.instructions[0].op == .anchor_start;
 
     // One global budget, shared across every start position.
     var budget = Budget{ .remaining = max_steps };
 
     @memset(in_current, false);
     // Seed the start thread at position 0.
-    try addState(compiled, &current, in_current, &work, 0, 0, input.len, &budget);
+    try addState(compiled, a, &current, in_current, &work, 0, 0, input.len, &budget);
 
     var sp: usize = 0;
     while (true) {
@@ -577,22 +680,22 @@ fn executeMatch(compiled: *const CompiledRegex, input: []const u8, max_steps: u3
             switch (inst.op) {
                 .literal => {
                     if (c == inst.c) {
-                        try addState(compiled, &next, in_next, &work, pc + 1, sp + 1, input.len, &budget);
+                        try addState(compiled, a, &next, in_next, &work, pc + 1, sp + 1, input.len, &budget);
                     }
                 },
                 .any_char => {
                     if (c != '\n') {
-                        try addState(compiled, &next, in_next, &work, pc + 1, sp + 1, input.len, &budget);
+                        try addState(compiled, a, &next, in_next, &work, pc + 1, sp + 1, input.len, &budget);
                     }
                 },
                 .char_class => {
                     if (matchCharClass(c, inst.ranges.?)) {
-                        try addState(compiled, &next, in_next, &work, pc + 1, sp + 1, input.len, &budget);
+                        try addState(compiled, a, &next, in_next, &work, pc + 1, sp + 1, input.len, &budget);
                     }
                 },
                 .neg_char_class => {
                     if (!matchCharClass(c, inst.ranges.?)) {
-                        try addState(compiled, &next, in_next, &work, pc + 1, sp + 1, input.len, &budget);
+                        try addState(compiled, a, &next, in_next, &work, pc + 1, sp + 1, input.len, &budget);
                     }
                 },
                 else => {},
@@ -600,9 +703,11 @@ fn executeMatch(compiled: *const CompiledRegex, input: []const u8, max_steps: u3
         }
 
         // Seed a fresh start thread at the next position so an unanchored
-        // pattern can begin matching at any offset. (`anchor_start` guards
-        // discard these when the pattern is `^`-anchored.)
-        try addState(compiled, &next, in_next, &work, 0, sp + 1, input.len, &budget);
+        // pattern can begin matching at any offset. For `^`-anchored programs
+        // this thread always dies at the `anchor_start` guard, so skip it.
+        if (!anchored) {
+            try addState(compiled, a, &next, in_next, &work, 0, sp + 1, input.len, &budget);
+        }
 
         const tmp_list = current;
         current = next;
@@ -627,6 +732,7 @@ const Budget = struct {
 
 fn addState(
     compiled: *const CompiledRegex,
+    a: std.mem.Allocator,
     list: *std.ArrayList(u32),
     in_list: []bool,
     work: *std.ArrayList(u32),
@@ -635,8 +741,6 @@ fn addState(
     input_len: usize,
     budget: *Budget,
 ) !void {
-    const a = std.heap.page_allocator;
-
     work.clearRetainingCapacity();
     try work.append(a, pc);
 
@@ -861,11 +965,19 @@ test "regex bounded repetition range still works (SEC-0005)" {
 // ---------------------------------------------------------------------------
 
 test "regex global step budget across start positions (SEC-0008)" {
-    // A pattern that never matches against a long input. With a per-start
-    // budget the total work would be ~ (n+1) * max_steps. With a global budget
-    // the total work is bounded by max_steps, so a small budget is exhausted
-    // and we get error.RegexLimit (not a silent false after n*budget steps).
-    var re = try Regex.compile("^zzzzz$", std.testing.allocator);
+    // An *unanchored* pattern that never matches against a long input. Because
+    // it is unanchored, a fresh start thread is legitimately seeded at every
+    // offset (this is exactly the "across start positions" the budget must
+    // bound). With a per-start budget the total work would be ~ (n+1) *
+    // max_steps and each restart would return false; with a single global
+    // budget the total work is bounded by max_steps, so a small budget is
+    // exhausted across the start positions and surfaces error.RegexLimit.
+    //
+    // NB: an anchored `^zzzzz$` would (correctly) return `false` here — its
+    // per-byte re-seed is dead work and is skipped (PERF-0010), so it consumes
+    // no budget past position 0. The global-budget guarantee is what this test
+    // pins, and it is the unanchored case that exercises multiple start threads.
+    var re = try Regex.compile("zzzzz", std.testing.allocator);
     defer re.deinit(std.testing.allocator);
 
     var buf: [10000]u8 = undefined;
@@ -882,4 +994,158 @@ test "regex global budget allows short matches (SEC-0008)" {
     var re = try Regex.compile("^a+$", std.testing.allocator);
     defer re.deinit(std.testing.allocator);
     try std.testing.expect(try re.match("aaa", 10000));
+}
+
+// ---------------------------------------------------------------------------
+// SEC-0025: nested bounded quantifiers must not multiply into a giant program.
+// A total-instruction ceiling rejects the multiplication early, in O(1) memory.
+// ---------------------------------------------------------------------------
+
+test "regex nested bounded quantifier total cap (SEC-0025)" {
+    // ((a{1000}){1000}){1000} would expand to ~10^9 instructions without a
+    // global ceiling. It must be rejected quickly (the second nesting level
+    // already exceeds max_program_insts) without a giant allocation.
+    try std.testing.expectError(
+        error.InvalidPattern,
+        Regex.compile("(((a{1000}){1000}){1000})", std.testing.allocator),
+    );
+    // Two-level amplifier is rejected too.
+    try std.testing.expectError(
+        error.InvalidPattern,
+        Regex.compile("((a{1000}){1000})", std.testing.allocator),
+    );
+}
+
+test "regex bounded nesting within cap still compiles and matches (SEC-0025)" {
+    // (a{50}){50} = 2500 instructions, comfortably under the ceiling. Anchored
+    // so the match is a single O(n) literal chain (an unanchored all-`a` input
+    // would seed O(n) parallel start threads — O(n^2) work — which is a property
+    // of the matcher, not of the compile-time ceiling this test pins).
+    {
+        var re = try Regex.compile("^(a{50}){50}$", std.testing.allocator);
+        defer re.deinit(std.testing.allocator);
+        var buf: [2500]u8 = undefined;
+        @memset(&buf, 'a');
+        try std.testing.expect(try re.match(&buf, 1_000_000));
+        try std.testing.expect(!try re.match("a", 1_000_000));
+    }
+    // Plain a{5} is unaffected by the ceiling.
+    {
+        var re = try Regex.compile("a{5}", std.testing.allocator);
+        defer re.deinit(std.testing.allocator);
+        try std.testing.expect(try re.match("aaaaa", 10000));
+        try std.testing.expect(!try re.match("aaaa", 10000));
+    }
+    // A quantified alternation group still compiles and matches.
+    {
+        var re = try Regex.compile("^(ab|cd){3}$", std.testing.allocator);
+        defer re.deinit(std.testing.allocator);
+        try std.testing.expect(try re.match("ababab", 10000));
+        try std.testing.expect(try re.match("abcdab", 10000));
+        try std.testing.expect(try re.match("cdcdcd", 10000));
+        try std.testing.expect(!try re.match("abab", 10000));
+        try std.testing.expect(!try re.match("ab", 10000));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SEC-0027: the recursive-descent parser must bound group-nesting depth so a
+// deeply nested pattern returns error.InvalidPattern instead of crashing.
+// ---------------------------------------------------------------------------
+
+test "regex deep group nesting rejected (SEC-0027)" {
+    const a = std.testing.allocator;
+    const n = 100_000;
+    var pattern: std.ArrayList(u8) = .empty;
+    defer pattern.deinit(a);
+    try pattern.appendNTimes(a, '(', n);
+    try pattern.append(a, 'a');
+    try pattern.appendNTimes(a, ')', n);
+    try std.testing.expectError(error.InvalidPattern, Regex.compile(pattern.items, a));
+}
+
+test "regex modest group nesting still compiles (SEC-0027)" {
+    // Nesting within the depth bound must still work.
+    var re = try Regex.compile("(((((abc)))))", std.testing.allocator);
+    defer re.deinit(std.testing.allocator);
+    try std.testing.expect(try re.match("abc", 10000));
+    try std.testing.expect(!try re.match("abx", 10000));
+}
+
+// ---------------------------------------------------------------------------
+// QUAL-0035: parseAlternation must not leak moved-out fragments on a mid-build
+// OOM. Drive a FailingAllocator across every allocation index and require a
+// clean OutOfMemory (or success) with no leaks under the checking allocator.
+// ---------------------------------------------------------------------------
+
+test "regex alternation compile is leak-clean under OOM (QUAL-0035)" {
+    var fail_index: usize = 0;
+    while (fail_index < 256) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        const a = failing.allocator();
+        if (Regex.compile("a|b|c|de|fg", a)) |re_const| {
+            var re = re_const;
+            re.deinit(a);
+            // Once compilation succeeds for a given budget, larger budgets also
+            // succeed — nothing more to probe.
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+        // std.testing.allocator (wrapped by FailingAllocator) panics on leak,
+        // so reaching here means the failed compile freed every fragment.
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PERF-0010 regression guard: the scratch-reuse + anchored-re-seed-skip changes
+// must be exactly behavior-preserving across anchored, unanchored, alternation,
+// grouped, and quantified patterns.
+// ---------------------------------------------------------------------------
+
+test "regex behavior preserved after scratch/reseed changes (PERF-0010)" {
+    const Case = struct {
+        pattern: []const u8,
+        input: []const u8,
+        want: bool,
+    };
+    const cases = [_]Case{
+        // Anchored (start re-seed is skipped).
+        .{ .pattern = "^abc$", .input = "abc", .want = true },
+        .{ .pattern = "^abc$", .input = "xabc", .want = false },
+        .{ .pattern = "^abc$", .input = "abcx", .want = false },
+        .{ .pattern = "^[a-z]+$", .input = "hello", .want = true },
+        .{ .pattern = "^[a-z]+$", .input = "Hello", .want = false },
+        .{ .pattern = "^a+$", .input = "aaaa", .want = true },
+        .{ .pattern = "^(cat|dog)$", .input = "dog", .want = true },
+        .{ .pattern = "^(cat|dog)$", .input = "cow", .want = false },
+        .{ .pattern = "^(ab)+$", .input = "ababab", .want = true },
+        .{ .pattern = "^(ab)+$", .input = "aba", .want = false },
+        .{ .pattern = "^(a|b|c){2,3}$", .input = "abc", .want = true },
+        .{ .pattern = "^(a|b|c){2,3}$", .input = "abca", .want = false },
+        // Unanchored (start re-seed stays active).
+        .{ .pattern = "abc", .input = "xxabcyy", .want = true },
+        .{ .pattern = "abc", .input = "xxabxyy", .want = false },
+        .{ .pattern = "cat|dog", .input = "I have a dog", .want = true },
+        .{ .pattern = "cat|dog", .input = "I have a fish", .want = false },
+        .{ .pattern = "a(bc|de)f", .input = "zzadefzz", .want = true },
+        .{ .pattern = "\\d+", .input = "abc123", .want = true },
+        .{ .pattern = "\\d+", .input = "abcdef", .want = false },
+        // Anchored-at-start only / anchored-at-end only.
+        .{ .pattern = "^foo", .input = "foobar", .want = true },
+        .{ .pattern = "^foo", .input = "barfoo", .want = false },
+        .{ .pattern = "bar$", .input = "foobar", .want = true },
+        .{ .pattern = "bar$", .input = "barfoo", .want = false },
+        // A program with no instructions but match_end (empty pattern).
+        .{ .pattern = "", .input = "anything", .want = true },
+    };
+    for (cases) |case| {
+        var re = try Regex.compile(case.pattern, std.testing.allocator);
+        defer re.deinit(std.testing.allocator);
+        const got = try re.match(case.input, 100_000);
+        std.testing.expectEqual(case.want, got) catch |err| {
+            std.debug.print("pattern={s} input={s} want={} got={}\n", .{ case.pattern, case.input, case.want, got });
+            return err;
+        };
+    }
 }

@@ -849,7 +849,17 @@ minor semantic/observability gap. None affect the success path or normal inputs.
 - **Severity:** Low
 - **File:** src/regex_ecma262.zig:178, :184 (build loop :181-200)
 - **Category:** resource-leak
-- **Status:** Open
+- **Status:** Closed (cycle 2)
+- **Resolution:** Added `errdefer acc.deinit(self.a)` and
+  `errdefer branch.deinit(self.a)` immediately after each fragment is moved out
+  of `branches`, and rewrote `Frag.concat` to be exception-safe: it nulls each
+  transferred `ranges` pointer in `other` as ownership moves to `self` and uses
+  an `errdefer` to reclaim whatever remains in `other` on any failure — so a
+  mid-append OOM neither leaks the moved-out fragments nor double-frees a
+  transferred `ranges`. Verified by `regex alternation compile is leak-clean
+  under OOM (QUAL-0035)`, which drives a `FailingAllocator` across every
+  allocation index compiling `"a|b|c|de|fg"` and requires a clean
+  `error.OutOfMemory` with no leaks under the checking allocator.
 - **Evidence:**
 
   ```zig
@@ -881,7 +891,10 @@ minor semantic/observability gap. None affect the success path or normal inputs.
 - **Severity:** Low
 - **File:** src/regex_ecma262.zig:78
 - **Category:** maintainability
-- **Status:** Open
+- **Status:** Closed (cycle 2)
+- **Resolution:** Replaced the stale `runNFA` reference in the `Frag` doc comment
+  with `executeMatch` (the function's current name). `grep -n runNFA
+  src/regex_ecma262.zig` now returns nothing.
 - **Evidence:**
 
   ```zig
@@ -941,7 +954,13 @@ minor semantic/observability gap. None affect the success path or normal inputs.
 - **Severity:** Low
 - **File:** src/regex_ecma262.zig:89-90
 - **Category:** reliability
-- **Status:** Open
+- **Status:** Closed (cycle 2)
+- **Resolution:** `Frag.len()` now returns `ParseError!u32` via
+  `std.math.cast(u32, …) orelse error.InvalidPattern`, so an over-wide fragment
+  returns an error instead of panicking on the narrowing `@intCast`. All call
+  sites were updated to `try`. In practice the new `max_program_insts` ceiling
+  (SEC-0025) rejects long before the count could approach `2^32`, so the error
+  path is defensive; the conversion can no longer panic.
 - **Evidence:**
 
   ```zig

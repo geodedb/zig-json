@@ -458,7 +458,26 @@ Reviewed: `src/parser.zig`, `src/tokenizer.zig`, `src/number.zig`, `src/simd.zig
 - **Severity:** P2
 - **File:** src/regex_ecma262.zig:537-552 (`executeMatch` scratch alloc), :605 (per-position re-seed), :638-641 (`addState` work-list append)
 - **Category:** allocation / algorithmic
-- **Status:** Open (introduced/left by cycle-1 Pike-NFA rewrite)
+- **Status:** Closed (cycle 2)
+- **Resolution:** (1) `executeMatch` now draws all scratch from an on-stack
+  `FixedBufferAllocator` (`scratch_stack_bytes = 16 KiB`) whenever the program's
+  worst-case scratch fits, falling back to `page_allocator` only for large
+  programs; the three work lists are reserved once to their provable upper
+  bounds (`ensureTotalCapacityPrecise`), so the matcher performs **zero** heap
+  allocations and never reallocates mid-scan for the common short-pattern schema
+  hot path. `addState` takes the allocator as a parameter instead of
+  hard-coding `std.heap.page_allocator`. (2) When `compiled.instructions[0]` is
+  an `anchor_start`, the per-byte start re-seed is skipped (`anchored` flag) —
+  for a `^…`-anchored pattern that re-seeded thread always dies at the
+  `anchor_start` guard (`sp != 0`), so skipping it is behavior-preserving while
+  eliminating O(n) dead-thread epsilon closures and their budget spends.
+  Correctness is pinned by `regex behavior preserved after scratch/reseed
+  changes (PERF-0010)` (anchored, unanchored, alternation, grouped, quantified,
+  start/end-anchored, and empty-pattern cases all match/reject exactly as
+  before); the SEC-0008 global-budget test was retargeted to an unanchored
+  pattern (`zzzzz`), which is the case that actually exercises multiple start
+  threads, and still asserts `error.RegexLimit`. Full regex/schema suites stay
+  green.
 - **Context — what the rewrite fixed:** The cycle-1 rewrite is a net win: the old
   engine called `runNFA` once per start offset (`for (0..input.len+1)`), allocating
   all 5 scratch buffers from `page_allocator` **inside each call** — O(n)

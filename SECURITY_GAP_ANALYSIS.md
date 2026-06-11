@@ -1099,7 +1099,18 @@ risk surface.
   from src/schema.zig:401 (`pattern`) and :457 (`patternProperties`).
 - **Category:** dos / resource-exhaustion (OWASP A04 Insecure Design; CWE-1333
   ReDoS-adjacent / CWE-400 Uncontrolled Resource Consumption)
-- **Status:** Open — **net-new (introduced by the cycle-1 regex rewrite)**
+- **Status:** Closed (cycle 2)
+- **Resolution:** Added a global program-size ceiling `max_program_insts =
+  100_000` (src/regex_ecma262.zig) enforced **during** expansion: every fragment
+  merge funnels through `Frag.concat`, which now rejects with
+  `error.InvalidPattern` once the accumulated instruction count exceeds the
+  ceiling (plus a final guard in `compilePattern`). Nested bounded quantifiers
+  are therefore caught at the *second* nesting level — after at most ~2x the
+  ceiling of transient allocation — instead of expanding to ~10^9 instructions.
+  Verified by test `regex nested bounded quantifier total cap (SEC-0025)`
+  (`(((a{1000}){1000}){1000})` and `((a{1000}){1000})` → `error.InvalidPattern`)
+  and `regex bounded nesting within cap still compiles and matches (SEC-0025)`
+  (`^(a{50}){50}$`, `a{5}`, `^(ab|cd){3}$` still compile and match).
 - **Why net-new:** At base `284b139`, bounded repetition repeated only the **single
   last instruction** (`last_inst`) and `(`/`)`/`|` were inert "simplified handling"
   no-ops, so a group could not compose a fragment and `{n}` could not multiply. The
@@ -1186,7 +1197,15 @@ pub fn writeValue(self: *Self, value: Value) Error!void {   // no depth check
   src/schema.zig:401/:457.
 - **Category:** dos / resource-exhaustion (OWASP A04 Insecure Design; CWE-674
   Uncontrolled Recursion)
-- **Status:** Open — **net-new (introduced by the cycle-1 regex rewrite)**
+- **Status:** Closed (cycle 2)
+- **Resolution:** Threaded a `depth` counter through `Parser`
+  (src/regex_ecma262.zig), incremented in `parseAtom`'s `(` branch *before*
+  recursing into `parseAlternation` and bounded by `max_parse_depth = 256`.
+  Group nesting past the bound returns `error.InvalidPattern` before any further
+  recursion, so the native stack cannot overflow. Verified by test
+  `regex deep group nesting rejected (SEC-0027)` (100k nested `(` →
+  `error.InvalidPattern`, no crash) and `regex modest group nesting still
+  compiles (SEC-0027)` (`(((((abc)))))` still compiles and matches).
 - **Why net-new:** At base `284b139` the parser was a flat byte loop with `(`/`)`
   treated as inert no-ops (no nesting). The cycle-1 rewrite made the compiler a proper
   recursive-descent parser (`parseAtom` recurses into `parseAlternation` on `(`,
