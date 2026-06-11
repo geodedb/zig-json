@@ -768,7 +768,8 @@ control-character injection). However U+2028 / U+2029 are `>= 0x80` and, unless
 - **Severity:** Medium
 - **File:** src/emitter.zig:329 (`emitValue`), src/encode.zig:1022 (`encodeJsonValue`), src/unmarshal.zig:735 (`cloneValue`), src/unmarshal.zig:706 (`freeClonedValue`)
 - **Category:** dos (OWASP A04 Insecure Design; CWE-674 Uncontrolled Recursion)
-- **Status:** Open
+- **Status:** Open (unmarshal clone/free walkers closed cycle 1)
+- **Resolution (unmarshal only):** `cloneValue`/`freeClonedValue` now thread a structural `depth` bounded by a new `max_value_depth` constant (256, matching the parser/CBOR `max_depth`). `cloneValueDepth` returns `error.DepthLimit` past the bound (with leak-safe partial-clone cleanup); `freeClonedValueDepth` caps recursion to avoid native-stack overflow. The serialization walkers (`emitValue`, `encodeJsonValue`) remain Open.
 - **Evidence:**
 
 ```zig

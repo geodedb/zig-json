@@ -46,7 +46,16 @@ pub const UnmarshalError = error{
     OutOfMemory,
     /// JSON parsing failed
     JsonParse,
+    /// Recursive walk of a Value tree exceeded the structural depth bound
+    DepthLimit,
 };
+
+/// Maximum structural nesting depth for the recursive Value tree-walkers
+/// (clone/free). Matches the parser/CBOR `max_depth` default (256) so that any
+/// value the parser can produce is cloneable, while a maliciously deep
+/// hand-built (or raised-limit) Value is rejected instead of overflowing the
+/// native stack. See SEC-0021.
+const max_value_depth: usize = 256;
 
 /// Error kinds for detailed error reporting
 pub const UnmarshalErrorKind = enum {
@@ -212,10 +221,17 @@ fn fromValueInternal(comptime T: type, allocator: std.mem.Allocator, value: Valu
                         // Array of other type
                         if (value != .arr) return error.TypeMismatch;
                         var result = allocator.alloc(ptr.child, value.arr.len) catch return error.OutOfMemory;
-                        errdefer allocator.free(result);
+                        // Free both the slab AND already-decoded elements if a
+                        // later element fails mid-loop. (QUAL-0016)
+                        var filled: usize = 0;
+                        errdefer {
+                            for (result[0..filled]) |*it| freeInternal(ptr.child, allocator, it);
+                            allocator.free(result);
+                        }
 
                         for (value.arr, 0..) |item, i| {
                             result[i] = try fromValueInternal(ptr.child, allocator, item, opts);
+                            filled = i + 1;
                         }
                         return result;
                     }
@@ -244,8 +260,12 @@ fn fromValueInternal(comptime T: type, allocator: std.mem.Allocator, value: Valu
                 if (value != .arr) return error.TypeMismatch;
                 if (value.arr.len != arr.len) return error.InvalidFormat;
                 var result: [arr.len]arr.child = undefined;
+                // Free already-decoded elements if a later one fails. (QUAL-0016)
+                var filled: usize = 0;
+                errdefer for (result[0..filled]) |*it| freeInternal(arr.child, allocator, it);
                 for (value.arr, 0..) |item, i| {
                     result[i] = try fromValueInternal(arr.child, allocator, item, opts);
+                    filled = i + 1;
                 }
                 return result;
             }
@@ -265,7 +285,10 @@ fn fromValueInternal(comptime T: type, allocator: std.mem.Allocator, value: Valu
                 return std.meta.stringToEnum(T, value.str) orelse return error.InvalidFormat;
             } else if (value == .num) {
                 const int_val = numberToInt(std.meta.Tag(T), value.num) catch return error.IntegerOverflow;
-                return @enumFromInt(int_val);
+                // Validate the integer maps to a defined tag before @enumFromInt;
+                // an in-range-but-undefined value (e.g. 200 into enum(u8)) would
+                // otherwise be safety-checked Illegal Behaviour (panic). (QUAL-0005)
+                return std.enums.fromInt(T, int_val) orelse return error.InvalidFormat;
             }
             return error.TypeMismatch;
         },
@@ -363,7 +386,16 @@ fn fromValueInternalWithPath(comptime T: type, allocator: std.mem.Allocator, val
                         var result = allocator.alloc(ptr.child, value.arr.len) catch {
                             return .{ .err = makePathError(allocator, path, .type_mismatch, "Out of memory", null, null) };
                         };
-                        errdefer allocator.free(result);
+                        // This branch returns `.err` as a *value* (not a Zig
+                        // error), so `errdefer` never fires; use a done-flag
+                        // `defer` to free the slab AND already-decoded elements
+                        // on any early `.err` return. (QUAL-0016)
+                        var filled: usize = 0;
+                        var done = false;
+                        defer if (!done) {
+                            for (result[0..filled]) |*it| freeInternal(ptr.child, allocator, it);
+                            allocator.free(result);
+                        };
 
                         for (value.arr, 0..) |item, i| {
                             const item_path = pointer.appendIndex(path, i, allocator) catch {
@@ -373,10 +405,14 @@ fn fromValueInternalWithPath(comptime T: type, allocator: std.mem.Allocator, val
 
                             const item_result = fromValueInternalWithPath(ptr.child, allocator, item, opts, item_path);
                             switch (item_result) {
-                                .ok => |v| result[i] = v,
+                                .ok => |v| {
+                                    result[i] = v;
+                                    filled = i + 1;
+                                },
                                 .err => |e| return .{ .err = e },
                             }
                         }
+                        done = true;
                         return .{ .ok = result };
                     }
                 },
@@ -417,6 +453,13 @@ fn fromValueInternalWithPath(comptime T: type, allocator: std.mem.Allocator, val
                     return .{ .err = makePathError(allocator, path, .invalid_format, "Array length mismatch", null, null) };
                 }
                 var result: [arr.len]arr.child = undefined;
+                // `.err` is returned as a value here, so use a done-flag `defer`
+                // to free already-decoded elements on early return. (QUAL-0016)
+                var filled: usize = 0;
+                var done = false;
+                defer if (!done) {
+                    for (result[0..filled]) |*it| freeInternal(arr.child, allocator, it);
+                };
                 for (value.arr, 0..) |item, i| {
                     const item_path = pointer.appendIndex(path, i, allocator) catch {
                         return .{ .err = makePathError(allocator, path, .type_mismatch, "Out of memory building path", null, null) };
@@ -425,10 +468,14 @@ fn fromValueInternalWithPath(comptime T: type, allocator: std.mem.Allocator, val
 
                     const item_result = fromValueInternalWithPath(arr.child, allocator, item, opts, item_path);
                     switch (item_result) {
-                        .ok => |v| result[i] = v,
+                        .ok => |v| {
+                            result[i] = v;
+                            filled = i + 1;
+                        },
                         .err => |e| return .{ .err = e },
                     }
                 }
+                done = true;
                 return .{ .ok = result };
             }
         },
@@ -453,7 +500,12 @@ fn fromValueInternalWithPath(comptime T: type, allocator: std.mem.Allocator, val
                 const int_val = numberToInt(std.meta.Tag(T), value.num) catch {
                     return .{ .err = makePathError(allocator, path, .integer_overflow, "Enum integer overflow", @typeName(T), value.num.lexeme) };
                 };
-                return .{ .ok = @enumFromInt(int_val) };
+                // Reject in-range-but-undefined integers before @enumFromInt to
+                // avoid a safety-checked panic. (QUAL-0005)
+                const enum_val = std.enums.fromInt(T, int_val) orelse {
+                    return .{ .err = makePathError(allocator, path, .invalid_format, "Invalid enum value", @typeName(T), value.num.lexeme) };
+                };
+                return .{ .ok = enum_val };
             }
             return .{ .err = makePathError(allocator, path, .type_mismatch, "Type mismatch", "string or number", valueTypeName(value)) };
         },
@@ -504,6 +556,16 @@ fn unmarshalStruct(
 ) UnmarshalError!T {
     var result: T = undefined;
     var fields_found: [s.fields.len]bool = [_]bool{false} ** s.fields.len;
+    // Tracks which fields hold owned, freeable memory so a later-field failure
+    // does not leak earlier owning fields. The unknown-capture field is excluded
+    // (its in-flight clones are cleaned by the `unknown_list` errdefer below; it
+    // is only marked populated after it is fully assigned). (QUAL-0015)
+    var populated: [s.fields.len]bool = [_]bool{false} ** s.fields.len;
+    errdefer {
+        inline for (s.fields, 0..) |field, i| {
+            if (populated[i]) freeInternal(field.type, allocator, &@field(result, field.name));
+        }
+    }
 
     // Find unknown field at comptime (if any)
     const unknown_field_idx = comptime findUnknownFieldIndex(T, s);
@@ -517,9 +579,11 @@ fn unmarshalStruct(
                 // Initialize with defaults/zeroes before populating
                 @field(result, field.name) = std.mem.zeroes(field.type);
                 fields_found[i] = true; // Mark as found - we'll populate it inline
+                populated[i] = true; // zeroed now; may hold owned data after inline fill
             } else if (ft_info == .optional) {
                 @field(result, field.name) = null;
                 fields_found[i] = true;
+                populated[i] = true;
             }
         } else if (field_cfg.unknown) {
             // Mark unknown field as found - we'll populate it with collected members
@@ -564,6 +628,7 @@ fn unmarshalStruct(
                     opts,
                 );
                 fields_found[i] = true;
+                populated[i] = true;
                 matched = true;
             }
         }
@@ -588,6 +653,9 @@ fn unmarshalStruct(
                 const field_cfg = comptime getFieldConfig(T, field.name);
                 if (field_cfg.unknown) {
                     try assignUnknownMembers(field.type, &@field(result, field.name), unknown_slice, allocator);
+                    // Now owned & freeable: a later missing-required-field error
+                    // must clean it up too. (QUAL-0015)
+                    populated[idx] = true;
                 }
             }
         }
@@ -694,50 +762,79 @@ fn assignUnknownMembers(comptime T: type, ptr: *T, members: []Member, allocator:
     }
 }
 
-/// Deep clone a Member (key and value)
-fn cloneMember(allocator: std.mem.Allocator, member: Member) std.mem.Allocator.Error!Member {
-    return .{
-        .k = try allocator.dupe(u8, member.k),
-        .v = try cloneValue(allocator, member.v),
-    };
+/// Free a parsed/cloned Number, accounting for `digits` possibly being an
+/// interior sub-slice of `lexeme` (as produced by the parser and `cloneValue`).
+/// Freeing `digits` independently in that case would be an invalid interior
+/// free / double free. (QUAL-0011)
+fn freeNumber(allocator: std.mem.Allocator, n: Number) void {
+    const digits_ptr = @intFromPtr(n.digits.ptr);
+    const lexeme_ptr = @intFromPtr(n.lexeme.ptr);
+    const lexeme_end = lexeme_ptr + n.lexeme.len;
+    if (digits_ptr < lexeme_ptr or digits_ptr >= lexeme_end) {
+        allocator.free(n.digits);
+    }
+    allocator.free(n.lexeme);
 }
 
-/// Free a cloned Value tree
+/// Deep clone a Member (key and value)
+fn cloneMember(allocator: std.mem.Allocator, member: Member) UnmarshalError!Member {
+    return cloneMemberDepth(allocator, member, 0);
+}
+
+fn cloneMemberDepth(allocator: std.mem.Allocator, member: Member, depth: usize) UnmarshalError!Member {
+    const k = try allocator.dupe(u8, member.k);
+    errdefer allocator.free(k);
+    const v = try cloneValueDepth(allocator, member.v, depth);
+    return .{ .k = k, .v = v };
+}
+
+/// Free a cloned Value tree.
 fn freeClonedValue(allocator: std.mem.Allocator, value: Value) void {
+    freeClonedValueDepth(allocator, value, 0);
+}
+
+/// Depth-bounded free walker. The recursion is capped at `max_value_depth` to
+/// prevent a maliciously deep hand-built Value from overflowing the native
+/// stack (SEC-0021). Any value the parser/CBOR/`cloneValue` can produce is
+/// <= `max_value_depth` deep, so legitimate values are always freed completely;
+/// beyond the cap we stop (leaking the deeper subtree) rather than crash.
+fn freeClonedValueDepth(allocator: std.mem.Allocator, value: Value, depth: usize) void {
+    if (depth > max_value_depth) return;
     switch (value) {
         .null, .bool => {},
-        .num => |n| {
-            // Free lexeme, and digits if it doesn't point into lexeme
-            const digits_ptr = @intFromPtr(n.digits.ptr);
-            const lexeme_ptr = @intFromPtr(n.lexeme.ptr);
-            const lexeme_end = lexeme_ptr + n.lexeme.len;
-            if (digits_ptr < lexeme_ptr or digits_ptr >= lexeme_end) {
-                allocator.free(n.digits);
-            }
-            allocator.free(n.lexeme);
-        },
+        .num => |n| freeNumber(allocator, n),
         .str => |s| allocator.free(s),
         .arr => |arr| {
-            for (arr) |item| freeClonedValue(allocator, item);
+            for (arr) |item| freeClonedValueDepth(allocator, item, depth + 1);
             allocator.free(arr);
         },
         .obj => |obj| {
             for (obj) |m| {
                 allocator.free(m.k);
-                freeClonedValue(allocator, m.v);
+                freeClonedValueDepth(allocator, m.v, depth + 1);
             }
             allocator.free(obj);
         },
     }
 }
 
-/// Deep clone a Value tree
-fn cloneValue(allocator: std.mem.Allocator, value: Value) std.mem.Allocator.Error!Value {
+/// Deep clone a Value tree.
+fn cloneValue(allocator: std.mem.Allocator, value: Value) UnmarshalError!Value {
+    return cloneValueDepth(allocator, value, 0);
+}
+
+/// Depth-bounded clone walker. Returns `error.DepthLimit` past `max_value_depth`
+/// so a maliciously deep Value cannot overflow the native stack (SEC-0021).
+/// Partially-cloned containers are freed on any error so the walker is
+/// leak-safe under a checking allocator (QUAL-0016).
+fn cloneValueDepth(allocator: std.mem.Allocator, value: Value, depth: usize) UnmarshalError!Value {
+    if (depth > max_value_depth) return error.DepthLimit;
     switch (value) {
         .null => return .null,
         .bool => |b| return .{ .bool = b },
         .num => |n| {
             const lexeme = try allocator.dupe(u8, n.lexeme);
+            errdefer allocator.free(lexeme);
             // Digits often point into lexeme, need to adjust
             const digits_ptr = @intFromPtr(n.digits.ptr);
             const lexeme_ptr = @intFromPtr(n.lexeme.ptr);
@@ -756,15 +853,30 @@ fn cloneValue(allocator: std.mem.Allocator, value: Value) std.mem.Allocator.Erro
         .str => |s| return .{ .str = try allocator.dupe(u8, s) },
         .arr => |arr| {
             const items = try allocator.alloc(Value, arr.len);
+            var filled: usize = 0;
+            errdefer {
+                for (items[0..filled]) |it| freeClonedValueDepth(allocator, it, depth + 1);
+                allocator.free(items);
+            }
             for (arr, 0..) |item, i| {
-                items[i] = try cloneValue(allocator, item);
+                items[i] = try cloneValueDepth(allocator, item, depth + 1);
+                filled = i + 1;
             }
             return .{ .arr = items };
         },
         .obj => |obj| {
             const members = try allocator.alloc(Member, obj.len);
+            var filled: usize = 0;
+            errdefer {
+                for (members[0..filled]) |m| {
+                    allocator.free(m.k);
+                    freeClonedValueDepth(allocator, m.v, depth + 1);
+                }
+                allocator.free(members);
+            }
             for (obj, 0..) |m, i| {
-                members[i] = try cloneMember(allocator, m);
+                members[i] = try cloneMemberDepth(allocator, m, depth + 1);
+                filled = i + 1;
             }
             return .{ .obj = members };
         },
@@ -904,6 +1016,16 @@ fn unmarshalStructWithPath(
 ) UnmarshalResult(T) {
     var result: T = undefined;
     var fields_found: [s.fields.len]bool = [_]bool{false} ** s.fields.len;
+    // Free already-populated owning fields if a later field fails. This branch
+    // returns `.err` as a value (not a Zig error), so a done-flag `defer` is
+    // used instead of `errdefer`. (QUAL-0015)
+    var populated: [s.fields.len]bool = [_]bool{false} ** s.fields.len;
+    var done = false;
+    defer if (!done) {
+        inline for (s.fields, 0..) |field, i| {
+            if (populated[i]) freeInternal(field.type, allocator, &@field(result, field.name));
+        }
+    };
 
     // Initialize inline struct fields first
     inline for (s.fields, 0..) |field, i| {
@@ -913,9 +1035,11 @@ fn unmarshalStructWithPath(
             if (ft_info == .@"struct") {
                 @field(result, field.name) = std.mem.zeroes(field.type);
                 fields_found[i] = true;
+                populated[i] = true;
             } else if (ft_info == .optional) {
                 @field(result, field.name) = null;
                 fields_found[i] = true;
+                populated[i] = true;
             }
         }
     }
@@ -948,6 +1072,7 @@ fn unmarshalStructWithPath(
                     .ok => |v| {
                         @field(result, field.name) = v;
                         fields_found[i] = true;
+                        populated[i] = true;
                         matched = true;
                     },
                     .err => |e| return .{ .err = e },
@@ -978,6 +1103,7 @@ fn unmarshalStructWithPath(
         }
     }
 
+    done = true;
     return .{ .ok = result };
 }
 
@@ -1239,6 +1365,29 @@ fn matchFieldName(json_key: []const u8, comptime field_name: []const u8, case_in
 // ============================================================================
 
 fn freeInternal(comptime T: type, allocator: std.mem.Allocator, value: *T) void {
+    // Special-case JSON value types whose ownership model the generic
+    // field-by-field walk would corrupt. A parsed/cloned `Number` aliases its
+    // `digits` into `lexeme`, and a `Value`'s `.num` payload does the same, so
+    // freeing struct fields independently is an invalid interior free / double
+    // free. Delegate to the aliasing-aware cloned-value freers. (QUAL-0011)
+    if (T == Value) {
+        freeClonedValue(allocator, value.*);
+        return;
+    }
+    if (T == Number) {
+        freeNumber(allocator, value.*);
+        return;
+    }
+    if (comptime isStringHashMapValue(T)) {
+        var it = value.iterator();
+        while (it.next()) |entry| {
+            allocator.free(entry.key_ptr.*);
+            freeClonedValue(allocator, entry.value_ptr.*);
+        }
+        value.deinit();
+        return;
+    }
+
     const info = @typeInfo(T);
 
     switch (info) {
@@ -1976,4 +2125,150 @@ test "unmarshal with StringHashMap unknown capture" {
     try std.testing.expect(result.extra.count() == 2);
     try std.testing.expect(result.extra.get("foo") != null);
     try std.testing.expect(result.extra.get("count") != null);
+}
+
+// ============================================================================
+// Regression tests: deserialization memory-safety (Task 2)
+// QUAL-0005, QUAL-0011, QUAL-0015, QUAL-0016, SEC-0021
+// ============================================================================
+
+test "QUAL-0005: out-of-range integer into enum(u8) errors (no panic) - direct path" {
+    const ColorU8 = enum(u8) { red = 0, green = 1, blue = 2 };
+    // 200 fits u8 but maps to no tag: must error instead of safety-checked panic.
+    try std.testing.expectError(error.InvalidFormat, unmarshal(ColorU8, std.testing.allocator, "200"));
+    // A valid tag still decodes.
+    try std.testing.expectEqual(ColorU8.green, try unmarshal(ColorU8, std.testing.allocator, "1"));
+}
+
+test "QUAL-0005: out-of-range integer into enum(u16) errors (no panic) - WithInfo path" {
+    const WideEnum = enum(u16) { a = 0, b = 1, c = 2 };
+    // 5000 fits u16 but maps to no tag.
+    const result = unmarshalWithInfo(WideEnum, std.testing.allocator, "5000");
+    switch (result) {
+        .ok => try std.testing.expect(false),
+        .err => |err| {
+            defer if (err.path.len > 0) std.testing.allocator.free(err.path);
+            try std.testing.expectEqual(UnmarshalErrorKind.invalid_format, err.kind);
+        },
+    }
+    // A valid tag still decodes via the WithInfo path.
+    const ok = unmarshalWithInfo(WideEnum, std.testing.allocator, "2");
+    switch (ok) {
+        .ok => |v| try std.testing.expectEqual(WideEnum.c, v),
+        .err => |err| {
+            if (err.path.len > 0) std.testing.allocator.free(err.path);
+            try std.testing.expect(false);
+        },
+    }
+}
+
+test "QUAL-0011: public free of a Value whose Number has interior digits does not double-free" {
+    const allocator = std.testing.allocator;
+    // Reproduce the parser/cloneValue ownership model: a single heap-allocated
+    // lexeme with `digits` an interior sub-slice of it.
+    const lexeme = try allocator.dupe(u8, "12345");
+    const Wrapper = struct { v: Value };
+    var w = Wrapper{ .v = .{ .num = .{
+        .lexeme = lexeme,
+        .sign = 1,
+        .digits = lexeme[0..5],
+        .exp10 = 0,
+    } } };
+    // The generic field-by-field walk would free `lexeme` then the interior
+    // `digits` (same allocation) -> invalid/double free. The fix delegates to
+    // the aliasing-aware freer. Must run clean under the checking allocator.
+    free(Wrapper, allocator, &w);
+}
+
+test "QUAL-0011: public free over []Member containing an interior-digit Number is clean" {
+    const allocator = std.testing.allocator;
+    const Holder = struct { items: []Member };
+    const lexeme = try allocator.dupe(u8, "678");
+    const key = try allocator.dupe(u8, "amount");
+    const members = try allocator.alloc(Member, 1);
+    members[0] = .{ .k = key, .v = .{ .num = .{
+        .lexeme = lexeme,
+        .sign = 1,
+        .digits = lexeme[0..3],
+        .exp10 = 0,
+    } } };
+    var h = Holder{ .items = members };
+    // Walks Holder -> []Member -> Member{k,v}: v is a Value whose interior
+    // digits must not be double-freed by the public free.
+    free(Holder, allocator, &h);
+}
+
+test "QUAL-0015: struct decode frees earlier owned fields when a later field fails" {
+    const S = struct { a: []const u8, b: []const u8 };
+    // Field `a` is duped, then field `b` (a number) mismatches: `a` must be freed.
+    try std.testing.expectError(error.TypeMismatch, unmarshal(S, std.testing.allocator,
+        \\{"a":"x","b":123}
+    ));
+}
+
+test "QUAL-0015: WithInfo struct decode frees earlier owned fields on later-field failure" {
+    const S = struct { a: []const u8, b: i32 };
+    const result = unmarshalWithInfo(S, std.testing.allocator,
+        \\{"a":"x","b":"bad"}
+    );
+    switch (result) {
+        .ok => try std.testing.expect(false),
+        .err => |err| {
+            defer if (err.path.len > 0) std.testing.allocator.free(err.path);
+            try std.testing.expectEqual(UnmarshalErrorKind.type_mismatch, err.kind);
+        },
+    }
+}
+
+test "QUAL-0015: WithInfo struct decode frees owned fields on missing required field" {
+    const S = struct { a: []const u8, b: i32 };
+    const result = unmarshalWithInfo(S, std.testing.allocator,
+        \\{"a":"x"}
+    );
+    switch (result) {
+        .ok => try std.testing.expect(false),
+        .err => |err| {
+            defer if (err.path.len > 0) std.testing.allocator.free(err.path);
+            try std.testing.expectEqual(UnmarshalErrorKind.missing_field, err.kind);
+        },
+    }
+}
+
+test "QUAL-0016: array decode frees already-decoded elements on mid-loop failure" {
+    // Element 0 decodes (owns a string); element 1 (a number) mismatches.
+    try std.testing.expectError(error.TypeMismatch, unmarshal([][]const u8, std.testing.allocator,
+        \\["ok",123]
+    ));
+}
+
+test "QUAL-0016: WithInfo array decode frees decoded elements on mid-loop failure" {
+    const result = unmarshalWithInfo([][]const u8, std.testing.allocator,
+        \\["ok",123]
+    );
+    switch (result) {
+        .ok => try std.testing.expect(false),
+        .err => |err| {
+            defer if (err.path.len > 0) std.testing.allocator.free(err.path);
+            try std.testing.expectEqual(UnmarshalErrorKind.type_mismatch, err.kind);
+        },
+    }
+}
+
+test "SEC-0021: cloneValue enforces a depth bound on a deeply nested value" {
+    // Build the deep value in an arena so freeing the *original* never relies on
+    // the (depth-bounded) free walker. The clone is attempted with the checking
+    // allocator and must reject with error.DepthLimit while leaving no leak.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var v: Value = .null;
+    var d: usize = 0;
+    while (d < max_value_depth + 5) : (d += 1) {
+        const items = try arena.alloc(Value, 1);
+        items[0] = v;
+        v = .{ .arr = items };
+    }
+
+    try std.testing.expectError(error.DepthLimit, cloneValue(std.testing.allocator, v));
 }

@@ -144,7 +144,8 @@ Read-only analysis; no product code modified.
 - **Severity:** High
 - **File:** src/unmarshal.zig:268 (and the detailed-error path at :456)
 - **Category:** reliability
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** Both integer-enum decode sites validate the tag via `std.enums.fromInt` before constructing the enum, returning `error.InvalidFormat` (WithInfo: `.invalid_format`) instead of letting `@enumFromInt` panic on an in-range-but-undefined value.
 - **Evidence:**
 
   ```zig
@@ -255,7 +256,8 @@ Read-only analysis; no product code modified.
 - **Severity:** High
 - **File:** src/unmarshal.zig:1264-1267 (`freeInternal`), aliasing created at src/unmarshal.zig:745 (`cloneValue`)
 - **Category:** correctness
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** `freeInternal` now special-cases `json.Value`, `json.Number`, and `StringHashMap(Value)`, delegating to the aliasing-aware `freeClonedValue`/`freeNumber` (and `map.deinit()`), so a cloned/parsed Number's interior `digits` is no longer freed independently.
 - **Evidence:**
 
   ```zig
@@ -339,7 +341,8 @@ Read-only analysis; no product code modified.
 - **Severity:** Medium
 - **File:** src/unmarshal.zig:560 (`unmarshalStruct`), :946 and :976 (`unmarshalStructWithPath`)
 - **Category:** resource-leak
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** Both struct decoders track populated owning fields and free them on a later-field failure — `unmarshalStruct` via `errdefer`, and `unmarshalStructWithPath` (which returns `.err` as a value, not a Zig error) via a done-flag `defer` that also covers the missing-required-field return.
 - **Evidence:**
 
   ```zig
@@ -355,8 +358,9 @@ Read-only analysis; no product code modified.
 - **Severity:** Medium
 - **File:** (cross-module root cause) src/unmarshal.zig:214/:246/:363/:419/:666; src/cbor.zig:636-643/:683-696; src/tokenizer.zig:602-625/:628-665 (reader :1432/:1450); src/jsonld.zig:537/:567/:799/:1013; src/patch.zig:132/:189/:224/:348/:530; src/encode.zig:1205/:1240/:1278/:1297; src/jsonld.zig:333 (`Context.clone`)
 - **Category:** resource-leak
-- **Status:** Open (CBOR sub-case closed cycle 1)
-- **Resolution (CBOR only):** The cbor.zig definite array/map builders (`decodeArray`/`decodeMap`) now use an `ArrayList` with an `errdefer` that `freeValue`s already-decoded children, plus an inner `errdefer` for a decoded map key whose value fails — matching the indefinite-length template. Remaining modules (unmarshal/tokenizer/jsonld/patch/encode) are out of scope for Task 1 and stay Open.
+- **Status:** Open (CBOR + unmarshal sub-cases closed cycle 1)
+- **Resolution (CBOR only):** The cbor.zig definite array/map builders (`decodeArray`/`decodeMap`) now use an `ArrayList` with an `errdefer` that `freeValue`s already-decoded children, plus an inner `errdefer` for a decoded map key whose value fails — matching the indefinite-length template.
+- **Resolution (unmarshal only):** The unmarshal.zig slice/fixed-array decoders (`fromValueInternal` :214/:246 and `fromValueInternalWithPath` :363/:419) now free already-decoded elements on mid-loop failure — `errdefer` on the Zig-error decoders and a done-flag `defer` on the WithPath decoders (which return `.err` as a value). `cloneValue`'s array/object builders gained the same partial-cleanup `errdefer`. Remaining modules (tokenizer/jsonld/patch/encode) stay Open.
 - **Evidence:**
 
   ```zig
