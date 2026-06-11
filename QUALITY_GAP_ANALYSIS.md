@@ -1,0 +1,640 @@
+# Quality Gap Analysis — devnw/zig/json
+
+Manual + automated code-quality review of the Zig JSON library (~21.3k LOC of `src/*.zig`).
+Read-only analysis; no product code modified.
+
+## Automated check results
+
+| Check | Command | Result |
+|-------|---------|--------|
+| Formatting | `zig build fmt-check` | PASS (exit 0, clean) |
+| Build | `zig build` | PASS (exit 0, no warnings) |
+| `// TODO`/`// FIXME`/`// HACK`/`// XXX` | grep | 0 occurrences |
+| bare `unreachable` | grep | 0 occurrences |
+| `@panic` | grep | 1 (`parallel.zig:24`, see QUAL-0004) |
+| `std.debug.print` in lib code | grep | 0 occurrences |
+| `catch unreachable` | grep | 22 (mostly safe bounded `bufPrint`; 2 unsafe — QUAL-0006) |
+| `catch {}` | grep | 5 (schema.zig x4, encode.zig x1 — QUAL-0010, QUAL-0017) |
+
+## Summary
+
+| Severity | Count |
+|----------|-------|
+| Critical | 3 |
+| High | 11 |
+| Medium | 13 |
+| Low | 5 |
+| **Total** | **32** |
+
+| ID | Sev | File | Category | Title |
+|----|-----|------|----------|-------|
+| QUAL-0001 | Critical | cbor.zig:789 | correctness | CBOR NaN/Infinity float decodes to static-literal lexeme → invalid free |
+| QUAL-0002 | Critical | jsonld.zig:225 | correctness | RemoteContextLoader cache eviction frees key then uses it (UAF) |
+| QUAL-0003 | Critical | async.zig:819 | correctness | Async parseNumber aliases growable input buffer → dangling pointer |
+| QUAL-0004 | High | parallel.zig:24 | reliability | getPool `@panic` on thread-pool init failure (reachable from callers) |
+| QUAL-0005 | High | unmarshal.zig:268 | reliability | `@enumFromInt` panics on out-of-range integer enum value |
+| QUAL-0006 | High | encode.zig:1119 | reliability | `toValue` 32-byte buffer + `catch unreachable` panics on wide int / large float |
+| QUAL-0007 | High | cbor.zig:738 | reliability | `decodeTagged` unbounded recursion → stack-overflow DoS |
+| QUAL-0008 | High | cbor.zig:636 | reliability | Definite array/map allocate attacker-controlled length before bounds check |
+| QUAL-0009 | High | schema.zig:1069 | correctness | Unresolved `$ref` silently skipped → validation bypass |
+| QUAL-0010 | High | schema.zig:1472 | correctness | `if`/`not`/`anyOf`/`oneOf`/`contains` swallow OOM → wrong verdict |
+| QUAL-0011 | High | unmarshal.zig:1266 | correctness | Generic `free` double-frees interior `digits` pointer of cloned Numbers |
+| QUAL-0012 | High | tokenizer.zig:577 | reliability | Exponent accumulation overflows `i32` → panic on long exponent |
+| QUAL-0013 | High | async.zig:928 | correctness | Incremental object parse drops nested-container members (dead `pending_key`) |
+| QUAL-0014 | High | tokenizer.zig:994 | correctness | ReaderTokenizer reports `IoError` as clean EOF (silent truncation) |
+| QUAL-0015 | Medium | unmarshal.zig:560 | resource-leak | Struct decode leaks already-populated fields on later-field failure |
+| QUAL-0016 | Medium | (cross-module) | resource-leak | Container builders free backing buffer but leak decoded elements on error |
+| QUAL-0017 | Medium | encode.zig:484 | correctness | `encodeFmtFormatter` silently truncates output >4096 bytes |
+| QUAL-0018 | Medium | encode.zig:668 | maintainability | `encodeInt` called with wrong arity (latent compile break) |
+| QUAL-0019 | Medium | cbor.zig:256 | reliability | CBOR encoder `i64` min negation overflow panic |
+| QUAL-0020 | Medium | jsonld.zig:1113 | resource-leak | JSON-LD success-path leaks of owned trees |
+| QUAL-0021 | Medium | simd.zig:181 | correctness | `getFeatures` non-atomic cache with misleading "thread-safe" doc |
+| QUAL-0022 | Medium | simd.zig:788 | maintainability | `findAllStrings` uses obsolete managed ArrayList API (dead/broken) |
+| QUAL-0023 | Medium | async.zig:1053 | api-contract | `AsyncIterator.next` is a stub that always returns `null` |
+| QUAL-0024 | Medium | jsonpath.zig:477 | reliability | Negative-index `minInt(i64)` negation panic on crafted path |
+| QUAL-0025 | Medium | async.zig:722 | correctness | Async parseString emits invalid UTF-8 for surrogate pairs |
+| QUAL-0026 | Medium | json.zig:413 | api-contract | `ValidationReport` has no `deinit` (leak footgun, inconsistent ownership) |
+| QUAL-0027 | Medium | schema.zig:1057 | reliability | Unbounded structural recursion (schema/jsonld/patch) → stack overflow |
+| QUAL-0028 | Low | jsonpath.zig:597 | correctness | Malformed filter matches everything; negative/zero slice step silent-empty |
+| QUAL-0029 | Low | unmarshal.zig:124 | api-contract | OOM masked as `JsonParse`/`InvalidFormat`/`InvalidPath` across modules |
+| QUAL-0030 | Low | json.zig:171 | api-contract | Inconsistent public error sets (inferred `!T` vs explicit) |
+| QUAL-0031 | Low | json.zig:17 | maintainability | Missing doc comments on public API across modules |
+| QUAL-0032 | Low | jsonld.zig:970 | correctness | `blank_node_counter` global mutable, unsynchronized, never reset |
+
+---
+
+## QUAL-0001: CBOR NaN/Infinity float decodes to a static-string lexeme that `free` then frees
+
+- **Severity:** Critical
+- **File:** src/cbor.zig:789 (also :792, :794), invalid free at src/cbor.zig:821
+- **Category:** correctness
+- **Status:** Closed (cycle 1)
+- **Resolution:** `floatToValue` now heap-allocates the NaN/Infinity/-Infinity lexemes via `self.allocator.dupe`, so every returned `.num.lexeme` is owned and `free`/`freeValue` no longer frees a static literal. `digits` aliases the owned slice. New test decodes half/single/double NaN and Infinity and frees under `std.testing.allocator` (no invalid free, no leak).
+- **Evidence:**
+
+  ```zig
+  // floatToValue
+  if (std.math.isNan(f64_val)) {
+      return .{ .num = .{ .lexeme = "NaN", .sign = 1, .digits = "NaN", .exp10 = 0 } };
+  } else if (std.math.isInf(f64_val)) {
+      ... return .{ .num = .{ .lexeme = "Infinity", .sign = 1, .digits = "Infinity", .exp10 = 0 } };
+  }
+  ...
+  // freeValue
+  .num => |n| { if (n.lexeme.len > 0) { allocator.free(n.lexeme); } },  // line 821
+  ```
+
+- **Why it matters:** A 3–9 byte crafted CBOR input (e.g. `fb 7ff8000000000000` = double NaN; also half/single NaN and `Infinity`/`-Infinity`) makes `decode()` return a `json.Value` whose `lexeme` points at a read-only string literal. The mandatory caller `free`/`freeValue` (and `toDiagnostic`'s `defer freeValue` at :910) then calls `allocator.free()` on non-heap memory — invalid free / heap corruption (panic under GPA/Debug, UB under the C allocator). The comment at :819-820 ("We always allocate lexeme in CBOR decoding") is the violated invariant.
+- **Fix:** Heap-allocate the special-value lexemes in `floatToValue`: `.lexeme = try self.allocator.dupe(u8, "NaN")` (and `digits` likewise/aliased), so every returned `.num` lexeme is owned, matching `freeValue`'s contract.
+- **Acceptance criteria:** Add a test that decodes a CBOR double NaN and Infinity, then calls the public free; runs clean under `std.testing.allocator` (no leak, no invalid free).
+
+## QUAL-0002: RemoteContextLoader cache eviction frees the key, then hashes the freed key in `remove`
+
+- **Severity:** Critical
+- **File:** src/jsonld.zig:225-227
+- **Category:** correctness
+- **Status:** Open
+- **Evidence:**
+
+  ```zig
+  self.allocator.free(first.key_ptr.*);
+  freeValue(self.allocator, first.value_ptr.context);
+  _ = self.cache.remove(first.key_ptr.*);   // hashes/compares the just-freed slice
+  ```
+
+- **Why it matters:** `remove()` reads the slice bytes that were freed one line earlier — a use-after-free read. If those bytes are reused before `remove()` runs, the lookup fails and the map keeps a dangling key, leading to a later double-free/UAF in `deinit`/`clearCache`. Reachable whenever the context cache reaches `max_cache_size` (default 100) with a real `fetch_fn`.
+- **Fix:** Capture the key, remove from the map first, then free: `const k = first.key_ptr.*; freeValue(self.allocator, first.value_ptr.context); _ = self.cache.remove(k); self.allocator.free(k);`
+- **Acceptance criteria:** Test that fills the loader cache past `max_cache_size` and triggers eviction under `std.testing.allocator`; passes clean. (Consider also LRU correctness.)
+
+## QUAL-0003: Async `parseNumber` returns a lexeme/digits slice aliasing the growable input buffer
+
+- **Severity:** Critical
+- **File:** src/async.zig:819-823 (returned to caller via `parseAsync`/`AsyncParser`, buffer at :219 `appendSlice`, freed at :209 `deinit`)
+- **Category:** correctness
+- **Status:** Open
+- **Evidence:**
+
+  ```zig
+  const lexeme = self.input.items[start..self.pos];
+  return .{ .num = .{ .lexeme = lexeme, .sign = ..., .digits = lexeme, .exp10 = 0 } };
+  ```
+
+- **Why it matters:** Strings are duped (`parseString`), but numbers alias `self.input.items` — the growable input buffer. `addInput` can realloc it and `deinit` frees it. In `parseAsync`, `defer parser.deinit()` runs after `return value`, so any returned `json.Value` containing a number hands the caller `.num.lexeme`/`.digits` pointing into freed memory → use-after-free on read. The existing test only checks the value tag, so it passes.
+- **Fix:** Dupe the number lexeme: `const lexeme = try self.allocator.dupe(u8, self.input.items[start..self.pos]);` set `digits` to alias the duped copy, and free it in the async `freeValue` for `.num`.
+- **Acceptance criteria:** Test that parses `"123"`/`"1.5e2"` via `parseAsync`, reads `result.num.lexeme` after the parser is deinitialized, and runs clean under `std.testing.allocator`.
+
+## QUAL-0004: `getPool` panics on thread-pool init failure, crashing library callers
+
+- **Severity:** High
+- **File:** src/parallel.zig:24
+- **Category:** reliability
+- **Status:** Open
+- **Evidence:**
+
+  ```zig
+  global_pool = tp.ThreadPool.init(std.heap.page_allocator, .{}) catch @panic("thread-pool: init failed");
+  ```
+
+- **Why it matters:** `getPool()` returns `*tp.ThreadPool` (non-error), so every parallel API that lazily initializes the pool will `@panic` on an allocation/OS failure. A library should surface this as an error a caller can handle, not abort the host process.
+- **Fix:** Change `getPool` to return `!*tp.ThreadPool` and propagate the error; update parallel entry points to return the error union. (Or accept a caller-provided pool.)
+- **Acceptance criteria:** Public parallel functions have an error in their return set covering pool init; a failing-allocator test returns an error instead of panicking.
+
+## QUAL-0005: `@enumFromInt` panics on a valid-but-out-of-range integer enum value
+
+- **Severity:** High
+- **File:** src/unmarshal.zig:268 (and the detailed-error path at :456)
+- **Category:** reliability
+- **Status:** Open
+- **Evidence:**
+
+  ```zig
+  const int_val = numberToInt(std.meta.Tag(T), value.num) catch return error.IntegerOverflow;
+  return @enumFromInt(int_val);
+  ```
+
+- **Why it matters:** For `enum(u8){a=0,b=1,c=2}` the tag type is `u8`, so JSON `200` passes `numberToInt` (fits `u8`) and reaches `@enumFromInt(200)`, which maps to no tag — safety-checked Illegal Behavior → process crash. A caller crashes the host with `{"color": 200}`.
+- **Fix:** `return std.meta.intToEnum(T, int_val) catch return error.InvalidFormat;` (and the `WithInfo` variant returns a `makePathError` of `.invalid_format`).
+- **Acceptance criteria:** Test unmarshaling an out-of-range integer into an integer-backed enum returns `error.InvalidFormat` (no panic).
+
+## QUAL-0006: `toValue` formats into a 32-byte buffer with `catch unreachable` → reachable panic
+
+- **Severity:** High
+- **File:** src/encode.zig:1118-1119 (int), src/encode.zig:1148-1149 (float)
+- **Category:** reliability
+- **Status:** Open
+- **Evidence:**
+
+  ```zig
+  var buf: [32]u8 = undefined;
+  const lexeme_slice = std.fmt.bufPrint(&buf, "{d}", .{value}) catch unreachable;
+  ```
+
+- **Why it matters:** `toValue` accepts `value: anytype`. A `u128` max is 39 digits and `u256` up to 78; a large-magnitude `f64` such as `1e308` formats with `{d}` to ~309 characters. `bufPrint` returns `error.NoSpaceLeft`, which `catch unreachable` turns into a hard panic. `json.toValue(alloc, @as(u128, x), .{})` crashes the process. (Bounded ints into a 64-byte buffer elsewhere are safe and not flagged.)
+- **Fix:** Size the buffer to the type, e.g. `var buf: [@max(40, (@bitSizeOf(@TypeOf(value)) / 3) + 3)]u8` for ints and a `[512]u8` for floats, or replace `catch unreachable` with error propagation.
+- **Acceptance criteria:** Tests `toValue` of `@as(u128, maxInt(u128))` and `@as(f64, 1e308)` succeed and round-trip without panic.
+
+## QUAL-0007: `decodeTagged` recurses without depth tracking → stack-overflow DoS
+
+- **Severity:** High
+- **File:** src/cbor.zig:738 (streaming path: src/cbor.zig:1411)
+- **Category:** reliability
+- **Status:** Closed (cycle 1)
+- **Resolution:** Both `decodeTagged` implementations now wrap the recursive `decodeValue()` with `self.depth += 1; defer self.depth -= 1;`, so nested tags are counted against `max_depth` and a long run of tag bytes returns `error.NestingTooDeep`. (See SEC-0001.)
+- **Evidence:**
+
+  ```zig
+  fn decodeTagged(self: *Self, additional: u5) !json.Value {
+      ...
+      const value = try self.decodeValue();   // no self.depth increment
+      return value;
+  }
+  ```
+
+- **Why it matters:** The `max_depth` guard is enforced only in `decodeArray`/`decodeMap` (via `self.depth`). A chain of nested CBOR tag bytes (e.g. hundreds of KB of `0xc6`) drives unbounded native recursion (~1 byte per frame) until the thread stack overflows and the process crashes; `max_depth` provides no protection.
+- **Fix:** Increment/decrement `self.depth` (and check against `max_depth`) around the recursive `decodeValue()` call in `decodeTagged` (and the self-describe branch).
+- **Acceptance criteria:** Test decoding a long run of tag bytes returns `error.DepthLimitExceeded`/`MaxDepthExceeded` rather than crashing.
+
+## QUAL-0008: CBOR definite array/map allocate an attacker-controlled length before any bounds check
+
+- **Severity:** High
+- **File:** src/cbor.zig:636 (array), src/cbor.zig:683 (map)
+- **Category:** reliability
+- **Status:** Closed (cycle 1)
+- **Resolution:** Declared length is bounded by remaining input before any allocation and the container is built incrementally; a header claiming a huge count with no body returns `error.UnexpectedEof` without a large allocation. (See SEC-0006.)
+- **Evidence:**
+
+  ```zig
+  const items = try self.allocator.alloc(json.Value, @intCast(length));   // length is untrusted u64
+  ```
+
+- **Why it matters:** ~9 wire bytes (`9b 00000000_0BEBC200` = 200M) force a multi-GB allocation for `json.Value`/`json.Member` slabs even though the input contains no elements — trivial memory-exhaustion DoS. On 32-bit targets `@intCast(length)` is additionally a cast-overflow panic. (The streaming decoder appends incrementally and is unaffected.)
+- **Fix:** Bound `length` by remaining input before allocating (each element needs ≥1 byte): `if (length > self.data.len - self.pos) return error.UnexpectedEof;` — or build incrementally with an `ArrayList`.
+- **Acceptance criteria:** Test that a header claiming a huge count with no body returns `error.UnexpectedEof` without a large allocation.
+
+## QUAL-0009: Unresolved `$ref` is silently treated as "no constraint" → validation bypass
+
+- **Severity:** High
+- **File:** src/schema.zig:1069-1073 (compile-time external path: src/schema.zig:148-185)
+- **Category:** correctness
+- **Status:** Open
+- **Evidence:**
+
+  ```zig
+  if (node.ref) |ref| {
+      if (ctx.getCachedRef(ref, node.base_uri)) |ref_node| {
+          try validateNode(ctx, inst, ref_node, inst_ptr, depth + 1);
+      }   // else: ref unresolved → no error, no constraint applied
+  }
+  ```
+
+- **Why it matters:** A schema referencing a non-existent definition (e.g. `"$ref": "#/$defs/Missing"`, a typo, or any external ref when `resolver == null`) validates **every** instance as valid. `ErrorCode.RefUnresolved` is defined (`json.zig:59`) but never set; unresolved refs fail neither compilation nor validation. `resolveExternalRef` (:148-185) likewise swallows URI/parse/resolve/`compileNode` failures with `catch return`.
+- **Fix:** At compile time, detect refs that resolve to nothing and fail with `err.code = .RefUnresolved`; or, at validation, record a `RefUnresolved` error instead of skipping the block.
+- **Acceptance criteria:** Test compiling/validating a schema with a dangling internal `$ref` reports an error (not `ok = true`).
+
+## QUAL-0010: `if`/`not`/`anyOf`/`oneOf`/`contains` swallow `OutOfMemory` and derive a verdict from it
+
+- **Severity:** High
+- **File:** src/schema.zig:1472 (`if`), :1462 (`not`), :1397 (`anyOf`), :1427 (`oneOf`), :1245 (`contains`); ref-depth at :1057-1058
+- **Category:** correctness
+- **Status:** Open
+- **Evidence:**
+
+  ```zig
+  validateNode(&sub_ctx, inst, if_sch, inst_ptr, depth) catch {};       // :1472
+  ...
+  if (sub_ctx.errors.items.len == 0) { ... }                            // branch chosen from a swallowed error
+  validateNode(&sub_ctx, item, contains_schema, "", depth) catch continue;  // :1245
+  ```
+
+- **Why it matters:** `validateNode` signals validation *mismatches* through `ctx.errors`, never a Zig error — so the only thing `catch {}`/`catch continue` can swallow is a genuine `error.OutOfMemory` (or the silent ref-depth `return` at :1058). On OOM mid-evaluation, `sub_ctx.errors.items.len == 0`, so `if` selects `then`, `not` reports a spurious failure, and `anyOf`/`oneOf`/`contains` mis-count — i.e. an internal error is silently converted into a wrong validation verdict.
+- **Fix:** Use `try validateNode(&sub_ctx, ...)` so allocation errors propagate out of the public `validate` (`!ValidationReport`); decide branches solely from the recorded `errors` list. Record a `RefDepthLimit` error at :1058 instead of returning success.
+- **Acceptance criteria:** Failing-allocator test over an `if`/`not` schema returns `error.OutOfMemory`, not `ok`.
+
+## QUAL-0011: Generic `free` double-frees the interior `digits` pointer of cloned/parsed Numbers
+
+- **Severity:** High
+- **File:** src/unmarshal.zig:1264-1267 (`freeInternal`), aliasing created at src/unmarshal.zig:745 (`cloneValue`)
+- **Category:** correctness
+- **Status:** Open
+- **Evidence:**
+
+  ```zig
+  // cloneValue: digits deliberately aliases into lexeme
+  const digits = if (digits_ptr >= lexeme_ptr and digits_ptr < lexeme_end) blk: {
+      const offset = digits_ptr - lexeme_ptr;
+      break :blk lexeme[offset .. offset + n.digits.len];
+  } else try allocator.dupe(u8, n.digits);
+  // freeInternal: frees each struct field independently
+  .@"struct" => |s| { inline for (s.fields) |field| {
+      freeInternal(field.type, allocator, &@field(value.*, field.name)); } },
+  ```
+
+- **Why it matters:** When the public `free(T, …)` runs over a struct holding a `json.Value`/`Number` (e.g. an `.unknown` capture or a `json.Value` field), `freeInternal` reaches the `Number` and frees both `lexeme` and `digits` as separate slices. For parsed/cloned numbers `digits` is an interior sub-slice of `lexeme`, so `allocator.free(n.digits)` is an invalid free of an interior pointer → heap corruption / double free. The library's own `freeClonedValue` (:714) guards against exactly this aliasing; the generic path does not. (`free` over a `std.StringHashMap(Value)` field is similarly corrupting — it recurses into HashMap internals.)
+- **Fix:** Special-case `json.Value`/`json.Number`/`std.StringHashMap(Value)` in `freeInternal` and delegate to `freeClonedValue`/`map.deinit()`; or provide and document a dedicated freer for `.unknown`/`Value` fields.
+- **Acceptance criteria:** Test that unmarshals into a struct with an unknown-capture `json.Value` field containing a number, then calls the public free under `std.testing.allocator`; runs clean.
+
+## QUAL-0012: Number exponent accumulation overflows `i32` → reachable panic on long exponent
+
+- **Severity:** High
+- **File:** src/tokenizer.zig:577
+- **Category:** reliability
+- **Status:** Open
+- **Evidence:**
+
+  ```zig
+  while (exp_idx < lexeme.len and lexeme[exp_idx] >= '0' and lexeme[exp_idx] <= '9') {
+      exp10 = exp10 * 10 + @as(i32, @intCast(lexeme[exp_idx] - '0'));
+      exp_idx += 1;
+  }
+  ```
+
+- **Why it matters:** `scanNumber` accepts arbitrarily many exponent digits, so `readValue("1e9999999999")` overflows `i32` at `exp10 * 10` → panic in Debug/ReleaseSafe. Reachable from public `readValue`/`readValueFromReader` with crafted JSON — DoS.
+- **Fix:** Detect overflow with `@mulWithOverflow`/`@addWithOverflow` and return `error.InvalidNumber` (or clamp/saturate `exp10`); a wider accumulator alone is insufficient against unbounded digits.
+- **Acceptance criteria:** Test that tokenizing a number with a 12-digit exponent returns an error (no panic).
+
+## QUAL-0013: Incremental object parsing drops nested-container members (`pending_key` is never set)
+
+- **Severity:** High
+- **File:** src/async.zig:928-931 (field declared :163; only ever assigned `null` at :844, :883, :930)
+- **Category:** correctness
+- **Status:** Open
+- **Evidence:**
+
+  ```zig
+  fn addValueToParent(self: *Self, value: json.Value) InternalError!void {
+      ...
+      } else {
+          if (parent.pending_key) |key| {            // pending_key never set non-null → dead branch
+              try parent.members.append(self.allocator, .{ .k = key, .v = value });
+              parent.pending_key = null;
+          }
+      }
+  }
+  ```
+
+- **Why it matters:** `pending_key` has no non-null assignment anywhere, so the object branch of `addValueToParent` never runs. When an object member's value is itself a container parsed incrementally (`error.ContinueContainer` path), the completed value is dropped — silent data loss — and the associated key leaks (no free on that path).
+- **Fix:** Set `parent.pending_key = key` when pushing a nested container in `parseObject`/`continueContainer`, so the completed value can be attached (and free the key only after attach).
+- **Acceptance criteria:** Test feeding `{"a":[1,2],"b":{"c":3}}` through `AsyncParser.addInput` round-trips all members; no leak under `std.testing.allocator`.
+
+## QUAL-0014: ReaderTokenizer reports real `IoError` as a clean EOF (silent truncation)
+
+- **Severity:** High
+- **File:** src/tokenizer.zig:994 (also :1151 `skipWhitespace`; `catch return error.UnexpectedEof` at :1164/:1177/:1201)
+- **Category:** correctness
+- **Status:** Open
+- **Evidence:**
+
+  ```zig
+  const c = self.peekByte() catch {
+      return Token{ .type = .eof, ... };   // swallows error.IoError as well as EndOfStream
+  };
+  ```
+
+- **Why it matters:** `peekByte`→`ensureBuffer` returns `error.IoError` (:1110) on a real read failure, but it is caught here and reported as a valid `.eof` token. A mid-stream socket/file error is reported as a successful, truncated parse with no signal to the caller — a data-integrity failure. `IoError` is in `ReaderTokenizerError` yet can never surface.
+- **Fix:** Distinguish `error.EndOfStream` (→ EOF token) from other errors (→ propagate). Apply the same fix at the `skipWhitespace`/`scanNumber` `catch return`/`catch break` sites that conflate `IoError` with end-of-input.
+- **Acceptance criteria:** Test with a reader that returns an I/O error mid-stream propagates `error.IoError` (does not yield an EOF token).
+
+## QUAL-0015: Struct decode leaks already-populated owning fields when a later field fails
+
+- **Severity:** Medium
+- **File:** src/unmarshal.zig:560 (`unmarshalStruct`), :946 and :976 (`unmarshalStructWithPath`)
+- **Category:** resource-leak
+- **Status:** Open
+- **Evidence:**
+
+  ```zig
+  @field(result, field.name) = try fromValueInternal(field.type, allocator, member.v, opts);
+  ```
+
+- **Why it matters:** Fields are populated one-by-one with the caller's allocator and there is no `errdefer` to free earlier owning fields. Decoding `struct{ a: []const u8, b: []const u8 }` from `{"a":"x","b":123}` leaks `a`'s duped string when `b` fails — the caller receives an error (not a value) and cannot free it. The `WithPath` variant additionally leaks on the missing-required-field return at :976.
+- **Fix:** Track populated fields and add an `errdefer`/explicit cleanup that calls `freeInternal` on each populated owning field before returning the error (mirror the `unknown_list` errdefer already present at :533-542).
+- **Acceptance criteria:** Test unmarshaling a struct where a later field has the wrong type runs clean under `std.testing.allocator` (no leak).
+
+## QUAL-0016: Container builders free the backing buffer but leak already-decoded elements on error
+
+- **Severity:** Medium
+- **File:** (cross-module root cause) src/unmarshal.zig:214/:246/:363/:419/:666; src/cbor.zig:636-643/:683-696; src/tokenizer.zig:602-625/:628-665 (reader :1432/:1450); src/jsonld.zig:537/:567/:799/:1013; src/patch.zig:132/:189/:224/:348/:530; src/encode.zig:1205/:1240/:1278/:1297; src/jsonld.zig:333 (`Context.clone`)
+- **Category:** resource-leak
+- **Status:** Open (CBOR sub-case closed cycle 1)
+- **Resolution (CBOR only):** The cbor.zig definite array/map builders (`decodeArray`/`decodeMap`) now use an `ArrayList` with an `errdefer` that `freeValue`s already-decoded children, plus an inner `errdefer` for a decoded map key whose value fails — matching the indefinite-length template. Remaining modules (unmarshal/tokenizer/jsonld/patch/encode) are out of scope for Task 1 and stay Open.
+- **Evidence:**
+
+  ```zig
+  const items = try self.allocator.alloc(json.Value, @intCast(length));
+  errdefer self.allocator.free(items);          // frees slab only
+  for (items) |*item| { item.* = try self.decodeValue(); }   // decoded items[0..i) leak on failure
+  ```
+
+- **Why it matters:** `ArrayList.deinit`/`allocator.free(slab)` reclaims only the backing buffer, not the owned `json.Value`/`Member` elements already built. A mid-loop failure (easy to craft: a valid prefix followed by truncated/invalid input, or OOM) leaks every previously-built subtree — string bytes, nested arrays/maps. Repeatable on untrusted input → memory-exhaustion. This is one pervasive pattern across the serialization, decode, JSON-LD, and patch modules. (Indefinite CBOR paths at :648/:701 already free elements correctly — use them as the template.)
+- **Fix:** Replace each "free container only" `errdefer` with one that iterates and `freeValue`s the elements built so far (capture the loop index), or build into a scoped arena.
+- **Acceptance criteria:** For each module, a test that fails on element N of an array/map decode/build runs clean under `std.testing.allocator`.
+
+## QUAL-0017: `encodeFmtFormatter` silently truncates formatter output beyond 4096 bytes
+
+- **Severity:** Medium
+- **File:** src/encode.zig:482-485
+- **Category:** correctness
+- **Status:** Open
+- **Evidence:**
+
+  ```zig
+  var buf: [4096]u8 = undefined;
+  var fmt_writer: std.Io.Writer = .fixed(&buf);
+  value.format(&fmt_writer) catch {};      // WriteFailed/NoSpaceLeft swallowed
+  const formatted = fmt_writer.buffered();
+  ```
+
+- **Why it matters:** With `use_fmt_formatter = true`, any value whose `format()` emits more than 4096 bytes hits `error.NoSpaceLeft` on the fixed writer, which is swallowed; only the first 4096 bytes are emitted. The encoder produces well-formed-looking but truncated/wrong JSON with no error to the caller.
+- **Fix:** Propagate the error (`try value.format(&fmt_writer);`, function already `!void`) or use a growable `std.Io.Writer.Allocating`; on truncation return a dedicated error.
+- **Acceptance criteria:** Test encoding a value whose formatter emits >4096 bytes either succeeds with the full string or returns an error (never silently truncates).
+
+## QUAL-0018: `encodeInt` called with two arguments but declared with three (latent compile break)
+
+- **Severity:** Medium
+- **File:** src/encode.zig:668 (declaration at src/encode.zig:521)
+- **Category:** maintainability
+- **Status:** Open
+- **Evidence:**
+
+  ```zig
+  // encodeEnum, non-exhaustive branch
+  try encodeInt(writer, @intFromEnum(value));            // 2 args
+  // declaration
+  fn encodeInt(writer: anytype, value: anytype, stringify: bool) !void {   // 3 params
+  ```
+
+- **Why it matters:** Zig has no default parameters. This call fails to compile whenever `encodeEnum` is instantiated for a non-exhaustive enum (`enum(u8){ ..., _ }`) — a public encode path. It currently builds only because lazy comptime analysis never instantiates that branch (no test/caller uses a non-exhaustive enum).
+- **Fix:** `try encodeInt(writer, @intFromEnum(value), false);`
+- **Acceptance criteria:** Add a test encoding a non-exhaustive enum value (with a tag not in the name set); it compiles and emits the integer.
+
+## QUAL-0019: CBOR encoder negation of `i64` minimum overflows → panic
+
+- **Severity:** Medium
+- **File:** src/cbor.zig:256
+- **Category:** reliability
+- **Status:** Closed (cycle 1)
+- **Resolution:** The encoder computes the CBOR negative-int magnitude in unsigned space (`const mag: u64 = @as(u64, @intCast(-(val + 1)));`) so `std.math.minInt(i64)` no longer overflows on negation. New test encodes `-9223372036854775808` and round-trips it.
+- **Evidence:**
+
+  ```zig
+  if (val < 0) { try self.writeNegativeInt(@intCast(-val - 1)); }   // val: i64
+  ```
+
+- **Why it matters:** For `lexeme == "-9223372036854775808"` (i64 min), `parseInt(i64, …)` succeeds and `-val` overflows i64 before the `- 1` → arithmetic-overflow panic in Debug/ReleaseSafe. A representable JSON number crashes the encoder.
+- **Fix:** Compute the magnitude in unsigned space, e.g. `const mag: u64 = @as(u64, @intCast(-(val + 1)));` then `writeNegativeInt(mag)` (CBOR negative encoding is `-(n+1)`), or special-case i64 min.
+- **Acceptance criteria:** Test CBOR-encoding `-9223372036854775808` succeeds and round-trips.
+
+## QUAL-0020: JSON-LD success paths leak owned value trees
+
+- **Severity:** Medium
+- **File:** src/jsonld.zig:1113-1121 (`toNQuads`), :949-957 (`generateNodeMap` blank id), :684-693 (`processContext` array), :636-639 (`processContext` string/URL), :916-920 (`flatten` compact)
+- **Category:** resource-leak
+- **Status:** Open
+- **Evidence:**
+
+  ```zig
+  // toNQuads
+  const expanded = try self.expand(document);
+  // Don't free expanded as it may reference input strings   <-- comment is wrong; expand() dupes strings
+  ```
+
+- **Why it matters:** `expandInternal` allocates new containers and `dupe`s every string, so `expanded` is a fully-owned tree that `toNQuads` never frees — the whole expanded document leaks on every successful call (only `.num` lexemes are borrowed). Similar owned-tree leaks: `generateNodeMap` re-dupes a generated blank-node id and orphans the original; `processContext`'s array branch leaks the initial clone (`i==0` skip), its string/URL branch bypasses the `errdefer`; `flatten` lacks `errdefer freeValue(result)` if `compact` fails.
+- **Fix:** Free the owned parts of `expanded` after serialization (a `freeValue` variant that skips borrowed `.num` slices), or expand into an arena; add the missing `errdefer`s; use the generated blank-node id directly instead of re-duping.
+- **Acceptance criteria:** `toNQuads`, `flatten`, and array-valued-`@context` tests run clean under `std.testing.allocator`.
+
+## QUAL-0021: `getFeatures` caches via a non-atomic write but its doc claims thread-safety
+
+- **Severity:** Medium
+- **File:** src/simd.zig:181-190
+- **Category:** correctness
+- **Status:** Open
+- **Evidence:**
+
+  ```zig
+  /// Thread-safe via atomic compare-exchange ...
+  var cached_features: ?SIMDFeatures = null;
+  pub fn getFeatures() SIMDFeatures {
+      if (cached_features) |f| return f;
+      const features = detectFeatures();
+      cached_features = features;   // plain non-atomic write of a multi-word optional
+      return features;
+  }
+  ```
+
+- **Why it matters:** Concurrent first calls race on the multi-word `?SIMDFeatures`; a reader can observe a torn/partially-initialized value (UB). The doc comment actively misleads callers into assuming safety.
+- **Fix:** Use `std.once` or compute the features at comptime; or, at minimum, correct the doc comment to state it is not thread-safe.
+- **Acceptance criteria:** Either the implementation uses a synchronized/once-init guard, or the doc no longer claims thread-safety.
+
+## QUAL-0022: `findAllStrings` uses the obsolete managed ArrayList API (dead/broken code)
+
+- **Severity:** Medium
+- **File:** src/simd.zig:788-789 (also :811, :824)
+- **Category:** maintainability
+- **Status:** Open
+- **Evidence:**
+
+  ```zig
+  var results = std.ArrayList(struct { start: usize, end: usize }).init(self.allocator);
+  errdefer results.deinit();
+  ...
+  try results.append(.{ .start = string_start, .end = abs_pos });
+  return results.toOwnedSlice();
+  ```
+
+- **Why it matters:** The rest of the codebase uses the unmanaged API (`: std.ArrayList(T) = .empty;`, `.append(allocator, …)`, `.toOwnedSlice(allocator)`). These managed-API calls do not exist on the project's Zig version; the function compiles only because it is never referenced (lazy analysis). It is latent broken code that fails the build the moment anything calls it.
+- **Fix:** Port to the unmanaged API: `var results: std.ArrayList(...) = .empty; errdefer results.deinit(self.allocator); try results.append(self.allocator, …); return results.toOwnedSlice(self.allocator);`
+- **Acceptance criteria:** Add a test that calls `findAllStrings`; it compiles, returns correct boundaries, and is leak-clean.
+
+## QUAL-0023: `AsyncIterator.next` is a stub that always returns `null`
+
+- **Severity:** Medium
+- **File:** src/async.zig:1053-1058
+- **Category:** api-contract
+- **Status:** Open
+- **Evidence:**
+
+  ```zig
+  /// Get the next value from the stream
+  pub fn next(self: *Self) ?json.Value {
+      _ = self;
+      return null;   // "Simplified implementation"
+  }
+  ```
+
+- **Why it matters:** The entire public `AsyncIterator` (init/deinit/addInput/next) is documented as "Yields one value at a time" but always returns `null` — callers get a silently non-functional iterator with no error.
+- **Fix:** Implement `next`, or mark the type clearly unimplemented / remove it from the public surface until implemented.
+- **Acceptance criteria:** Either `next` yields parsed values in a test, or the type is not exported as usable API.
+
+## QUAL-0024: Negative JSONPath index of `minInt(i64)` panics on negation
+
+- **Severity:** Medium
+- **File:** src/jsonpath.zig:477-478 (single-index path similar at :507)
+- **Category:** reliability
+- **Status:** Open
+- **Evidence:**
+
+  ```zig
+  const actual_idx: usize = if (idx < 0)
+      if (@as(usize, @intCast(-idx)) > arr.len) continue else arr.len - @as(usize, @intCast(-idx))
+  else @intCast(idx);
+  ```
+
+- **Why it matters:** `idx` is parsed with `parseInt(i64, …)`, so a crafted path such as `$[-9223372036854775808]` reaches `-idx` where `idx == minInt(i64)`; the negation overflows i64 → panic in Debug/ReleaseSafe. A crafted query string crashes the process.
+- **Fix:** Special-case `idx == minInt(i64)` (or widen to `i128` before negating) and treat out-of-range negative indices as "no match".
+- **Acceptance criteria:** Test querying with `$[-9223372036854775808]` returns empty results (no panic).
+
+## QUAL-0025: Async `parseString` emits invalid UTF-8 for surrogate-pair escapes
+
+- **Severity:** Medium
+- **File:** src/async.zig:722-746
+- **Category:** correctness
+- **Status:** Open
+- **Evidence:** `\u` handling encodes the raw `u16` to UTF-8 with no surrogate-pair logic (unlike `tokenizer.parseUnicodeEscape`); a high/low surrogate `0xD800–0xDFFF` is emitted as a 3-byte sequence.
+- **Why it matters:** The async path produces malformed UTF-8 for inputs like `"😀"` (emoji) instead of the correct code point, and accepts lone surrogates that the synchronous tokenizer rejects — inconsistent, invalid output.
+- **Fix:** Decode surrogate pairs as in `tokenizer.parseUnicodeEscape`; reject lone surrogates with `error.InvalidEscape`.
+- **Acceptance criteria:** Test that async-parsing `"😀"` yields the 4-byte UTF-8 for U+1F600 and that a lone surrogate errors.
+
+## QUAL-0026: `ValidationReport` has no `deinit` — leak footgun and inconsistent ownership
+
+- **Severity:** Medium
+- **File:** src/json.zig:413-417 (allocation in src/schema.zig:698-706)
+- **Category:** api-contract
+- **Status:** Open
+- **Evidence:**
+
+  ```zig
+  pub const ValidationReport = struct { ok: bool, errors: []ValidationError };  // no deinit
+  ```
+
+- **Why it matters:** `validate` returns a heap-allocated `errors` slice plus four duped strings per error; callers must hand-free all of them (see the verbose teardown in tests at schema.zig:1617-1625). Sibling result types (`Document`, `CompiledSchema`, `QueryResult`) all own a `deinit`, so this asymmetry makes leaks the default outcome.
+- **Fix:** Add `pub fn deinit(self: *ValidationReport, allocator: std.mem.Allocator) void` that frees each error's strings and the slice; document ownership on `validate`.
+- **Acceptance criteria:** A test calls `report.deinit(allocator)` and is leak-clean under `std.testing.allocator`.
+
+## QUAL-0027: Unbounded structural recursion can overflow the stack
+
+- **Severity:** Medium
+- **File:** src/schema.zig:1057 (`validateNode` non-ref recursion); src/jsonld.zig:513/:1124/:1250; src/patch.zig:336/:471/:731 (`cloneValue`/`freeValue`/`mergePatch`/`diffValues`)
+- **Category:** reliability
+- **Status:** Open
+- **Evidence:** `validateNode`'s `depth` guard increments only for `$ref`/`$dynamicRef`; recursion through `properties`/`items`/`allOf` is unbounded. `expandInternal`/`compactInternal`/`frameInternal` and patch clone/merge/diff recurse once per nesting level with no limit.
+- **Why it matters:** For parser-produced values this is bounded by `ParseOptions.max_depth` (256), but a hand-constructed `Value` passed to public `validate`/`applyPatch`/JSON-LD APIs, or deeply nested untrusted documents on paths without the parser cap, can overflow the native stack and crash the process.
+- **Fix:** Thread a structural depth counter (independent of ref depth) through these recursions and return an error past a configurable limit; document the limit.
+- **Acceptance criteria:** Test passing a deeply nested hand-built `Value` to `validate` returns an error rather than crashing.
+
+## QUAL-0028: JSONPath malformed filters match everything; negative/zero slice steps silently return empty
+
+- **Severity:** Low
+- **File:** src/jsonpath.zig:597/:601/:639 (filter), :443-450 (slice step)
+- **Category:** correctness
+- **Status:** Open
+- **Evidence:** `evaluateFilter` returns `true` for unparseable expressions (`if (op.len == 0) return true;`); slice handling only implements `if (step > 0)`.
+- **Why it matters:** `[?(garbage)]` matches all array items instead of erroring, and `$[::-1]`-style reverse slices return nothing — silently-wrong query results with no diagnostic.
+- **Fix:** Return `error.SyntaxError`/`error.InvalidPath` for unparseable filters; implement negative-step iteration or explicitly reject non-positive steps.
+- **Acceptance criteria:** Tests: a malformed filter errors; a negative-step slice either reverses or errors (never silently empty).
+
+## QUAL-0029: `OutOfMemory` masked as `JsonParse`/`InvalidFormat`/`InvalidPath` across modules
+
+- **Severity:** Low
+- **File:** src/unmarshal.zig:124 and :176; src/patch.zig:121/:184/:299; src/jsonld.zig:206/:211; src/schema.zig:669/:682
+- **Category:** api-contract
+- **Status:** Open
+- **Evidence:**
+
+  ```zig
+  var doc = json.parse(allocator, input, .{}, &err) catch return error.JsonParse;   // also hides OutOfMemory/JsonLimit
+  const key = unescape(allocator, key_escaped) catch return error.InvalidPath;       // hides OutOfMemory
+  ```
+
+- **Why it matters:** Callers cannot distinguish "attacker sent garbage" from "we ran out of memory / hit limits"; this breaks OOM-aware retry logic and discards diagnostic detail (`err` line/col/code).
+- **Fix:** Preserve `error.OutOfMemory` (and `JsonLimit`) explicitly: `catch |e| return switch (e) { error.OutOfMemory => error.OutOfMemory, else => error.JsonParse }`; map only genuine malformed-input failures to the format error.
+- **Acceptance criteria:** A failing-allocator test on these entry points surfaces `error.OutOfMemory`.
+
+## QUAL-0030: Inconsistent error sets on the public API
+
+- **Severity:** Low
+- **File:** src/json.zig:171/:176/:401/:420/:507 (inferred `!T`) vs :444/:525/:252 (explicit `PatchError`/`PathError`/`UnmarshalError`)
+- **Category:** api-contract
+- **Status:** Open
+- **Evidence:** `parse`/`stringify`/`compileSchema`/`validate`/`generateSchema` return bare inferred `!T`, while `applyPatch`/`jsonpath`/`unmarshal` use explicit error sets.
+- **Why it matters:** Inferred error sets leak the full transitive union (effectively `anyerror`) across the API boundary, making exhaustive `switch` handling impractical and inconsistent with the explicitly-typed siblings.
+- **Fix:** Define and apply explicit error sets (e.g. `ParseErrorSet`, `SchemaError`) to the public functions.
+- **Acceptance criteria:** Public entry points declare explicit error sets; a caller can exhaustively `switch` on them.
+
+## QUAL-0031: Missing doc comments on public API across modules
+
+- **Severity:** Low
+- **File:** src/json.zig:17-37 (module re-exports), :70/:93/:97/:101/:121/:165/:395; src/parser.zig:830 (`parse`); src/jsonld.zig:47/:51/:122/:148/:169/:180/:306/:308/:320/:432/:443/:459/:467/:492/:500; src/cbor.zig:89/:142/:151/:424; src/async.zig:1036/:1045/:1049/:1110; src/simd.zig:20/:650/:781
+- **Category:** maintainability
+- **Status:** Open
+- **Evidence:** e.g. `pub fn parse(...)` (parser.zig:830) — the library's primary entry point — has no `///` doc describing `Document` ownership, the `err` out-param, or the error set; `json.zig`'s 21 re-exports and several `init`/`deinit`/`clone` pairs are undocumented.
+- **Why it matters:** Inconsistent public-API documentation; ownership/lifetime contracts (who frees the returned value, out-param semantics) are exactly what callers most need and are most often missing.
+- **Fix:** Add `///` doc comments stating parameters, ownership/lifetime, out-params, and error sets; mark internal-only modules non-`pub` if not intended as API.
+- **Acceptance criteria:** Every `pub fn`/`pub const` on the public surface carries a doc comment (optionally enforced by a doc-lint).
+
+## QUAL-0032: `blank_node_counter` is a file-global mutable, unsynchronized and never reset
+
+- **Severity:** Low
+- **File:** src/jsonld.zig:970-972
+- **Category:** correctness
+- **Status:** Open
+- **Evidence:**
+
+  ```zig
+  var blank_node_counter: u64 = 0;
+  fn generateBlankNodeId(self: *Self) ![]const u8 {
+      const id = blank_node_counter;
+      blank_node_counter += 1;
+  ```
+
+- **Why it matters:** The counter is shared across all `Processor` instances and threads — a data race under concurrency and non-deterministic, ever-growing blank-node ids across independent `flatten`/`expand` calls (hurts reproducibility and testability).
+- **Fix:** Make it a per-`Processor` field reset in `init`; synchronize if intentionally shared.
+- **Acceptance criteria:** Two independent `Processor` runs over the same input produce identical blank-node ids.
+
+---
+
+### Notes on patterns checked and judged safe (to bound false positives)
+
+- The `parser.zig` and `schema.zig compile` paths use arena allocators with `errdefer arena.deinit()`, so per-allocation leaks there are covered by arena teardown (not flagged).
+- The 20 remaining `catch unreachable` on `bufPrint` (time.zig, schema_gen.zig:323/336, patch.zig:601, encode.zig string paths) format bounded integers into ≥32/64-byte buffers and are safe.
+- CBOR `readBytes` bounds-checks before slicing and clamps string lengths by `max_string_len`; the streaming decoder appends incrementally and is not subject to QUAL-0008.
+- Patch `.move`/`.copy` deep-clone the borrowed source before removing it; no double-free found there.

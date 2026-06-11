@@ -253,7 +253,11 @@ pub const Encoder = struct {
                     return;
                 };
                 if (val < 0) {
-                    try self.writeNegativeInt(@intCast(-val - 1));
+                    // CBOR negative ints encode the magnitude n where the value
+                    // is -(n+1), i.e. n = -(val+1). Compute in unsigned space so
+                    // std.math.minInt(i64) does not overflow on negation.
+                    const mag: u64 = @as(u64, @intCast(-(val + 1)));
+                    try self.writeNegativeInt(mag);
                 } else {
                     try self.writeUnsignedInt(@intCast(val));
                 }
@@ -633,14 +637,30 @@ pub const Decoder = struct {
             return self.decodeIndefiniteArray();
         }
 
-        const items = try self.allocator.alloc(json.Value, @intCast(length));
-        errdefer self.allocator.free(items);
-
-        for (items) |*item| {
-            item.* = try self.decodeValue();
+        // Bound the declared element count by the bytes actually remaining
+        // (each element occupies at least one byte) before allocating, so a
+        // tiny header cannot trigger a multi-GB allocation. Build incrementally
+        // and free already-decoded children if a later element fails.
+        if (length > self.data.len - self.pos) {
+            return error.UnexpectedEof;
         }
 
-        return .{ .arr = items };
+        var items: std.ArrayList(json.Value) = .empty;
+        errdefer {
+            for (items.items) |item| {
+                freeValue(self.allocator, item);
+            }
+            items.deinit(self.allocator);
+        }
+        try items.ensureTotalCapacityPrecise(self.allocator, @intCast(length));
+
+        var i: u64 = 0;
+        while (i < length) : (i += 1) {
+            const item = try self.decodeValue();
+            items.appendAssumeCapacity(item);
+        }
+
+        return .{ .arr = try items.toOwnedSlice(self.allocator) };
     }
 
     fn decodeIndefiniteArray(self: *Self) !json.Value {
@@ -680,20 +700,37 @@ pub const Decoder = struct {
             return self.decodeIndefiniteMap();
         }
 
-        const members = try self.allocator.alloc(json.Member, @intCast(length));
-        errdefer self.allocator.free(members);
+        // Bound the declared member count by the bytes actually remaining
+        // (each member occupies at least one byte) before allocating, and build
+        // incrementally so a truncated map frees its already-decoded children.
+        if (length > self.data.len - self.pos) {
+            return error.UnexpectedEof;
+        }
 
-        for (members) |*member| {
+        var members: std.ArrayList(json.Member) = .empty;
+        errdefer {
+            for (members.items) |m| {
+                self.allocator.free(m.k);
+                freeValue(self.allocator, m.v);
+            }
+            members.deinit(self.allocator);
+        }
+        try members.ensureTotalCapacityPrecise(self.allocator, @intCast(length));
+
+        var i: u64 = 0;
+        while (i < length) : (i += 1) {
             const key = try self.decodeValue();
             if (key != .str) {
                 freeValue(self.allocator, key);
                 return error.InvalidMajorType;
             }
-            member.k = key.str;
-            member.v = try self.decodeValue();
+            // If the value decode fails, the key must not leak.
+            errdefer self.allocator.free(key.str);
+            const value = try self.decodeValue();
+            members.appendAssumeCapacity(.{ .k = key.str, .v = value });
         }
 
-        return .{ .obj = members };
+        return .{ .obj = try members.toOwnedSlice(self.allocator) };
     }
 
     fn decodeIndefiniteMap(self: *Self) !json.Value {
@@ -727,6 +764,12 @@ pub const Decoder = struct {
 
     fn decodeTagged(self: *Self, additional: u5) !json.Value {
         const tag = try self.readArgument(additional);
+
+        // A tag wraps a single nested data item. Count it against the nesting
+        // budget so a long run of tag bytes cannot drive unbounded native
+        // recursion (the decodeValue entry check enforces max_depth).
+        self.depth += 1;
+        defer self.depth -= 1;
 
         // Skip self-describe tag
         if (tag == @intFromEnum(Tag.self_describe)) {
@@ -784,14 +827,19 @@ pub const Decoder = struct {
     fn floatToValue(self: *Self, value: anytype) !json.Value {
         const f64_val: f64 = @floatCast(value);
 
-        // Handle special values
+        // Handle special values. The lexeme MUST be heap-owned (like every
+        // other decoded number) so the caller's free()/freeValue() never frees
+        // a static string literal.
         if (std.math.isNan(f64_val)) {
-            return .{ .num = .{ .lexeme = "NaN", .sign = 1, .digits = "NaN", .exp10 = 0 } };
+            const lexeme = try self.allocator.dupe(u8, "NaN");
+            return .{ .num = .{ .lexeme = lexeme, .sign = 1, .digits = lexeme, .exp10 = 0 } };
         } else if (std.math.isInf(f64_val)) {
             if (f64_val < 0) {
-                return .{ .num = .{ .lexeme = "-Infinity", .sign = -1, .digits = "Infinity", .exp10 = 0 } };
+                const lexeme = try self.allocator.dupe(u8, "-Infinity");
+                return .{ .num = .{ .lexeme = lexeme, .sign = -1, .digits = lexeme[1..], .exp10 = 0 } };
             }
-            return .{ .num = .{ .lexeme = "Infinity", .sign = 1, .digits = "Infinity", .exp10 = 0 } };
+            const lexeme = try self.allocator.dupe(u8, "Infinity");
+            return .{ .num = .{ .lexeme = lexeme, .sign = 1, .digits = lexeme, .exp10 = 0 } };
         }
 
         var buf: [32]u8 = undefined;
@@ -1408,6 +1456,12 @@ pub const StreamingDecoder = struct {
 
     fn decodeTagged(self: *Self, additional: u5) !json.Value {
         _ = try self.readArgument(additional); // Skip tag
+
+        // Count the tag against the nesting budget so a long run of tag bytes
+        // cannot drive unbounded native recursion; decodeValue's entry check
+        // enforces max_depth.
+        self.depth += 1;
+        defer self.depth -= 1;
         return self.decodeValue();
     }
 
@@ -1878,4 +1932,139 @@ test "encode with self-describe tag" {
     // Should start with tag 55799 (0xd9 0xd9 0xf7)
     try std.testing.expect(cbor.len >= 3);
     try std.testing.expectEqual(@as(u8, 0xd9), cbor[0]);
+}
+
+// =============================================================================
+// Security / DoS regression tests (Cycle-1 audit: SEC-0001/0006/0009,
+// QUAL-0001/0007/0008/0016/0019)
+// =============================================================================
+
+test "SEC-0001/QUAL-0007: deeply nested CBOR tags hit depth limit (one-shot)" {
+    const allocator = std.testing.allocator;
+
+    // A long run of major-type-6 tag bytes (0xC0) followed by a value.
+    // Each tag recurses into decodeValue; without depth tracking this is a
+    // stack-overflow. With the fix it must surface error.NestingTooDeep.
+    var data: [100_001]u8 = undefined;
+    @memset(data[0..100_000], 0xC0);
+    data[100_000] = 0x00; // trailing unsigned int 0
+
+    try std.testing.expectError(error.NestingTooDeep, decode(allocator, &data, .{}));
+}
+
+test "SEC-0001/QUAL-0007: deeply nested CBOR tags hit depth limit (streaming)" {
+    const allocator = std.testing.allocator;
+
+    var data: [100_001]u8 = undefined;
+    @memset(data[0..100_000], 0xC0);
+    data[100_000] = 0x00;
+
+    var decoder = StreamingDecoder.init(allocator, .{});
+    defer decoder.deinit();
+
+    try decoder.addData(&data);
+    const result = decoder.decodeNext();
+    try std.testing.expect(result == .err);
+    try std.testing.expectEqual(error.NestingTooDeep, result.err);
+}
+
+test "SEC-0006/QUAL-0008: definite array/map huge length rejected without huge alloc" {
+    const allocator = std.testing.allocator;
+
+    // Array header claiming 0x7FFFFFFF (~2.1e9) elements with no body.
+    {
+        const data = [_]u8{ 0x9A, 0x7F, 0xFF, 0xFF, 0xFF };
+        // Must be a bounded parse error, NOT error.OutOfMemory from a giant alloc.
+        try std.testing.expectError(error.UnexpectedEof, decode(allocator, &data, .{}));
+    }
+
+    // Map header claiming 0x7FFFFFFF members with no body.
+    {
+        const data = [_]u8{ 0xBA, 0x7F, 0xFF, 0xFF, 0xFF };
+        try std.testing.expectError(error.UnexpectedEof, decode(allocator, &data, .{}));
+    }
+}
+
+test "SEC-0009/QUAL-0016: truncated definite array does not leak decoded children" {
+    const allocator = std.testing.allocator;
+
+    // Array of 3 strings, only 2 supplied, then EOF. The two decoded strings
+    // ("a", "b") must be freed on the error path (std.testing.allocator asserts).
+    const data = [_]u8{ 0x83, 0x61, 'a', 0x61, 'b' };
+    try std.testing.expectError(error.UnexpectedEof, decode(allocator, &data, .{}));
+}
+
+test "SEC-0009/QUAL-0016: truncated definite map does not leak decoded children" {
+    const allocator = std.testing.allocator;
+
+    // Map of 2 members; first member ("a" -> 1) decodes, second key ("b")
+    // decodes but its value is truncated. Key "a", value 1, and key "b" must
+    // all be freed on the error path.
+    const data = [_]u8{ 0xA2, 0x61, 'a', 0x01, 0x61, 'b' };
+    try std.testing.expectError(error.UnexpectedEof, decode(allocator, &data, .{}));
+}
+
+test "QUAL-0001: CBOR NaN/Infinity decode then free is valid (no static-memory free)" {
+    const allocator = std.testing.allocator;
+
+    // double NaN
+    {
+        const data = [_]u8{ 0xFB, 0x7F, 0xF8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+        const value = try decode(allocator, &data, .{});
+        defer free(allocator, value);
+        try std.testing.expect(value == .num);
+        try std.testing.expectEqualStrings("NaN", value.num.lexeme);
+    }
+    // double +Infinity
+    {
+        const data = [_]u8{ 0xFB, 0x7F, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+        const value = try decode(allocator, &data, .{});
+        defer free(allocator, value);
+        try std.testing.expect(value == .num);
+        try std.testing.expectEqualStrings("Infinity", value.num.lexeme);
+    }
+    // double -Infinity
+    {
+        const data = [_]u8{ 0xFB, 0xFF, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+        const value = try decode(allocator, &data, .{});
+        defer free(allocator, value);
+        try std.testing.expect(value == .num);
+        try std.testing.expectEqualStrings("-Infinity", value.num.lexeme);
+    }
+    // half-precision NaN (0x7E00)
+    {
+        const data = [_]u8{ 0xF9, 0x7E, 0x00 };
+        const value = try decode(allocator, &data, .{});
+        defer free(allocator, value);
+        try std.testing.expect(value == .num);
+        try std.testing.expectEqualStrings("NaN", value.num.lexeme);
+    }
+    // single-precision +Infinity (0x7F800000)
+    {
+        const data = [_]u8{ 0xFA, 0x7F, 0x80, 0x00, 0x00 };
+        const value = try decode(allocator, &data, .{});
+        defer free(allocator, value);
+        try std.testing.expect(value == .num);
+        try std.testing.expectEqualStrings("Infinity", value.num.lexeme);
+    }
+}
+
+test "QUAL-0019: CBOR encode i64 minInt does not panic and round-trips" {
+    const allocator = std.testing.allocator;
+
+    const value = json.Value{ .num = .{
+        .lexeme = "-9223372036854775808",
+        .sign = -1,
+        .digits = "9223372036854775808",
+        .exp10 = 0,
+    } };
+
+    const cbor = try encode(allocator, value, .{});
+    defer allocator.free(cbor);
+
+    const decoded = try decode(allocator, cbor, .{});
+    defer free(allocator, decoded);
+
+    try std.testing.expect(decoded == .num);
+    try std.testing.expectEqualStrings("-9223372036854775808", decoded.num.lexeme);
 }
