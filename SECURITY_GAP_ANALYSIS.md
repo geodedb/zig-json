@@ -127,7 +127,13 @@ anywhere (`grep max_depth src/tokenizer.zig` → only the two struct defaults).
 - **Severity:** High
 - **File:** src/number.zig:186 (reached from src/schema.zig:1146)
 - **Category:** dos
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** `isMultipleOf` no longer materializes the zero-padded digit
+  string. The `10^exp_diff` factor is folded in via modular exponentiation
+  (`powMod`, O(log exp_diff)); the per-call `page_allocator` byte-by-byte append
+  loop is gone. Instance `1e2000000000` against `multipleOf:1`/`5`/`3`/`7` now
+  completes in O(1) memory (regression tests `isMultipleOf - huge exponent
+  difference is bounded`; suite MaxRSS ~9M).
 - **Evidence:**
 
 ```zig
@@ -163,7 +169,15 @@ for (0..@intCast(exp_diff)) |_| {                       // exp_diff up to ~2.1e9
 - **Severity:** High
 - **File:** src/number.zig:58 (also src/tokenizer.zig:577 `parseNumberToken`)
 - **Category:** dos
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** Exponent accumulation in `parseNumber` now uses saturating
+  arithmetic (`*|`, `+|`, saturating negation `0 -| exp_val`), and the
+  fractional-digit adjustment uses a checked cast + saturating subtract
+  (`exp10 -|= frac_i32`). `1e9999999999` clamps `exp10` to `maxInt(i32)` and
+  `1e-9999999999` to `-maxInt(i32)` — both defined finite sentinels, no panic.
+  (Note: the streaming tokenizer copy at tokenizer.zig:577 is out of this task's
+  file scope — owned by another task.) Regression tests `parse number - absurdly
+  large exponent does not panic` (+ negative + leading-zero-run variants).
 - **Evidence:**
 
 ```zig
@@ -376,7 +390,14 @@ allocations). `decodeMap` additionally leaks `member.k` for decoded pairs.
 - **Severity:** Medium
 - **File:** src/number.zig:200 (`bigIntMod`), src/number.zig:205 (`stringToU64`)
 - **Category:** dos
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** `stringToU64` is replaced by `stringToU64Checked` (overflow-safe
+  `std.math.mul`/`add`, returns null on overflow). When the divisor fits u64 the
+  fast path uses u128 intermediates so `remainder*10` and the power multiply
+  cannot overflow; when it exceeds u64, `bigIntMultipleOf` falls back to
+  `std.math.big.int` modular reduction (still bounded via modular exponentiation).
+  Regression test `isMultipleOf - divisor larger than u64 does not panic`
+  (25-digit divisor, correct multiple / non-multiple results).
 - **Evidence:**
 
 ```zig
@@ -442,7 +463,12 @@ instance tree depth with no limit.
 - **Severity:** Low
 - **File:** src/number.zig:83
 - **Category:** dos
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** The `orderedRemove(0)`-in-a-loop is gone. Leading zeros are
+  skipped by advancing a `start` index and trailing zeros by retreating an `end`
+  index, then the normalized slice `digits_buf.items[start..end]` is duped once —
+  O(n) total. Regression tests `parse number - thousands of leading zeros
+  normalize correctly` and `... all zeros normalizes to zero`.
 - **Evidence:**
 
 ```zig

@@ -637,11 +637,10 @@ fn valuesEqual(a: Value, b: Value) bool {
         .null => return true,
         .bool => |av| return av == b.bool,
         .num => |an| {
-            // Compare number values properly
-            const bn = b.num;
-            if (an.sign != bn.sign) return false;
-            // Simple lexeme comparison for now
-            return std.mem.eql(u8, an.lexeme, bn.lexeme);
+            // GAP-0007: compare numerically, not by lexeme, so 1, 1.0 and 10e-1
+            // are treated as equal (consistent with json.Value.eql). This keeps
+            // diff output minimal -- no spurious replace ops for equal numbers.
+            return json.number_mod.compare(an, b.num) == 0;
         },
         .str => |as| return std.mem.eql(u8, as, b.str),
         .arr => |aa| {
@@ -1222,4 +1221,47 @@ test "diff to JSON value" {
     try std.testing.expect(patch_value == .arr);
     try std.testing.expectEqual(@as(usize, 1), patch_value.arr.len);
     try std.testing.expect(patch_value.arr[0] == .obj);
+}
+
+// GAP-0007: diffPatch must compare numbers numerically, not by lexeme.
+// 1.0, 1, and 10e-1 all normalize to digits="1", exp10=0, so they are equal.
+test "diff numerically-equal numbers produces no replace op" {
+    const allocator = std.testing.allocator;
+
+    // {"a": 1.0}  (normalized: digits "1", exp10 0)
+    var from_members = [_]Member{
+        .{ .k = "a", .v = .{ .num = .{ .lexeme = "1.0", .sign = 1, .digits = "1", .exp10 = 0 } } },
+    };
+    const from: Value = .{ .obj = &from_members };
+
+    // {"a": 1}
+    var to_members = [_]Member{
+        .{ .k = "a", .v = .{ .num = .{ .lexeme = "1", .sign = 1, .digits = "1", .exp10 = 0 } } },
+    };
+    const to: Value = .{ .obj = &to_members };
+
+    const ops = try diff(allocator, from, to);
+    defer freeDiffOperations(allocator, ops);
+    try std.testing.expectEqual(@as(usize, 0), ops.len);
+
+    // {"a": 10e-1}  (normalized: digits "1", exp10 0)
+    var to2_members = [_]Member{
+        .{ .k = "a", .v = .{ .num = .{ .lexeme = "10e-1", .sign = 1, .digits = "1", .exp10 = 0 } } },
+    };
+    const to2: Value = .{ .obj = &to2_members };
+
+    const ops2 = try diff(allocator, from, to2);
+    defer freeDiffOperations(allocator, ops2);
+    try std.testing.expectEqual(@as(usize, 0), ops2.len);
+
+    // Sanity: genuinely different numbers still produce a replace op.
+    var to3_members = [_]Member{
+        .{ .k = "a", .v = .{ .num = .{ .lexeme = "2", .sign = 1, .digits = "2", .exp10 = 0 } } },
+    };
+    const to3: Value = .{ .obj = &to3_members };
+
+    const ops3 = try diff(allocator, from, to3);
+    defer freeDiffOperations(allocator, ops3);
+    try std.testing.expectEqual(@as(usize, 1), ops3.len);
+    try std.testing.expectEqual(OpType.replace, ops3[0].op);
 }

@@ -158,7 +158,17 @@ Reviewed: `src/parser.zig`, `src/tokenizer.zig`, `src/number.zig`, `src/simd.zig
 - **Severity:** P1
 - **File:** src/number.zig:68-104 (`parseNumber`); caller double-alloc at parser.zig:625-627
 - **Category:** allocation / algorithmic
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** The O(n²) `orderedRemove(0)` leading-zero strip is eliminated —
+  leading/trailing zeros are now handled by advancing a `start` index and
+  retreating an `end` index (O(n)), then the normalized slice is duped once.
+  Verified by `parse number - thousands of leading zeros normalize correctly`
+  (5000 leading zeros) staying linear and all existing number tests green.
+  Best-effort allocation note: `parseNumber` still uses an intermediate
+  `ArrayList` for the digit buffer (two allocations), so the parser.zig
+  double-alloc / integer-aliasing reduction (lines 186-191) is **deferred** —
+  the mandatory O(n²) fix is done; the alloc-count reduction is a follow-up and
+  touches parser.zig, which is outside this task's file scope.
 - **Evidence:**
 
   ```zig

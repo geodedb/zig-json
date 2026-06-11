@@ -19,7 +19,7 @@ reproductions were compiled and run where noted.
 | GAP-0004 | JSON-LD remote context loading is a no-op placeholder | Medium | Closed (cycle 1) |
 | GAP-0005 | Examples do not build — `examples/build.zig.zon` is missing | Medium | Broken |
 | GAP-0006 | CBOR tag support absent; documented `tag_datetime`/`use_definite_length`/`allow_unknown_tags` options do not exist | Medium | Partial |
-| GAP-0007 | `diffPatch` compares numbers by lexeme → spurious `replace` ops for numerically-equal numbers | Low | Partial |
+| GAP-0007 | `diffPatch` compares numbers by lexeme → spurious `replace` ops for numerically-equal numbers | Low | Closed (cycle 1) |
 | GAP-0008 | API.md signatures drift from the implementation (Tokenizer/readValue arity, AsyncIterator, CBOR options) | Low | Broken (docs) |
 
 ---
@@ -177,7 +177,14 @@ reproductions were compiled and run where noted.
 
 - **Severity:** Low
 - **Requirement:** "JSON Diff Generation (RFC 6902)" (ROADMAP #31, `docs/ROADMAP.md:669-688`); `json.diffPatch` (`src/json.zig:458`).
-- **Status:** Partial
+- **Status:** Closed (cycle 1)
+- **Resolution:** `patch.valuesEqual`'s `.num` branch now returns
+  `json.number_mod.compare(an, b.num) == 0` instead of comparing raw lexemes, so
+  numerically-equal numbers (`1` vs `1.0` vs `10e-1`) are treated as equal and
+  `diff` emits no spurious `replace`. Consistent with `json.Value.eql`.
+  Regression test `diff numerically-equal numbers produces no replace op` in
+  src/patch.zig (asserts empty op list for equal numbers, and that genuinely
+  different numbers still produce a `replace`).
 - **Evidence:** `src/patch.zig:633-645` `valuesEqual` compares numbers by raw lexeme equality:
 
   ```zig

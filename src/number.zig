@@ -53,16 +53,25 @@ pub fn parseNumber(lexeme: []const u8, a: std.mem.Allocator) !Number {
             pos += 1;
         }
 
+        // SEC-0004 / QUAL-0012: accumulate with saturating arithmetic so an
+        // absurdly long exponent run (e.g. "1e9999999999") clamps to the i32
+        // limit instead of overflowing and panicking. A saturated magnitude is
+        // already handled correctly downstream (the value is effectively
+        // +/-inf or 0 for float conversion).
         var exp_val: i32 = 0;
         while (pos < lexeme.len and lexeme[pos] >= '0' and lexeme[pos] <= '9') {
-            exp_val = exp_val * 10 + @as(i32, lexeme[pos] - '0');
+            const digit: i32 = @intCast(lexeme[pos] - '0');
+            exp_val = exp_val *| 10 +| digit;
             pos += 1;
         }
-        exp10 = exp_sign * exp_val;
+        // Saturating negation: 0 -| exp_val keeps the magnitude in i32 range.
+        exp10 = if (exp_sign < 0) 0 -| exp_val else exp_val;
     }
 
-    // Adjust exponent for fractional digits
-    exp10 -= @intCast(frac_digits);
+    // Adjust exponent for fractional digits (saturating: a multi-GB fractional
+    // part must not overflow the i32 exponent).
+    const frac_i32: i32 = std.math.cast(i32, frac_digits) orelse std.math.maxInt(i32);
+    exp10 -|= frac_i32;
 
     // Build digit string (integer + fractional parts)
     var digits_buf: std.ArrayList(u8) = .empty;
@@ -78,28 +87,39 @@ pub fn parseNumber(lexeme: []const u8, a: std.mem.Allocator) !Number {
         }
     }
 
-    // Normalize: strip leading zeros (keep at least one digit)
-    // Note: leading zeros don't affect the exponent
-    while (digits_buf.items.len > 1 and digits_buf.items[0] == '0') {
-        _ = digits_buf.orderedRemove(0);
+    // Normalize: strip leading zeros (keep at least one digit) by advancing a
+    // start index instead of shifting the buffer on each zero.
+    // SEC-0012 / PERF-0004: front-removal in a loop is O(n^2); slicing is O(n).
+    // Note: leading zeros don't affect the exponent.
+    var start: usize = 0;
+    while (start + 1 < digits_buf.items.len and digits_buf.items[start] == '0') {
+        start += 1;
     }
 
-    // Normalize: strip trailing zeros
-    while (digits_buf.items.len > 1 and digits_buf.items[digits_buf.items.len - 1] == '0') {
-        _ = digits_buf.pop();
-        exp10 += 1;
+    // Compute the trailing-zero strip over the post-leading-zero slice, keeping
+    // at least one digit. Each stripped trailing zero bumps the exponent.
+    // (end > start + 1 also guards an empty buffer, where end == start == 0.)
+    var end: usize = digits_buf.items.len;
+    while (end > start + 1 and digits_buf.items[end - 1] == '0') {
+        end -= 1;
+        exp10 +|= 1;
     }
+
+    const normalized = digits_buf.items[start..end];
 
     // Special case: zero
-    if (digits_buf.items.len == 1 and digits_buf.items[0] == '0') {
+    if (normalized.len == 1 and normalized[0] == '0') {
         sign = 1;
         exp10 = 0;
     }
 
+    const digits = try a.dupe(u8, normalized);
+    digits_buf.deinit(a);
+
     return .{
         .lexeme = lexeme,
         .sign = sign,
-        .digits = try digits_buf.toOwnedSlice(a),
+        .digits = digits,
         .exp10 = exp10,
     };
 }
@@ -163,7 +183,19 @@ pub fn compare(a: Number, b: Number) i32 {
     return 0;
 }
 
-/// Check if n is a multiple of div (n mod div == 0)
+/// Check if n is a multiple of div (n mod div == 0).
+///
+/// n   = n.digits   * 10^n.exp10
+/// div = div.digits * 10^div.exp10
+///
+/// n is a multiple of div iff (n.digits * 10^(n.exp10 - div.exp10)) mod
+/// div.digits == 0 (when the exponent difference is non-negative).
+///
+/// SEC-0003: the exponent difference is attacker-controlled (up to ~4e9), so we
+/// must never materialize a zero-padded digit string. Instead the 10^exp_diff
+/// factor is folded in with modular exponentiation, which is O(log exp_diff).
+/// SEC-0010: the divisor may exceed u64, so a big-integer fallback is used when
+/// it does not fit; the u64 fast path uses u128 intermediates to avoid overflow.
 pub fn isMultipleOf(n: Number, div: Number) bool {
     // Division by zero
     if (div.digits.len == 1 and div.digits[0] == '0') return false;
@@ -171,41 +203,127 @@ pub fn isMultipleOf(n: Number, div: Number) bool {
     // Zero is multiple of everything
     if (n.digits.len == 1 and n.digits[0] == '0') return true;
 
-    const n_exp = n.exp10;
-    const d_exp = div.exp10;
+    // If n has fewer fractional digits than div, it can't be a multiple.
+    // Compute the difference in i64 so i32 endpoints cannot overflow.
+    const exp_diff: i64 = @as(i64, n.exp10) - @as(i64, div.exp10);
+    if (exp_diff < 0) return false;
 
-    // If n has fewer fractional digits than div, it can't be a multiple
-    if (n_exp < d_exp) return false;
-
-    const exp_diff = n_exp - d_exp;
-
-    // Scale n by the exponent difference
-    var n_int: std.ArrayList(u8) = .empty;
-    defer n_int.deinit(std.heap.page_allocator);
-    n_int.appendSlice(std.heap.page_allocator, n.digits) catch return false;
-    for (0..@intCast(exp_diff)) |_| {
-        n_int.append(std.heap.page_allocator, '0') catch return false;
+    // u64 fast path when the divisor fits; otherwise big-integer fallback.
+    if (stringToU64Checked(div.digits)) |div_val| {
+        if (div_val == 0) return false;
+        // r = n.digits mod div_val
+        var r: u64 = 0;
+        for (n.digits) |c| {
+            r = @intCast((@as(u128, r) * 10 + (c - '0')) % div_val);
+        }
+        // r = r * (10^exp_diff mod div_val) mod div_val
+        const pow = powMod(10, @intCast(exp_diff), div_val);
+        r = @intCast((@as(u128, r) * pow) % div_val);
+        return r == 0;
     }
 
-    // Check if n_int is divisible by div.digits
-    return bigIntMod(n_int.items, div.digits);
+    return bigIntMultipleOf(n.digits, div.digits, @intCast(exp_diff));
 }
 
-fn bigIntMod(dividend: []const u8, divisor: []const u8) bool {
-    const div_val = stringToU64(divisor);
-    if (div_val == 0) return false;
-
-    var remainder: u64 = 0;
-    for (dividend) |d| {
-        remainder = (remainder * 10 + (d - '0')) % div_val;
+/// Modular exponentiation: base^exp mod m. O(log exp), no overflow (u128 acc).
+fn powMod(base: u64, exp: u64, m: u64) u64 {
+    if (m == 1) return 0;
+    var result: u64 = 1;
+    var b: u64 = base % m;
+    var e: u64 = exp;
+    while (e > 0) {
+        if (e & 1 == 1) {
+            result = @intCast((@as(u128, result) * b) % m);
+        }
+        e >>= 1;
+        b = @intCast((@as(u128, b) * b) % m);
     }
-    return remainder == 0;
+    return result;
 }
 
-fn stringToU64(s: []const u8) u64 {
+/// Big-integer fallback for divisors that exceed u64. Computes
+/// (dividend_digits * 10^exp_diff) mod divisor_digits == 0 without ever
+/// materializing the zero padding: it reduces dividend_digits mod divisor,
+/// then multiplies by 10^exp_diff via modular exponentiation in big-int space.
+fn bigIntMultipleOf(dividend: []const u8, divisor: []const u8, exp_diff: u64) bool {
+    const a = std.heap.page_allocator;
+    const big = std.math.big.int;
+
+    var d = big.Managed.init(a) catch return false; // divisor
+    defer d.deinit();
+    setFromDecimal(&d, divisor) catch return false;
+    if (d.eqlZero()) return false;
+
+    var r = big.Managed.init(a) catch return false; // running remainder
+    defer r.deinit();
+    setFromDecimal(&r, dividend) catch return false;
+
+    var q = big.Managed.init(a) catch return false;
+    defer q.deinit();
+
+    // r = dividend mod d
+    q.divFloor(&r, &r, &d) catch return false;
+
+    // ten = 10 mod d
+    var ten = big.Managed.initSet(a, @as(u64, 10)) catch return false;
+    defer ten.deinit();
+    {
+        var tq = big.Managed.init(a) catch return false;
+        defer tq.deinit();
+        var tr = big.Managed.init(a) catch return false;
+        defer tr.deinit();
+        tq.divFloor(&tr, &ten, &d) catch return false;
+        ten.swap(&tr);
+    }
+
+    // r = r * (10^exp_diff mod d) mod d, via square-and-multiply.
+    var base = big.Managed.init(a) catch return false;
+    defer base.deinit();
+    base.copy(ten.toConst()) catch return false;
+
+    var tmp = big.Managed.init(a) catch return false;
+    defer tmp.deinit();
+    var rem = big.Managed.init(a) catch return false;
+    defer rem.deinit();
+
+    var e: u64 = exp_diff;
+    while (e > 0) {
+        if (e & 1 == 1) {
+            // r = (r * base) mod d
+            tmp.mul(&r, &base) catch return false;
+            q.divFloor(&rem, &tmp, &d) catch return false;
+            r.swap(&rem);
+        }
+        e >>= 1;
+        if (e == 0) break;
+        // base = (base * base) mod d
+        tmp.mul(&base, &base) catch return false;
+        q.divFloor(&rem, &tmp, &d) catch return false;
+        base.swap(&rem);
+    }
+
+    return r.eqlZero();
+}
+
+fn setFromDecimal(m: *std.math.big.int.Managed, digits: []const u8) !void {
+    try m.set(0);
+    var ten = try std.math.big.int.Managed.initSet(m.allocator, @as(u64, 10));
+    defer ten.deinit();
+    var tmp = try std.math.big.int.Managed.init(m.allocator);
+    defer tmp.deinit();
+    for (digits) |c| {
+        try tmp.mul(m, &ten);
+        try m.copy(tmp.toConst());
+        try m.addScalar(m, @as(u64, c - '0'));
+    }
+}
+
+/// Parse a decimal digit string into a u64, returning null if it overflows.
+fn stringToU64Checked(s: []const u8) ?u64 {
     var result: u64 = 0;
     for (s) |c| {
-        result = result * 10 + (c - '0');
+        const m = std.math.mul(u64, result, 10) catch return null;
+        result = std.math.add(u64, m, @as(u64, c - '0')) catch return null;
     }
     return result;
 }
@@ -287,4 +405,96 @@ test "isMultipleOf" {
     const div2 = try parseNumber("3", std.testing.allocator);
     defer std.testing.allocator.free(div2.digits);
     try std.testing.expect(!isMultipleOf(n2, div2));
+}
+
+// SEC-0004 / QUAL-0012: exponent accumulation must not overflow / panic.
+test "parse number - absurdly large exponent does not panic" {
+    // Huge positive exponent: must return a defined result (clamped), not panic.
+    const n = try parseNumber("1e9999999999", std.testing.allocator);
+    defer std.testing.allocator.free(n.digits);
+    try std.testing.expectEqualStrings("1", n.digits);
+    // Exponent is saturated to the i32 ceiling rather than overflowing.
+    try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), n.exp10);
+    try std.testing.expectEqual(@as(i8, 1), n.sign);
+}
+
+test "parse number - absurdly large negative exponent does not panic" {
+    const n = try parseNumber("1e-9999999999", std.testing.allocator);
+    defer std.testing.allocator.free(n.digits);
+    try std.testing.expectEqualStrings("1", n.digits);
+    // Saturating negation clamps to -maxInt(i32), a defined finite sentinel.
+    try std.testing.expectEqual(@as(i32, -std.math.maxInt(i32)), n.exp10);
+    try std.testing.expectEqual(@as(i8, 1), n.sign);
+}
+
+test "parse number - many exponent digits with leading zeros do not panic" {
+    // Exponent value itself is small (3) but spelled with a huge digit run.
+    const n = try parseNumber("1e00000000000000000003", std.testing.allocator);
+    defer std.testing.allocator.free(n.digits);
+    try std.testing.expectEqualStrings("1", n.digits);
+    try std.testing.expectEqual(@as(i32, 3), n.exp10);
+}
+
+// SEC-0003: isMultipleOf must not materialize an attacker-sized zero string.
+test "isMultipleOf - huge exponent difference is bounded" {
+    // Instance 1e2000000000 vs small divisor: must return without OOM.
+    const n = try parseNumber("1e2000000000", std.testing.allocator);
+    defer std.testing.allocator.free(n.digits);
+    const div = try parseNumber("5", std.testing.allocator);
+    defer std.testing.allocator.free(div.digits);
+    // 1e2000000000 == 1 followed by 2e9 zeros; divisible by 5.
+    try std.testing.expect(isMultipleOf(n, div));
+
+    const div3 = try parseNumber("3", std.testing.allocator);
+    defer std.testing.allocator.free(div3.digits);
+    // 10^2000000000 mod 3 == 1, so not a multiple of 3.
+    try std.testing.expect(!isMultipleOf(n, div3));
+
+    const div7 = try parseNumber("7", std.testing.allocator);
+    defer std.testing.allocator.free(div7.digits);
+    // 10^2000000000 mod 7: 10^k mod 7 cycles with period 6; 2000000000 mod 6 == 2,
+    // 10^2 mod 7 == 2, so not a multiple of 7.
+    try std.testing.expect(!isMultipleOf(n, div7));
+}
+
+// SEC-0010: divisor exceeding u64 must not overflow/panic.
+test "isMultipleOf - divisor larger than u64 does not panic" {
+    // 25-digit divisor exceeds u64 (~1.8e19).
+    const div = try parseNumber("9999999999999999999999999", std.testing.allocator);
+    defer std.testing.allocator.free(div.digits);
+
+    // A clean multiple of that divisor.
+    const n_multiple = try parseNumber("19999999999999999999999998", std.testing.allocator);
+    defer std.testing.allocator.free(n_multiple.digits);
+    try std.testing.expect(isMultipleOf(n_multiple, div));
+
+    // Not a multiple.
+    const n_not = try parseNumber("19999999999999999999999999", std.testing.allocator);
+    defer std.testing.allocator.free(n_not.digits);
+    try std.testing.expect(!isMultipleOf(n_not, div));
+}
+
+// SEC-0012 / PERF-0004: leading-zero normalization is correct (and O(n)).
+test "parse number - thousands of leading zeros normalize correctly" {
+    var buf: [5005]u8 = undefined;
+    @memset(buf[0..5000], '0');
+    buf[5000] = '1';
+    buf[5001] = '2';
+    buf[5002] = '3';
+    const lexeme = buf[0..5003];
+    const n = try parseNumber(lexeme, std.testing.allocator);
+    defer std.testing.allocator.free(n.digits);
+    try std.testing.expectEqualStrings("123", n.digits);
+    try std.testing.expectEqual(@as(i32, 0), n.exp10);
+    try std.testing.expectEqual(@as(i8, 1), n.sign);
+}
+
+test "parse number - all zeros normalizes to zero" {
+    var buf: [1000]u8 = undefined;
+    @memset(&buf, '0');
+    const n = try parseNumber(&buf, std.testing.allocator);
+    defer std.testing.allocator.free(n.digits);
+    try std.testing.expectEqualStrings("0", n.digits);
+    try std.testing.expectEqual(@as(i32, 0), n.exp10);
+    try std.testing.expectEqual(@as(i8, 1), n.sign);
 }

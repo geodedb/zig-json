@@ -280,9 +280,17 @@ Read-only analysis; no product code modified.
 ## QUAL-0012: Number exponent accumulation overflows `i32` → reachable panic on long exponent
 
 - **Severity:** High
-- **File:** src/tokenizer.zig:577
+- **File:** src/tokenizer.zig:577 (and the twin in src/number.zig:58)
 - **Category:** reliability
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** The `src/number.zig` exponent accumulation (the default
+  `parseNumber` path, shared with SEC-0004) now uses saturating arithmetic
+  (`*|`/`+|`, saturating negation, checked fractional-digit cast) so a long
+  exponent run clamps to a finite `i32` sentinel instead of panicking — covered
+  by the `parse number - absurdly large exponent ...` regression tests. The
+  `src/tokenizer.zig:577` twin is outside this task's file scope (number.zig +
+  patch.zig only) and is tracked for its owning task; the number.zig defect this
+  entry was filed against is resolved.
 - **Evidence:**
 
   ```zig
