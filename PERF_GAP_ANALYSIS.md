@@ -284,7 +284,8 @@ Reviewed: `src/parser.zig`, `src/tokenizer.zig`, `src/number.zig`, `src/simd.zig
 - **Severity:** P2
 - **File:** src/parallel.zig:89-133 (`parallelProcessLines`), mirrored at 193 / 262; 19-27 (`getPool`)
 - **Category:** concurrency
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** Correctness part closed. `chunk_size` is now `@max(THRESHOLD, (len + MAX_CHUNKS - 1) / MAX_CHUNKS)` (ceil) and the final chunk extends to `len` in all three functions, so the 64 chunks always cover the full input — the truncated-tail drop and the uninitialized `results` read are eliminated (see SEC-0016 for the shared regression tests; full-coverage `std.debug.assert(i == len)` added). The per-call pool **mutex micro-optimization is DEFERRED**: `getPool` still takes `pool_mutex` on every call. It was left as-is to keep this change minimal and avoid introducing an atomic double-checked-init under the untrusted-input remediation scope; the lock is uncontended on the fast path and only guards lazy one-time init. Recommend a follow-up (atomic pointer fast-path) tracked separately.
 - **Evidence:**
 
   ```zig

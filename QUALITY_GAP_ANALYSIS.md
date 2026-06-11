@@ -130,7 +130,8 @@ Read-only analysis; no product code modified.
 - **Severity:** High
 - **File:** src/parallel.zig:24
 - **Category:** reliability
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** `getPool` no longer `@panic`s. It now returns `PoolError!*tp.ThreadPool` (new `pub const PoolError = error{PoolInitFailed}`), mapping any `ThreadPool.init` failure to `error.PoolInitFailed` via a testable `initPoolWith(allocator)` helper. The three parallel entry points (`parallelProcessLines`, `parallelArrayProcess`, `parallelSum`) catch this error and **degrade gracefully to sequential processing** instead of aborting, so their public signatures stay infallible and backwards-compatible (the `json.zig` re-export test is unaffected). A regression test drives `initPoolWith(std.testing.failing_allocator)` and asserts `error.PoolInitFailed` is returned rather than a process abort.
 - **Evidence:**
 
   ```zig

@@ -683,7 +683,8 @@ QUAL-0001/0002/0003/0011 and must be treated as security-critical.)
 - **Severity:** Medium
 - **File:** src/parallel.zig:102 (`parallelProcessLines`), src/parallel.zig:199 (`parallelArrayProcess`), src/parallel.zig:268 (`parallelSum`); faulty tally at src/parallel.zig:129
 - **Category:** correctness / dos (OWASP A04 Insecure Design, A10 Mishandling of Exceptional Conditions; CWE-457 use of uninitialized variable, CWE-755)
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** All three chunkers (`parallelProcessLines`, `parallelArrayProcess`, `parallelSum`) now size chunks with **ceiling division** `(len + MAX_CHUNKS - 1) / MAX_CHUNKS` (floored at the per-function THRESHOLD) and the final chunk (`n == MAX_CHUNKS - 1`) extends to `len`, so every byte/line/element is assigned to exactly one chunk and processed — no more silently dropped tail. A `std.debug.assert(i == len)` after the chunk loop guarantees full coverage before any results are tallied. Because every result slot is now written by its owning chunk, the tally no longer reads never-written (uninitialized) `LineResult.success`/`bool` entries. Each chunk writes only its own disjoint results sub-slice and `wg.wait()` joins before the aggregation read, so there is no data race. New regression tests feed 2000 items (2000 % 64 == 16, the worst case) with the trailing entries deliberately invalid and a poisoned sentinel pre-fill, asserting the tail's invalidity is reported, every slot is overwritten in order, and `parallelSum` equals the sequential total.
 - **Evidence:**
 
 ```zig
