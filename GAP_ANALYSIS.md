@@ -16,7 +16,7 @@ reproductions were compiled and run where noted.
 | GAP-0001 | Streaming tokenizer mis-normalizes fractional numbers (`readValue`/`readValueFromReader`) | High | Broken |
 | GAP-0002 | ECMA-262 regex ignores alternation `\|` and groups `()` → wrong JSON Schema `pattern` results | High | Broken |
 | GAP-0003 | `AsyncIterator` is a stub: `next()` always returns `null`; documented `feed()` API does not exist | Medium | Closed (cycle 1) |
-| GAP-0004 | JSON-LD remote context loading is a no-op placeholder | Medium | Stub |
+| GAP-0004 | JSON-LD remote context loading is a no-op placeholder | Medium | Closed (cycle 1) |
 | GAP-0005 | Examples do not build — `examples/build.zig.zon` is missing | Medium | Broken |
 | GAP-0006 | CBOR tag support absent; documented `tag_datetime`/`use_definite_length`/`allow_unknown_tags` options do not exist | Medium | Partial |
 | GAP-0007 | `diffPatch` compares numbers by lexeme → spurious `replace` ops for numerically-equal numbers | Low | Partial |
@@ -117,7 +117,8 @@ reproductions were compiled and run where noted.
 
 - **Severity:** Medium
 - **Requirement:** `docs/API.md:851-862` "Remote Context Loading" advertises `RemoteContextLoader` with `createDocumentLoader`, preloading and cache-backed `loadContext`.
-- **Status:** Stub
+- **Status:** Closed (cycle 1) — by-design: remote loading requires an explicit opt-in loader
+- **Resolution:** The no-op is now explicit and safe rather than a silent stub. `createDocumentLoader` is documented as intentionally inert (always returns `null`, performs **no** network I/O) because a `*const fn` cannot close over the loader instance, and implicit fetching of attacker-controlled `@context` URLs would be an SSRF primitive (see SEC-0015). Callers resolve remote contexts by supplying their own allowlisting `Options.document_loader`, or by `preloadContext` + cache-backed `loadContext` (which works and is fully owned/leak-clean after this cycle's fixes). The `staticLoader` placeholder is documented accordingly. Test "RemoteContextLoader createDocumentLoader is an explicit no-op (GAP-0004/SEC-0015)" pins the inert behavior. No live network fetching was implemented (doing so would create an SSRF).
 - **Evidence:** `src/jsonld.zig:274-288` — `createDocumentLoader` returns `&staticLoader`, which is explicitly a do-nothing placeholder:
 
   ```zig

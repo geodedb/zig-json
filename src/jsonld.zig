@@ -18,6 +18,13 @@
 const std = @import("std");
 const json = @import("json.zig");
 
+/// Maximum nesting depth for `@context` processing (nested context arrays and
+/// loader-resolution chains). Bounds native recursion in `processContext` so an
+/// adversarial document like `{"@context":[[[[ ... ]]]]}` returns
+/// `error.ContextDepthExceeded` instead of overflowing the thread stack
+/// (SEC-0018). Mirrors the parser's default `max_depth` (256).
+pub const max_context_depth: u16 = 256;
+
 /// JSON-LD keywords
 pub const Keywords = struct {
     pub const context = "@context";
@@ -206,10 +213,15 @@ pub const RemoteContextLoader = struct {
             const content = fetch(url) catch return null;
             defer self.allocator.free(content);
 
-            // Parse the JSON content
+            // Parse the JSON content. The parsed Document owns its tree in an
+            // internal arena, so we must deep-clone the root into our own
+            // allocator before the Document (and its arena) is freed; otherwise
+            // the cached value would dangle.
             var parse_err: json.ParseError = undefined;
-            const doc = json.parse(self.allocator, content, .{}, &parse_err) catch return null;
-            const parsed = doc.root;
+            var doc = json.parse(self.allocator, content, .{}, &parse_err) catch return null;
+            defer doc.deinit();
+            const parsed = cloneValue(self.allocator, doc.root) catch return null;
+            errdefer freeValue(self.allocator, parsed);
 
             // Cache the result
             const url_copy = self.allocator.dupe(u8, url) catch {
@@ -217,14 +229,18 @@ pub const RemoteContextLoader = struct {
                 return null;
             };
 
-            // Evict oldest entry if cache is full
+            // Evict oldest entry if cache is full. Remove from the map FIRST
+            // (capturing the owned key/value) and free AFTER — freeing before
+            // remove() would hand remove() a freed slice to re-hash (UAF) and
+            // could leave a dangling key for a later double-free (QUAL-0002).
             if (self.cache.count() >= self.max_cache_size) {
-                // Simple eviction: remove first entry
                 var iter = self.cache.iterator();
                 if (iter.next()) |first| {
-                    self.allocator.free(first.key_ptr.*);
-                    freeValue(self.allocator, first.value_ptr.context);
-                    _ = self.cache.remove(first.key_ptr.*);
+                    const evict_key = first.key_ptr.*;
+                    if (self.cache.fetchRemove(evict_key)) |removed| {
+                        freeValue(self.allocator, removed.value.context);
+                        self.allocator.free(removed.key);
+                    }
                 }
             }
 
@@ -269,20 +285,28 @@ pub const RemoteContextLoader = struct {
         };
     }
 
-    /// Create a document_loader callback function for use with Options
-    /// Note: The returned function is bound to this loader instance
+    /// Create a `document_loader` callback for use with `Options`.
+    ///
+    /// By design this returns a no-op loader that always resolves to `null`:
+    /// the library performs NO implicit network I/O (GAP-0004, SEC-0015). A
+    /// loader that fetched arbitrary `@context` URLs would be an SSRF primitive
+    /// against attacker-controlled documents, so remote loading is opt-in only.
+    ///
+    /// To resolve remote contexts, callers must supply their own callback (via
+    /// `Options.document_loader`) that scheme/host-allowlists URLs, or preload
+    /// contexts explicitly with `preloadContext` and look them up via
+    /// `loadContext`. A plain `*const fn` cannot close over `self`, so this
+    /// returned function is intentionally inert rather than secretly fetching.
     pub fn createDocumentLoader(self: *Self) *const fn ([]const u8) ?json.Value {
-        // This creates a closure-like pattern using a static variable
-        // In real usage, users would create their own callback that references their loader
         _ = self;
         return &staticLoader;
     }
 };
 
-// Static loader placeholder - users should create their own callbacks
+/// Inert document-loader placeholder. Always returns `null` — never performs
+/// network I/O. See `createDocumentLoader` (GAP-0004 / SEC-0015): remote context
+/// loading requires an explicit, caller-supplied, allowlisting loader.
 fn staticLoader(url: []const u8) ?json.Value {
-    // This is a placeholder that does nothing
-    // Real implementations should use a RemoteContextLoader instance
     _ = url;
     return null;
 }
@@ -486,6 +510,11 @@ pub const Processor = struct {
     allocator: std.mem.Allocator,
     options: Options,
     active_context: Context,
+    /// Per-document blank-node id counter. Lives on the Processor (not a
+    /// file-global) so it is thread-safe by construction and resets every
+    /// `init`, making generated ids deterministic across independent
+    /// expansions/flattens of the same input (QUAL-0032).
+    blank_node_counter: u64,
 
     const Self = @This();
 
@@ -494,6 +523,7 @@ pub const Processor = struct {
             .allocator = allocator,
             .options = options,
             .active_context = Context.init(allocator),
+            .blank_node_counter = 0,
         };
     }
 
@@ -617,6 +647,19 @@ pub const Processor = struct {
     // =========================================================================
 
     fn processContext(self: *Self, active_context: *Context, local_context: json.Value) !*Context {
+        return self.processContextDepth(active_context, local_context, 0);
+    }
+
+    fn processContextDepth(
+        self: *Self,
+        active_context: *Context,
+        local_context: json.Value,
+        depth: u16,
+    ) (error{ContextDepthExceeded} || std.mem.Allocator.Error)!*Context {
+        // Bound recursion over nested @context arrays and loader chains so
+        // attacker JSON-LD cannot overflow the stack (SEC-0018).
+        if (depth > max_context_depth) return error.ContextDepthExceeded;
+
         const result = try active_context.clone();
         errdefer {
             result.deinit();
@@ -632,10 +675,11 @@ pub const Processor = struct {
                 result.language = null;
             },
             .str => |s| {
-                // Context is a URL - load it
+                // Context is a URL - load it. A loader that returns another URL
+                // string would recurse; the depth bound terminates such cycles.
                 if (self.options.document_loader) |loader| {
                     if (loader(s)) |loaded| {
-                        return self.processContext(result, loaded);
+                        return self.processContextDepth(result, loaded, depth + 1);
                     }
                 }
             },
@@ -680,15 +724,29 @@ pub const Processor = struct {
                 }
             },
             .arr => |arr| {
-                // Process array of contexts in order
+                // Process array of contexts in order. Each element recurses one
+                // level deeper so nested arrays are bounded (SEC-0018). Each
+                // step clones `current`, so the previous context is freed once
+                // superseded — including the initial `result` clone, which the
+                // old `i==0` skip leaked (QUAL-0020).
                 var current = result;
-                for (arr, 0..) |ctx, i| {
-                    const processed = try self.processContext(current, ctx);
-                    if (i > 0) {
+                errdefer if (current != result) {
+                    current.deinit();
+                    self.allocator.destroy(current);
+                };
+                for (arr) |ctx| {
+                    const processed = try self.processContextDepth(current, ctx, depth + 1);
+                    if (current != result) {
                         current.deinit();
                         self.allocator.destroy(current);
                     }
                     current = processed;
+                }
+                // `result` is superseded by the first processed context (which
+                // cloned it). Free it unless the array was empty (current==result).
+                if (current != result) {
+                    result.deinit();
+                    self.allocator.destroy(result);
                 }
                 return current;
             },
@@ -912,8 +970,10 @@ pub const Processor = struct {
 
         const result = json.Value{ .obj = try result_members.toOwnedSlice(self.allocator) };
 
-        // Compact if context provided
+        // Compact if context provided. Free the intermediate `result` whether
+        // compaction succeeds or fails (QUAL-0020).
         if (context) |ctx| {
+            errdefer freeValue(self.allocator, result);
             const compacted = try self.compact(result, ctx);
             freeValue(self.allocator, result);
             return compacted;
@@ -935,26 +995,43 @@ pub const Processor = struct {
                 }
             },
             .obj => |obj| {
-                // Get or generate @id
-                var id: ?[]const u8 = null;
+                // Get an explicit @id, if present.
+                var explicit_id: ?[]const u8 = null;
                 for (obj) |member| {
                     if (std.mem.eql(u8, member.k, Keywords.id)) {
                         if (member.v == .str) {
-                            id = member.v.str;
+                            explicit_id = member.v.str;
                             break;
                         }
                     }
                 }
 
-                if (id == null) {
-                    // Generate blank node ID
-                    id = try self.generateBlankNodeId();
-                }
+                // Insert this node into the map. Scoped so the ownership-transfer
+                // errdefers cannot fire after the value is handed to the map
+                // (which would double-free during the later nested recursion).
+                {
+                    // The map key is owned. Use the explicit @id (duped) or a
+                    // freshly generated blank-node id (already owned — no
+                    // double-dupe leak).
+                    const key: []const u8 = if (explicit_id) |eid|
+                        try self.allocator.dupe(u8, eid)
+                    else
+                        try self.generateBlankNodeId();
+                    errdefer self.allocator.free(key);
 
-                // Clone the object into node map
-                const key = try self.allocator.dupe(u8, id.?);
-                const value = try cloneValue(self.allocator, element);
-                try node_map.put(key, value);
+                    const value = try cloneValue(self.allocator, element);
+                    errdefer freeValue(self.allocator, value);
+
+                    // getOrPut keeps the *existing* key on a collision, so on a
+                    // duplicate @id we free our just-allocated key and the prior
+                    // owned value instead of leaking either (SEC-0019).
+                    const gop = try node_map.getOrPut(key);
+                    if (gop.found_existing) {
+                        self.allocator.free(key);
+                        freeValue(self.allocator, gop.value_ptr.*);
+                    }
+                    gop.value_ptr.* = value;
+                }
 
                 // Process nested nodes
                 for (obj) |member| {
@@ -967,20 +1044,10 @@ pub const Processor = struct {
         }
     }
 
-    var blank_node_counter: u64 = 0;
-
     fn generateBlankNodeId(self: *Self) ![]const u8 {
-        const id = blank_node_counter;
-        blank_node_counter += 1;
-
-        var buf: [32]u8 = undefined;
-        const len = std.fmt.formatIntBuf(&buf, id, 10, .lower, .{});
-        const result = try self.allocator.alloc(u8, 3 + len);
-        result[0] = '_';
-        result[1] = ':';
-        result[2] = 'b';
-        @memcpy(result[3..], buf[0..len]);
-        return result;
+        const id = self.blank_node_counter;
+        self.blank_node_counter += 1;
+        return std.fmt.allocPrint(self.allocator, "_:b{d}", .{id});
     }
 
     // =========================================================================
@@ -1102,16 +1169,16 @@ pub const Processor = struct {
     // N-Quads Serialization (Section 9)
     // =========================================================================
 
-    /// Convert JSON-LD to N-Quads format
+    /// Convert JSON-LD to N-Quads format.
     /// Note: The returned string is owned by the caller.
-    /// Warning: expand() may return references to input document strings,
-    /// so the input document must remain valid until this function returns.
-    /// The caller is responsible for managing the input document's memory.
     pub fn toNQuads(self: *Self, document: json.Value) ![]const u8 {
-        // Expand the document
-        // Note: expanded result may share memory with input document
+        // expand() returns a fully-owned tree (every string is duped; only
+        // borrowed `.num` lexemes are shared, which freeValue does not touch),
+        // so we free it on the success path. serializeNQuads only reads it and
+        // copies bytes into `result`, so freeing after serialization is safe
+        // (QUAL-0020).
         const expanded = try self.expand(document);
-        // Don't free expanded as it may reference input strings
+        defer freeValue(self.allocator, expanded);
 
         var result: std.ArrayList(u8) = .empty;
         errdefer result.deinit(self.allocator);
@@ -1599,4 +1666,193 @@ test "Processor expand array of values" {
     const result = try processor.expand(.{ .arr = &values });
 
     try std.testing.expect(result == .arr);
+}
+
+// =============================================================================
+// Hardening regression tests (Task 4): QUAL-0002/0020/0032, SEC-0018/0019
+// =============================================================================
+
+// A trivial fetch function returning a fixed JSON object context. The loader
+// frees the returned slice with its own allocator (here std.testing.allocator),
+// so we must return owned memory, not a string literal. Used to drive the
+// RemoteContextLoader cache past its eviction threshold.
+fn testFetchContext(url: []const u8) RemoteContextLoader.FetchError![]const u8 {
+    _ = url;
+    return std.testing.allocator.dupe(u8, "{\"name\":\"http://schema.org/name\"}") catch
+        return error.NetworkError;
+}
+
+test "RemoteContextLoader eviction past max_cache_size is leak/UAF-clean (QUAL-0002)" {
+    const allocator = std.testing.allocator;
+
+    var loader = RemoteContextLoader.init(allocator);
+    defer loader.deinit();
+    loader.setFetchFunction(&testFetchContext);
+    // Keep the cap small so eviction triggers quickly but is still exercised.
+    loader.max_cache_size = 8;
+
+    // Insert far more distinct URLs than the cap so eviction runs many times.
+    var i: usize = 0;
+    while (i < 64) : (i += 1) {
+        var buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&buf, "https://example.org/ctx/{d}.jsonld", .{i});
+        const loaded = loader.loadContext(url);
+        try std.testing.expect(loaded != null);
+    }
+
+    // Cache must never exceed the configured cap.
+    try std.testing.expect(loader.getCacheStats().size <= loader.max_cache_size);
+}
+
+test "processContext rejects deeply nested @context arrays (SEC-0018)" {
+    const allocator = std.testing.allocator;
+
+    var processor = Processor.init(allocator, .{});
+    defer processor.deinit();
+
+    // Build a deeply nested array-of-arrays @context: [[[[ {} ]]]] .
+    const depth: usize = 5000;
+    var leaf_members = [_]json.Member{};
+    var current: json.Value = .{ .obj = &leaf_members };
+    // Track the allocated wrapper arrays so we can free them afterwards.
+    var wrappers = try allocator.alloc([]json.Value, depth);
+    defer {
+        for (wrappers) |w| allocator.free(w);
+        allocator.free(wrappers);
+    }
+    var k: usize = 0;
+    while (k < depth) : (k += 1) {
+        const wrap = try allocator.alloc(json.Value, 1);
+        wrap[0] = current;
+        wrappers[k] = wrap;
+        current = .{ .arr = wrap };
+    }
+
+    const result = processor.processContext(&processor.active_context, current);
+    try std.testing.expectError(error.ContextDepthExceeded, result);
+}
+
+test "generateNodeMap duplicate @id does not leak (SEC-0019)" {
+    const allocator = std.testing.allocator;
+
+    var processor = Processor.init(allocator, .{});
+    defer processor.deinit();
+
+    // Two sibling nodes sharing the same @id; the second overwrites the first
+    // in the node map and must not leak the prior owned subtree.
+    var n1 = [_]json.Member{
+        .{ .k = "@id", .v = .{ .str = "http://example.org/1" } },
+        .{ .k = "http://schema.org/name", .v = .{ .str = "Alice" } },
+    };
+    var n2 = [_]json.Member{
+        .{ .k = "@id", .v = .{ .str = "http://example.org/1" } },
+        .{ .k = "http://schema.org/name", .v = .{ .str = "Bob" } },
+    };
+    var arr = [_]json.Value{ .{ .obj = &n1 }, .{ .obj = &n2 } };
+
+    var node_map = std.StringHashMap(json.Value).init(allocator);
+    defer {
+        var it = node_map.iterator();
+        while (it.next()) |e| {
+            allocator.free(e.key_ptr.*);
+            freeValue(allocator, e.value_ptr.*);
+        }
+        node_map.deinit();
+    }
+
+    try processor.generateNodeMap(.{ .arr = &arr }, &node_map, null);
+    // Only one entry survives for the duplicated @id.
+    try std.testing.expectEqual(@as(usize, 1), node_map.count());
+}
+
+test "expand frees all owned intermediates (QUAL-0020)" {
+    const allocator = std.testing.allocator;
+
+    var ctx_members = [_]json.Member{
+        .{ .k = "name", .v = .{ .str = "http://schema.org/name" } },
+    };
+    var doc_members = [_]json.Member{
+        .{ .k = "@context", .v = .{ .obj = &ctx_members } },
+        .{ .k = "name", .v = .{ .str = "Alice" } },
+    };
+
+    const expanded = try expand(allocator, .{ .obj = &doc_members }, .{});
+    freeValue(allocator, expanded);
+}
+
+test "flatten frees all owned intermediates (QUAL-0020)" {
+    const allocator = std.testing.allocator;
+
+    var inner = [_]json.Member{
+        .{ .k = "@id", .v = .{ .str = "http://example.org/2" } },
+        .{ .k = "http://schema.org/name", .v = .{ .str = "Inner" } },
+    };
+    var members = [_]json.Member{
+        .{ .k = "@id", .v = .{ .str = "http://example.org/1" } },
+        .{ .k = "http://schema.org/knows", .v = .{ .obj = &inner } },
+    };
+
+    const flattened = try flatten(allocator, .{ .obj = &members }, null, .{});
+    freeValue(allocator, flattened);
+}
+
+test "toNQuads frees expanded intermediates (QUAL-0020)" {
+    const allocator = std.testing.allocator;
+
+    var members = [_]json.Member{
+        .{ .k = "@id", .v = .{ .str = "http://example.org/person/1" } },
+        .{ .k = "http://schema.org/name", .v = .{ .str = "Alice" } },
+    };
+
+    const nquads = try toNQuads(allocator, .{ .obj = &members }, .{});
+    defer allocator.free(nquads);
+    try std.testing.expect(nquads.len > 0);
+}
+
+test "blank node ids are deterministic per document (QUAL-0032)" {
+    const allocator = std.testing.allocator;
+
+    // Two independent processors must each start their blank-node counter at 0
+    // (per-document state, not a contaminated file-global). Both should produce
+    // _:b0, _:b1, ... identically.
+    var p1 = Processor.init(allocator, .{});
+    defer p1.deinit();
+    var p2 = Processor.init(allocator, .{});
+    defer p2.deinit();
+
+    const a0 = try p1.generateBlankNodeId();
+    defer allocator.free(a0);
+    const a1 = try p1.generateBlankNodeId();
+    defer allocator.free(a1);
+    const b0 = try p2.generateBlankNodeId();
+    defer allocator.free(b0);
+
+    try std.testing.expectEqualStrings("_:b0", a0);
+    try std.testing.expectEqualStrings("_:b1", a1);
+    // Second, independent processor restarts at _:b0 — no global contamination.
+    try std.testing.expectEqualStrings("_:b0", b0);
+
+    // And a full flatten of the same no-@id input is byte-identical across runs.
+    var doc = [_]json.Member{
+        .{ .k = "http://schema.org/name", .v = .{ .str = "Alice" } },
+    };
+    const fa = try flatten(allocator, .{ .obj = &doc }, null, .{});
+    defer freeValue(allocator, fa);
+    const fb = try flatten(allocator, .{ .obj = &doc }, null, .{});
+    defer freeValue(allocator, fb);
+    const fa_str = try json.stringify(allocator, fa);
+    defer allocator.free(fa_str);
+    const fb_str = try json.stringify(allocator, fb);
+    defer allocator.free(fb_str);
+    try std.testing.expectEqualStrings(fa_str, fb_str);
+}
+
+test "RemoteContextLoader createDocumentLoader is an explicit no-op (GAP-0004/SEC-0015)" {
+    const allocator = std.testing.allocator;
+    var loader = RemoteContextLoader.init(allocator);
+    defer loader.deinit();
+
+    const dl = loader.createDocumentLoader();
+    // By design, no implicit network I/O: the bound loader resolves to null.
+    try std.testing.expect(dl("https://example.org/ctx.jsonld") == null);
 }

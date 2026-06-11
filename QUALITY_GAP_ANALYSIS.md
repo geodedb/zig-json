@@ -93,7 +93,8 @@ Read-only analysis; no product code modified.
 - **Severity:** Critical
 - **File:** src/jsonld.zig:225-227
 - **Category:** correctness
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** Eviction now removes from the map FIRST via `fetchRemove` (capturing the owned key/value), THEN frees them — no slice is hashed after being freed. As a companion fix, `loadContext` now deep-clones the parsed `doc.root` into the loader's allocator and frees the parse `Document`, so cached entries are fully owned (the prior code cached `doc.root`, which dangled once the parse arena was freed). Test "RemoteContextLoader eviction past max_cache_size is leak/UAF-clean (QUAL-0002)" drives 64 distinct contexts through a cap of 8 under `std.testing.allocator`, asserting size never exceeds the cap and no UAF/double-free/leak occurs.
 - **Evidence:**
 
   ```zig
@@ -435,7 +436,8 @@ Read-only analysis; no product code modified.
 - **Severity:** Medium
 - **File:** src/jsonld.zig:1113-1121 (`toNQuads`), :949-957 (`generateNodeMap` blank id), :684-693 (`processContext` array), :636-639 (`processContext` string/URL), :916-920 (`flatten` compact)
 - **Category:** resource-leak
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** `toNQuads` now frees the fully-owned `expanded` tree on the success path (`defer freeValue`; only borrowed `.num` lexemes are shared, which `freeValue` does not touch, and `serializeNQuads` only reads/copies bytes). `processContext`'s array branch no longer leaks the initial `result` clone (the old `i==0` skip) — each step frees the superseded context, including `result`. The string/URL loader branch now flows through the same `errdefer`-guarded `processContextDepth`. `generateNodeMap` uses the generated blank-node id directly as the owned key (no re-dupe orphan). `flatten` adds `errdefer freeValue(result)` around the compact path. Verified by tests "expand/flatten/toNQuads frees all owned intermediates (QUAL-0020)" running clean under `std.testing.allocator`.
 - **Evidence:**
 
   ```zig
@@ -624,7 +626,8 @@ Read-only analysis; no product code modified.
 - **Severity:** Low
 - **File:** src/jsonld.zig:970-972
 - **Category:** correctness
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** `blank_node_counter` is now a per-`Processor` field initialized to 0 in `init` (no longer a file-global). Each `Processor`/document gets its own counter, so it is thread-safe by construction and resets every run, making generated blank-node ids deterministic (`_:b0`, `_:b1`, …) across independent expansions/flattens. (`generateBlankNodeId` was also ported off the removed `std.fmt.formatIntBuf` to `std.fmt.allocPrint`, which is why this was latent-broken under lazy analysis.) Test "blank node ids are deterministic per document (QUAL-0032)" asserts two independent processors both start at `_:b0` and that two flattens of the same input are byte-identical.
 - **Evidence:**
 
   ```zig

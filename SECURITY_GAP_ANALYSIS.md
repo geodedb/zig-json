@@ -528,7 +528,8 @@ discarded. `"3.14"` becomes `digits = "3"`, `exp10 = -2` → value `0.03`.
 - **Severity:** Info
 - **File:** src/json.zig:373 (`ResolveFn`/`Resolver`), src/schema.zig:130 (`resolveExternalRef`)
 - **Category:** ssrf
-- **Status:** Open
+- **Status:** Closed (cycle 1) — mitigated: no implicit network I/O
+- **Resolution:** Confirmed by-design: the library itself performs **no** implicit network or file I/O for `$ref`/`@context` resolution — every fetch is an explicit, caller-supplied callback. On the JSON-LD side (src/jsonld.zig, this task's scope), `RemoteContextLoader.createDocumentLoader` is now documented as an intentional inert no-op that always returns `null`, so obtaining a loader never triggers a fetch; callers must opt in with their own allowlisting `Options.document_loader` or use `preloadContext`. Test "RemoteContextLoader createDocumentLoader is an explicit no-op (GAP-0004/SEC-0015)" asserts the bound loader resolves to `null`. The schema-side `ResolveFn` contract (src/json.zig / src/schema.zig — out of this task's edit scope) remains documented as requiring scheme/host allowlisting in the resolver; no library code fetches on its own.
 - **Evidence:**
 
 ```zig
@@ -664,7 +665,8 @@ single-index `minInt(i64)` negation): it is an overflow inside the `step > 0` pa
 - **Severity:** Medium
 - **File:** src/jsonld.zig:686 (`.arr` branch), src/jsonld.zig:638 (`.str` loader branch)
 - **Category:** dos (OWASP A04 Insecure Design; CWE-674 Uncontrolled Recursion)
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** `processContext` now delegates to a private `processContextDepth(..., depth)` that returns `error.ContextDepthExceeded` once `depth` exceeds the new named constant `max_context_depth` (256, mirroring the parser's default `max_depth`). Both recursive sites — the nested-array branch and the `.str` document-loader branch (which terminates loader-resolution cycles) — increment `depth`. Test "processContext rejects deeply nested @context arrays (SEC-0018)" builds a 5000-deep `[[[[ {} ]]]]` context and asserts `error.ContextDepthExceeded` instead of a stack-overflow crash.
 - **Evidence:**
 
 ```zig
@@ -698,7 +700,8 @@ the QUALITY recursion item (QUAL-0027 lists `expandInternal`/`compactInternal`/
 - **Severity:** Medium
 - **File:** src/jsonld.zig:956 (deep clone), src/jsonld.zig:962 (descendant recursion), src/jsonld.zig:957 (`put` overwrite)
 - **Category:** dos / memory-leak (OWASP A04 Insecure Design; CWE-1050 Excessive Allocation, CWE-401 Missing Release of Memory)
-- **Status:** Open
+- **Status:** Closed (cycle 1)
+- **Resolution:** The duplicate-`@id` leak (mandatory) is fixed: `generateNodeMap` now inserts via `getOrPut`; on a collision it frees the just-allocated key and the prior owned value before storing the new one, so no key/subtree is orphaned. Ownership-transfer `errdefer`s are scoped so they cannot double-free during the subsequent nested recursion. Test "generateNodeMap duplicate @id does not leak (SEC-0019)" runs two same-`@id` nodes leak-clean under `std.testing.allocator` and asserts a single surviving entry. The O(n²) deep-clone reduction is **deferred (best-effort)**: per-ancestor cloning still occurs; the mandatory leak is closed, and a configurable bound on overall structural recursion is tracked under QUAL-0027. The depth bound on `processContext` (SEC-0018) already caps unbounded context nesting.
 - **Evidence:**
 
 ```zig
