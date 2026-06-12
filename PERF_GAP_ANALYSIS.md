@@ -543,7 +543,34 @@ Reviewed: `src/parser.zig`, `src/tokenizer.zig`, `src/number.zig`, `src/simd.zig
 - **Severity:** P3
 - **File:** src/parser.zig:444-460 (`parseStringRaw` no-escape fast path + `validateStringSpan`), :94-110 (`skipPlainWhitespaceSIMD`)
 - **Category:** algorithmic
-- **Status:** Open (introduced by cycle-1 PERF-0001/0002 SIMD wiring)
+- **Status:** Closed (cycle 2) — string-validate ASCII fast-skip applied; whitespace line/col rewrite deferred (see Resolution).
+- **Resolution (cycle 2):** Applied the optimization's recommendation (1) — an ASCII
+  fast-skip in `validateStringSpan` (`src/parser.zig`). For a byte in `[0x20, 0x7F]`
+  (`c < 0x80`) the function now does `col += 1; pos += 1` in a tight loop and skips the
+  per-byte `unicode.utf8SeqLen` + `unicode.isValidUtf8Seq` calls, dropping to full UTF-8
+  validation only for multibyte lead bytes (`c >= 0x80`) — mirroring the tokenizer's
+  `c >= 0x80` gate. This is provably **behavior-preserving**: for any `c < 0x80`,
+  `utf8SeqLen` returns 1 and `isValidUtf8Seq` of the single byte always succeeds, so the
+  span is accepted/rejected at exactly the same byte and `col` advances identically. The
+  full suite confirms no behavioral change: `zig build test` (451 pass / 1 skip),
+  `test-accept` (14/14), `test-data` (34/34) all green; the existing string/UTF-8
+  rejection, multibyte-spanning-vector-boundary, control-char, and line/col tests
+  (`parser.zig` `test "parse string with multibyte utf8 spanning vector boundary"`,
+  `test "reject invalid utf8 …"`, `test "reject unescaped control char …"`,
+  `test "string line/col tracking …"`) stay green before and after. The removed
+  redundancy: pure-ASCII no-escape string bodies (the common case) no longer pay two
+  function calls per byte in the validate pass.
+  **Deferred — recommendation (2) (whitespace line/col `@popCount`):** Not applied. The
+  `skipPlainWhitespaceSIMD` re-walk (`parser.zig`) is a correctness-critical loop that
+  computes both the newline count **and** the post-last-newline column. A popcount-based
+  newline count alone does not yield the column, so an equivalent rewrite must still
+  locate the last `\n` and measure the trailing run — a non-trivial change with real
+  off-by-one risk in `line`/`col`, which feed error positions exercised by
+  `test-accept`/`test-data`. Per the cycle-2 correctness-first mandate (do **not** change
+  any parse result, line/col, or error position), the marginal P3 whitespace win does not
+  justify that risk; deferred. A new co-located test
+  `test "whitespace SIMD skip preserves line/col (PERF-0011 correctness)"` was added to pin
+  the current line/col behavior so any future whitespace optimization is guarded.
 - **Context — what the rewrite fixed:** The no-escape string fast path is a real win
   on allocation: it replaces the old per-byte `appendSlice` + per-byte `advance()`
   into a doubling ArrayList (≈log₂L reallocs) with a single `dupe` + `@memcpy`. That

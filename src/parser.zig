@@ -409,6 +409,18 @@ const Parser = struct {
                 self.setError(.InvalidString);
                 return error.JsonParse;
             }
+            // PERF-0011: ASCII fast-skip. For a byte in [0x20, 0x7F] (`c < 0x80`),
+            // utf8SeqLen is always 1 and isValidUtf8Seq of the single byte always
+            // succeeds, so col advances by exactly 1 — identical to the general
+            // path below. Skipping the per-byte utf8SeqLen/isValidUtf8Seq calls is
+            // behavior-preserving and only the multibyte case (c >= 0x80) falls
+            // through to full UTF-8 validation (mirrors the tokenizer's c>=0x80
+            // gate). Same accept/reject set, same col, same error positions.
+            if (c < 0x80) {
+                self.col += 1;
+                self.pos += 1;
+                continue;
+            }
             const seq_len = unicode.utf8SeqLen(c) catch {
                 self.setError(.InvalidUtf8);
                 return error.JsonParse;
@@ -590,10 +602,37 @@ const Parser = struct {
         const start = self.pos;
 
         // Optional sign (JSON5 allows +)
+        var negative = false;
         if (self.peek() == '-') {
             self.advance();
+            negative = true;
         } else if (self.opts.json5 and self.peek() == '+') {
             self.advance();
+        }
+
+        // JSON5: signed Infinity literal (GAP-0009). JSON5 §7 numbers are
+        // `[+-]?(Infinity|NaN|...)`, so a leading sign may precede `Infinity`.
+        // `Infinity`/`NaN` without a sign are handled in parseJson5Literal via
+        // the `I`/`N` dispatch; this branch covers `-Infinity` / `+Infinity`,
+        // which route through parseNumber because the sign is consumed here.
+        // Strict JSON never reaches here with an `I` because parseValue only
+        // dispatches `-`/`+` to parseNumber and a non-digit `I` then falls
+        // through to error.InvalidNumber below — preserving strict rejection.
+        if (self.opts.json5 and self.pos + 8 <= self.input.len and
+            std.mem.eql(u8, self.input[self.pos..][0..8], "Infinity"))
+        {
+            self.pos += 8;
+            self.col += 8;
+            // Canonical signed-infinity Number: sign reflects the leading sign,
+            // digits is the "Infinity" sentinel mantissa (mirrors cbor.zig
+            // floatToNormalizedValue and the unsigned `Infinity` literal).
+            const lexeme = try self.alloc().dupe(u8, self.input[start..self.pos]);
+            return .{ .num = .{
+                .lexeme = lexeme,
+                .sign = if (negative) -1 else 1,
+                .digits = "Infinity",
+                .exp10 = 0,
+            } };
         }
 
         // JSON5: Check for hex number 0x or 0X
@@ -1330,6 +1369,74 @@ test "json5: NaN" {
     var doc = try parse(std.testing.allocator, "NaN", .{ .json5 = true }, &err);
     defer doc.deinit();
     try std.testing.expectEqualStrings("NaN", doc.root.num.lexeme);
+}
+
+test "json5: -Infinity parses to negative infinity (GAP-0009)" {
+    var err = ParseError.init();
+    var doc = try parse(std.testing.allocator, "-Infinity", .{ .json5 = true }, &err);
+    defer doc.deinit();
+    // Canonical negative-infinity Number shape: lexeme "-Infinity", sign -1,
+    // digits "Infinity" (matches cbor.zig floatToNormalizedValue).
+    try std.testing.expectEqualStrings("-Infinity", doc.root.num.lexeme);
+    try std.testing.expectEqual(@as(i8, -1), doc.root.num.sign);
+    try std.testing.expectEqualStrings("Infinity", doc.root.num.digits);
+}
+
+test "json5: +Infinity parses to positive infinity (GAP-0009)" {
+    var err = ParseError.init();
+    var doc = try parse(std.testing.allocator, "+Infinity", .{ .json5 = true }, &err);
+    defer doc.deinit();
+    try std.testing.expectEqualStrings("+Infinity", doc.root.num.lexeme);
+    try std.testing.expectEqual(@as(i8, 1), doc.root.num.sign);
+    try std.testing.expectEqualStrings("Infinity", doc.root.num.digits);
+}
+
+test "strict JSON rejects -Infinity / Infinity / NaN (GAP-0009)" {
+    inline for (.{ "-Infinity", "Infinity", "NaN", "+Infinity", "-NaN" }) |lit| {
+        var err = ParseError.init();
+        const result = parse(std.testing.allocator, lit, .{}, &err);
+        try std.testing.expectError(error.JsonParse, result);
+    }
+}
+
+test "json5 still parses Infinity and NaN (GAP-0009 regression)" {
+    {
+        var err = ParseError.init();
+        var doc = try parse(std.testing.allocator, "Infinity", .{ .json5 = true }, &err);
+        defer doc.deinit();
+        try std.testing.expectEqualStrings("Infinity", doc.root.num.lexeme);
+        try std.testing.expectEqual(@as(i8, 1), doc.root.num.sign);
+    }
+    {
+        var err = ParseError.init();
+        var doc = try parse(std.testing.allocator, "NaN", .{ .json5 = true }, &err);
+        defer doc.deinit();
+        try std.testing.expectEqualStrings("NaN", doc.root.num.lexeme);
+    }
+}
+
+test "json5: -Infinity inside array/object (GAP-0009)" {
+    var err = ParseError.init();
+    var doc = try parse(std.testing.allocator, "{a: -Infinity, b: [Infinity, -Infinity]}", .{ .json5 = true }, &err);
+    defer doc.deinit();
+    const members = doc.root.obj;
+    try std.testing.expectEqualStrings("a", members[0].k);
+    try std.testing.expectEqualStrings("-Infinity", members[0].v.num.lexeme);
+    try std.testing.expectEqual(@as(i8, -1), members[0].v.num.sign);
+    const arr = members[1].v.arr;
+    try std.testing.expectEqualStrings("Infinity", arr[0].num.lexeme);
+    try std.testing.expectEqualStrings("-Infinity", arr[1].num.lexeme);
+}
+
+test "whitespace SIMD skip preserves line/col (PERF-0011 correctness)" {
+    var err = ParseError.init();
+    // >16 bytes of newline-bearing whitespace before invalid garbage: the error
+    // position must match a byte-at-a-time advance (line 6, after 5 newlines).
+    const input = "\n\n\n\n\n" ++ (" " ** 20) ++ "@";
+    const result = parse(std.testing.allocator, input, .{}, &err);
+    try std.testing.expectError(error.JsonParse, result);
+    try std.testing.expectEqual(@as(usize, 6), err.line);
+    try std.testing.expectEqual(@as(usize, 21), err.col);
 }
 
 // ============================================================================
