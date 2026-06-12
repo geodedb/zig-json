@@ -6,14 +6,15 @@ const std = @import("std");
 const json = @import("json");
 
 // Canonical vendored-suite location. The official JSON-Schema-Test-Suite is
-// wired as a git submodule at `tests/JSON-Schema-Test-Suite` (see `.gitmodules`);
-// `git submodule update --init` populates this path. When the submodule has not
-// been initialized (e.g. a no-network checkout) the fixture directory is absent
-// and the file-driven suite tests skip gracefully (see `suiteAvailable`). The
+// wired as a git submodule at `testdata/JSON-Schema-Test-Suite` (see
+// `.gitmodules`), pinned to the commit recorded in the tree; `git submodule
+// update --init` populates this path. When the submodule has not been
+// initialized (e.g. a no-network checkout) the fixture directory is absent and
+// the file-driven suite tests skip gracefully (see `suiteAvailable`). The
 // inline conformance floor at the bottom of this file always runs regardless,
 // so `zig build test-schema` produces executable conformance evidence even
 // without the vendored suite (GAP-0010).
-const suite_path = "tests/JSON-Schema-Test-Suite/tests/draft2020-12/";
+const suite_path = "testdata/JSON-Schema-Test-Suite/tests/draft2020-12/";
 const metaschema_path = "testdata/metaschema/";
 
 // Test result tracking
