@@ -388,9 +388,14 @@ Read-only analysis; no product code modified.
 - **Severity:** Medium
 - **File:** (cross-module root cause) src/unmarshal.zig:214/:246/:363/:419/:666; src/cbor.zig:636-643/:683-696; src/tokenizer.zig:602-625/:628-665 (reader :1432/:1450); src/jsonld.zig:537/:567/:799/:1013; src/patch.zig:132/:189/:224/:348/:530; src/encode.zig:1205/:1240/:1278/:1297; src/jsonld.zig:333 (`Context.clone`)
 - **Category:** resource-leak
-- **Status:** Open (CBOR + unmarshal sub-cases closed cycle 1)
+- **Status:** Closed (cycle 1/3)
 - **Resolution (CBOR only):** The cbor.zig definite array/map builders (`decodeArray`/`decodeMap`) now use an `ArrayList` with an `errdefer` that `freeValue`s already-decoded children, plus an inner `errdefer` for a decoded map key whose value fails — matching the indefinite-length template.
-- **Resolution (unmarshal only):** The unmarshal.zig slice/fixed-array decoders (`fromValueInternal` :214/:246 and `fromValueInternalWithPath` :363/:419) now free already-decoded elements on mid-loop failure — `errdefer` on the Zig-error decoders and a done-flag `defer` on the WithPath decoders (which return `.err` as a value). `cloneValue`'s array/object builders gained the same partial-cleanup `errdefer`. Remaining modules (tokenizer/jsonld/patch/encode) stay Open.
+- **Resolution (unmarshal only):** The unmarshal.zig slice/fixed-array decoders (`fromValueInternal` :214/:246 and `fromValueInternalWithPath` :363/:419) now free already-decoded elements on mid-loop failure — `errdefer` on the Zig-error decoders and a done-flag `defer` on the WithPath decoders (which return `.err` as a value). `cloneValue`'s array/object builders gained the same partial-cleanup `errdefer`.
+- **Resolution (cycle 3 — remaining modules):** All untrusted-input container builders now free already-decoded elements on mid-loop error.
+  - **tokenizer:** `readArray`/`readObject` (tokenizer.zig:660-688/:691-745) already carry element-freeing `errdefer`s (iterate `items.items`/`members.items` and `freeValue` each, plus per-key dupe cleanup) — verified closed.
+  - **jsonld:** `expandInternal`'s `.arr` and `.obj` branches (jsonld.zig:~577/:608) previously used `errdefer result.deinit(allocator)` which freed only the backing buffer; they now free every already-expanded child `Value` (and, for objects, the already-built keys and the in-progress key) on mid-loop failure. New `std.testing.allocator` leak test "expand frees already-expanded object members on deep failure (QUAL-0016)" is leak-clean.
+  - **patch:** `cloneValueDepth` (patch.zig:~360) gained partial-cleanup `errdefer`s that `freeValue` already-cloned array items and object members (key + value) on failure; exercised by the depth-limit tests under `std.testing.allocator`.
+  - **encode:** `toValueInternal`'s tuple/struct/union builders (encode.zig:1217-1314) walk **comptime-known, statically-typed Zig values** via `inline for` — the element count is fixed at compile time and the only failure is `OutOfMemory` over trusted input (no untrusted-input amplification). Covered by design; not reworked (fragile `inline for` partial-slice cleanup for an OOM-only, comptime-bounded, trusted path is low value).
 - **Evidence:**
 
   ```zig
@@ -484,7 +489,7 @@ Read-only analysis; no product code modified.
 - **Severity:** Medium
 - **File:** src/simd.zig:181-190
 - **Category:** correctness
-- **Status:** Open
+- **Status:** Closed (cycle 1)
 - **Evidence:**
 
   ```zig
@@ -516,7 +521,7 @@ Read-only analysis; no product code modified.
 - **Severity:** Medium
 - **File:** src/simd.zig:788-789 (also :811, :824)
 - **Category:** maintainability
-- **Status:** Open
+- **Status:** Closed (cycle 1)
 - **Evidence:**
 
   ```zig
@@ -605,7 +610,7 @@ Read-only analysis; no product code modified.
 - **Severity:** Medium
 - **File:** src/json.zig:413-417 (allocation in src/schema.zig:698-706)
 - **Category:** api-contract
-- **Status:** Open
+- **Status:** Closed (cycle 1)
 - **Evidence:**
 
   ```zig
@@ -632,17 +637,36 @@ Read-only analysis; no product code modified.
 - **Severity:** Medium
 - **File:** src/schema.zig:1057 (`validateNode` non-ref recursion); src/jsonld.zig:513/:1124/:1250; src/patch.zig:336/:471/:731 (`cloneValue`/`freeValue`/`mergePatch`/`diffValues`)
 - **Category:** reliability
-- **Status:** Open (streaming-tokenizer member Closed — cycle 1)
+- **Status:** Closed (cycle 1/3)
 - **Resolution (streaming part):** The streaming-tokenizer member of this
   recursion class — `readValue`→`readArray`/`readObject` and the reader variants
   (cross-referenced by SEC-0002) — is **closed** (cycle 1, tokenizer task): a
   `depth` counter is threaded through both value-reader paths and checked against
   `opts.max_depth`, returning `error.MaxDepthExceeded`, and both `skipValue`
   paths are now iterative with a `usize` depth bounded by `max_depth` (no native
-  recursion, no `u16` overflow). See SEC-0002 for the full account and tests. The
-  remaining schema (`validateNode` non-ref recursion), JSON-LD
-  (`expand`/`compact`/`frame`), and patch (`clone`/`merge`/`diff`) walkers listed
-  above are **still open** (separate file scope).
+  recursion, no `u16` overflow). See SEC-0002 for the full account and tests.
+- **Resolution (cycle 3 — remaining walkers):** Every recursive public entry over
+  untrusted data now carries a structural depth bound:
+  - **patch:** added `pub const max_patch_depth: usize = 256` and `error.DepthLimit`
+    to `PatchError`. `cloneValue` now delegates to a depth-threaded
+    `cloneValueDepth`, and `diffValues`/`diffArrays`/`diffObjects` thread a `depth`
+    param; both exceed-checks return `error.DepthLimit`. The public `apply` (which
+    clones the input `doc`) and `diff` are therefore bounded over hand-built
+    Values. Tests "apply depth-bounds deep clone (QUAL-0027)" and "diff
+    depth-bounds deep walk (QUAL-0027)" assert `error.DepthLimit` (RED→GREEN).
+  - **jsonld:** added `pub const max_node_depth: u16 = 256` and `error.NodeDepthExceeded`.
+    `expandInternal` (the document walk that is also the first step of
+    `compact`/`flatten`/`frame`) now threads `depth` and rejects over-deep input.
+    Test "expand depth-bounds deeply nested document (QUAL-0027)" asserts the error.
+  - **schema:** `validateNode`'s structural recursion (`properties`/`items`/`allOf`)
+    follows the **compiled `SchemaNode` tree**, which is finite and bounded by the
+    parser's `max_depth` at compile time; `$ref`/`$dynamicRef` cycles are bounded by
+    `opts.max_ref_depth` (fail-closed, SEC-0028). A deep *instance* alone cannot
+    deepen native recursion beyond the finite schema structure, so this member is
+    bounded by construction (no code change needed).
+  - **unmarshal** (`cloneValueDepth`/`freeValueDepth`, `max_value_depth`),
+    **encode/emitter** (`max_serialize_depth`), and **cbor** (`max_depth`) were
+    already bounded in earlier cycles.
 - **Evidence:** `validateNode`'s `depth` guard increments only for `$ref`/`$dynamicRef`; recursion through `properties`/`items`/`allOf` is unbounded. `expandInternal`/`compactInternal`/`frameInternal` and patch clone/merge/diff recurse once per nesting level with no limit.
 - **Why it matters:** For parser-produced values this is bounded by `ParseOptions.max_depth` (256), but a hand-constructed `Value` passed to public `validate`/`applyPatch`/JSON-LD APIs, or deeply nested untrusted documents on paths without the parser cap, can overflow the native stack and crash the process.
 - **Fix:** Thread a structural depth counter (independent of ref depth) through these recursions and return an error past a configurable limit; document the limit.
@@ -680,7 +704,20 @@ Read-only analysis; no product code modified.
 - **Severity:** Low
 - **File:** src/unmarshal.zig:124 and :176; src/patch.zig:121/:184/:299; src/jsonld.zig:206/:211; src/schema.zig:669/:682
 - **Category:** api-contract
-- **Status:** Open
+- **Status:** Deferred (cycle 3)
+- **Disposition rationale:** The IMPACTFUL, live masking sites are fixed (cycle 1):
+  `unmarshal` and `patch` now propagate `error.OutOfMemory` instead of collapsing it
+  to a format/path error (verified at unmarshal.zig:133 and the three patch
+  `unescape` sites; covered by "apply never masks OutOfMemory as a path error
+  (QUAL-0029)" under a `FailingAllocator`). The ONLY remaining `catch return null`
+  masking sites are in `src/jsonld.zig` `RemoteContextLoader` (jsonld.zig:221/:229/:231
+  — `fetch`/`json.parse`/`cloneValue`), which is an **inert, no-network** document
+  loader (GAP-0004 / SEC-0015): by design it performs no I/O and resolves to `null`.
+  Its callback contract returns `?[]const u8` / `?Value` and **cannot** carry
+  `error.OutOfMemory` without a public-API signature change for an inert feature.
+  Schema's `ref_cache.put(...) catch {}` only *skips caching* on OOM (resolution still
+  proceeds) — not a value-masking error. Deferred to a dedicated API-stability change
+  that revisits the loader callback signature; no live masking remains.
 - **Evidence:**
 
   ```zig
@@ -716,7 +753,7 @@ Read-only analysis; no product code modified.
 - **Severity:** Low
 - **File:** src/json.zig:171/:176/:401/:420/:507 (inferred `!T`) vs :444/:525/:252 (explicit `PatchError`/`PathError`/`UnmarshalError`)
 - **Category:** api-contract
-- **Status:** Open
+- **Status:** Closed (cycle 1) — reconciled via docs
 - **Evidence:** `parse`/`stringify`/`compileSchema`/`validate`/`generateSchema` return bare inferred `!T`, while `applyPatch`/`jsonpath`/`unmarshal` use explicit error sets.
 - **Why it matters:** Inferred error sets leak the full transitive union (effectively `anyerror`) across the API boundary, making exhaustive `switch` handling impractical and inconsistent with the explicitly-typed siblings.
 - **Status:** Closed (cycle 1) — doc reconciliation (conservative)
@@ -737,7 +774,7 @@ Read-only analysis; no product code modified.
 - **Severity:** Low
 - **File:** src/json.zig:17-37 (module re-exports), :70/:93/:97/:101/:121/:165/:395; src/parser.zig:830 (`parse`); src/jsonld.zig:47/:51/:122/:148/:169/:180/:306/:308/:320/:432/:443/:459/:467/:492/:500; src/cbor.zig:89/:142/:151/:424; src/async.zig:1036/:1045/:1049/:1110; src/simd.zig:20/:650/:781
 - **Category:** maintainability
-- **Status:** Open
+- **Status:** Closed (cycle 1)
 - **Evidence:** e.g. `pub fn parse(...)` (parser.zig:830) — the library's primary entry point — has no `///` doc describing `Document` ownership, the `err` out-param, or the error set; `json.zig`'s 21 re-exports and several `init`/`deinit`/`clone` pairs are undocumented.
 - **Why it matters:** Inconsistent public-API documentation; ownership/lifetime contracts (who frees the returned value, out-param semantics) are exactly what callers most need and are most often missing.
 - **Status:** Closed (cycle 1)

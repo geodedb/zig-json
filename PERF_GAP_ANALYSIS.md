@@ -384,7 +384,19 @@ Reviewed: `src/parser.zig`, `src/tokenizer.zig`, `src/number.zig`, `src/simd.zig
 - **Severity:** P3
 - **File:** src/simd.zig:608-624 (`findFirstZero`/`findFirstNonZero`); src/number.zig:183-191 (`isMultipleOf`)
 - **Category:** algorithmic
-- **Status:** Open
+- **Status:** Deferred (cycle 3)
+- **Disposition rationale:** The allocation concern is already resolved on the hot
+  path. `isMultipleOf`'s common path (number.zig:233-244) is a **u64 fast path** using
+  u128 intermediates and `powMod` — purely arithmetic, **zero allocation** — taken
+  whenever the divisor fits in u64 (the overwhelmingly common schema `multipleOf`
+  case). `std.heap.page_allocator` now appears ONLY in `bigIntMultipleOf`
+  (number.zig:270), the rare `>u64`-divisor big-integer fallback, where every
+  `std.math.big.int.Managed` is paired with a `defer …deinit()` (proper cleanup, no
+  leak). The SIMD "find first" scalarization (`findFirstZero`/`findFirstNonZero`)
+  remains a `@ctz`-style micro-optimization with low real-world value and is not on a
+  measured-dominant path; reworking it risks the SIMD scanners for marginal gain.
+  Deferred: common path is alloc-free, the page_allocator use is a bounded rare
+  fallback with cleanup, and the SIMD micro-opt is low-value. (Hot path unchanged.)
 - **Evidence:**
 
   ```zig

@@ -25,6 +25,14 @@ const json = @import("json.zig");
 /// (SEC-0018). Mirrors the parser's default `max_depth` (256).
 pub const max_context_depth: u16 = 256;
 
+/// Maximum structural nesting depth for the JSON-LD document walk
+/// (`expandInternal`, which is also the first step of `compact`/`flatten`/
+/// `frame`). Bounds native recursion over an untrusted input `Value` so a
+/// deeply-nested document returns `error.NodeDepthExceeded` instead of
+/// overflowing the native stack (QUAL-0027). Mirrors the parser's default
+/// `max_depth` (256).
+pub const max_node_depth: u16 = 256;
+
 /// JSON-LD keywords
 pub const Keywords = struct {
     pub const context = "@context";
@@ -537,7 +545,7 @@ pub const Processor = struct {
 
     /// Expand a JSON-LD document
     pub fn expand(self: *Self, document: json.Value) !json.Value {
-        return self.expandInternal(document, &self.active_context, null);
+        return self.expandInternal(document, &self.active_context, null, 0);
     }
 
     fn expandInternal(
@@ -545,8 +553,12 @@ pub const Processor = struct {
         element: json.Value,
         active_context: *Context,
         active_property: ?[]const u8,
+        depth: u16,
     ) !json.Value {
         _ = active_property;
+
+        // QUAL-0027: bound native recursion over the untrusted input document.
+        if (depth > max_node_depth) return error.NodeDepthExceeded;
 
         switch (element) {
             .null => return .null,
@@ -565,12 +577,20 @@ pub const Processor = struct {
             .arr => |arr| {
                 // Expand each element in the array
                 var result: std.ArrayList(json.Value) = .empty;
-                errdefer result.deinit(self.allocator);
+                // QUAL-0016: free already-expanded elements (owned trees), not
+                // just the backing buffer, if a later element fails mid-loop.
+                errdefer {
+                    for (result.items) |built| freeValue(self.allocator, built);
+                    result.deinit(self.allocator);
+                }
 
                 for (arr) |item| {
-                    const expanded = try self.expandInternal(item, active_context, null);
+                    const expanded = try self.expandInternal(item, active_context, null, depth + 1);
                     if (expanded != .null) {
-                        try result.append(self.allocator, expanded);
+                        result.append(self.allocator, expanded) catch |e| {
+                            freeValue(self.allocator, expanded);
+                            return e;
+                        };
                     }
                 }
 
@@ -595,7 +615,15 @@ pub const Processor = struct {
 
                 // Expand object properties
                 var result: std.ArrayList(json.Member) = .empty;
-                errdefer result.deinit(self.allocator);
+                // QUAL-0016: free already-expanded members (owned keys + value
+                // trees), not just the backing buffer, on mid-loop failure.
+                errdefer {
+                    for (result.items) |built| {
+                        self.allocator.free(built.k);
+                        freeValue(self.allocator, built.v);
+                    }
+                    result.deinit(self.allocator);
+                }
 
                 for (obj) |member| {
                     // Skip @context as it's already processed
@@ -603,15 +631,27 @@ pub const Processor = struct {
 
                     // Expand property name
                     const expanded_key = try self.expandKey(local_context, member.k);
+                    // QUAL-0016: free the just-built key if value expansion fails.
+                    errdefer if (expanded_key) |k| self.allocator.free(k);
 
                     // Expand value
-                    const expanded_value = try self.expandInternal(member.v, local_context, member.k);
+                    const expanded_value = try self.expandInternal(member.v, local_context, member.k, depth + 1);
 
                     if (expanded_key != null and expanded_value != .null) {
-                        try result.append(self.allocator, .{
+                        result.append(self.allocator, .{
                             .k = expanded_key.?,
                             .v = expanded_value,
-                        });
+                        }) catch |e| {
+                            // The key is freed by the errdefer above; free the
+                            // value (not yet owned by `result`) here.
+                            freeValue(self.allocator, expanded_value);
+                            return e;
+                        };
+                    } else {
+                        // Member dropped: free whatever was allocated for it.
+                        // (The key errdefer does not fire on this non-error path.)
+                        if (expanded_key) |k| self.allocator.free(k);
+                        if (expanded_value != .null) freeValue(self.allocator, expanded_value);
                     }
                 }
 
@@ -1855,4 +1895,67 @@ test "RemoteContextLoader createDocumentLoader is an explicit no-op (GAP-0004/SE
     const dl = loader.createDocumentLoader();
     // By design, no implicit network I/O: the bound loader resolves to null.
     try std.testing.expect(dl("https://example.org/ctx.jsonld") == null);
+}
+
+test "expand depth-bounds deeply nested document (QUAL-0027)" {
+    const allocator = std.testing.allocator;
+
+    var processor = Processor.init(allocator, .{});
+    defer processor.deinit();
+
+    // Build a deeply nested array document deeper than max_node_depth.
+    const depth: usize = max_node_depth + 50;
+    var leaf: json.Value = .{ .bool = true };
+    var wrappers = try allocator.alloc([]json.Value, depth);
+    defer {
+        for (wrappers) |w| allocator.free(w);
+        allocator.free(wrappers);
+    }
+    var k: usize = 0;
+    while (k < depth) : (k += 1) {
+        const wrap = try allocator.alloc(json.Value, 1);
+        wrap[0] = leaf;
+        wrappers[k] = wrap;
+        leaf = .{ .arr = wrap };
+    }
+
+    const result = processor.expand(leaf);
+    try std.testing.expectError(error.NodeDepthExceeded, result);
+}
+
+test "expand frees already-expanded object members on deep failure (QUAL-0016)" {
+    const allocator = std.testing.allocator;
+
+    var processor = Processor.init(allocator, .{});
+    defer processor.deinit();
+
+    // Build a deeply-nested array value (deeper than max_node_depth) to force
+    // a mid-walk error, then wrap it as the value of an object that also has a
+    // shallow string member expanded earlier in the loop. The errdefer must
+    // free the already-expanded shallow member + the in-progress key.
+    const depth: usize = max_node_depth + 50;
+    var leaf: json.Value = .{ .bool = true };
+    var wrappers = try allocator.alloc([]json.Value, depth);
+    defer {
+        for (wrappers) |w| allocator.free(w);
+        allocator.free(wrappers);
+    }
+    var k: usize = 0;
+    while (k < depth) : (k += 1) {
+        const wrap = try allocator.alloc(json.Value, 1);
+        wrap[0] = leaf;
+        wrappers[k] = wrap;
+        leaf = .{ .arr = wrap };
+    }
+
+    var members = [_]json.Member{
+        .{ .k = "shallow", .v = .{ .str = "hello" } },
+        .{ .k = "deep", .v = leaf },
+    };
+    const doc: json.Value = .{ .obj = &members };
+
+    const result = processor.expand(doc);
+    try std.testing.expectError(error.NodeDepthExceeded, result);
+    // Leak-clean under std.testing.allocator proves the already-expanded
+    // "shallow" member and the in-progress "deep" key were freed.
 }

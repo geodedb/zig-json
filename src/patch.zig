@@ -42,8 +42,16 @@ pub const PatchError = error{
     InvalidPath,
     PathNotFound,
     TestFailed,
+    DepthLimit,
     OutOfMemory,
 };
+
+/// Maximum structural nesting depth for patch value walks (`cloneValue`,
+/// `diffValues`). A hand-built `Value` deeper than this passed to the public
+/// `apply`/`diff` entry points returns `error.DepthLimit` instead of
+/// overflowing the native stack (QUAL-0027). Matches the parser/CBOR/unmarshal
+/// `max_depth` default (256).
+pub const max_patch_depth: usize = 256;
 
 /// Apply a JSON Patch document to a value
 /// Returns a new modified document (does not modify original)
@@ -346,6 +354,15 @@ fn unescape(allocator: std.mem.Allocator, token: []const u8) ![]u8 {
 
 /// Deep clone a Value
 fn cloneValue(allocator: std.mem.Allocator, value: Value) PatchError!Value {
+    return cloneValueDepth(allocator, value, 0);
+}
+
+/// Depth-bounded clone walker. Returns `error.DepthLimit` past
+/// `max_patch_depth` so a hand-built deeply-nested `Value` cannot overflow the
+/// native stack (QUAL-0027). The partial-cleanup `errdefer`s on the container
+/// builders also free already-cloned children when a deeper level fails.
+fn cloneValueDepth(allocator: std.mem.Allocator, value: Value, depth: usize) PatchError!Value {
+    if (depth > max_patch_depth) return error.DepthLimit;
     switch (value) {
         .null => return .null,
         .bool => |b| return .{ .bool = b },
@@ -358,20 +375,29 @@ fn cloneValue(allocator: std.mem.Allocator, value: Value) PatchError!Value {
         .str => |s| return .{ .str = try allocator.dupe(u8, s) },
         .arr => |arr| {
             var items: std.ArrayList(Value) = .empty;
-            errdefer items.deinit(allocator);
+            errdefer {
+                for (items.items) |built| freeValue(allocator, built);
+                items.deinit(allocator);
+            }
             for (arr) |item| {
-                try items.append(allocator, try cloneValue(allocator, item));
+                try items.append(allocator, try cloneValueDepth(allocator, item, depth + 1));
             }
             return .{ .arr = try items.toOwnedSlice(allocator) };
         },
         .obj => |obj| {
             var members: std.ArrayList(Member) = .empty;
-            errdefer members.deinit(allocator);
+            errdefer {
+                for (members.items) |built| {
+                    allocator.free(built.k);
+                    freeValue(allocator, built.v);
+                }
+                members.deinit(allocator);
+            }
             for (obj) |m| {
-                try members.append(allocator, .{
-                    .k = try allocator.dupe(u8, m.k),
-                    .v = try cloneValue(allocator, m.v),
-                });
+                const k = try allocator.dupe(u8, m.k);
+                errdefer allocator.free(k);
+                const v = try cloneValueDepth(allocator, m.v, depth + 1);
+                try members.append(allocator, .{ .k = k, .v = v });
             }
             return .{ .obj = try members.toOwnedSlice(allocator) };
         },
@@ -461,7 +487,7 @@ pub fn diff(allocator: std.mem.Allocator, from: Value, to: Value) PatchError![]O
         ops.deinit(allocator);
     }
 
-    try diffValues(allocator, &ops, "", from, to);
+    try diffValues(allocator, &ops, "", from, to, 0);
 
     return ops.toOwnedSlice(allocator);
 }
@@ -480,7 +506,9 @@ fn freeOperation(allocator: std.mem.Allocator, op: Operation) void {
     if (op.value) |val| freeValue(allocator, val);
 }
 
-fn diffValues(allocator: std.mem.Allocator, ops: *std.ArrayList(Operation), path: []const u8, from: Value, to: Value) PatchError!void {
+fn diffValues(allocator: std.mem.Allocator, ops: *std.ArrayList(Operation), path: []const u8, from: Value, to: Value, depth: usize) PatchError!void {
+    // QUAL-0027: bound structural recursion over the (untrusted) from/to trees.
+    if (depth > max_patch_depth) return error.DepthLimit;
     // If types differ or both are primitives, check for difference
     if (@intFromEnum(from) != @intFromEnum(to)) {
         try ops.append(allocator, .{
@@ -523,15 +551,15 @@ fn diffValues(allocator: std.mem.Allocator, ops: *std.ArrayList(Operation), path
             }
         },
         .arr => |from_arr| {
-            try diffArrays(allocator, ops, path, from_arr, to.arr);
+            try diffArrays(allocator, ops, path, from_arr, to.arr, depth);
         },
         .obj => |from_obj| {
-            try diffObjects(allocator, ops, path, from_obj, to.obj);
+            try diffObjects(allocator, ops, path, from_obj, to.obj, depth);
         },
     }
 }
 
-fn diffArrays(allocator: std.mem.Allocator, ops: *std.ArrayList(Operation), path: []const u8, from: []Value, to: []Value) PatchError!void {
+fn diffArrays(allocator: std.mem.Allocator, ops: *std.ArrayList(Operation), path: []const u8, from: []Value, to: []Value, depth: usize) PatchError!void {
     // Use a simple algorithm: compute common prefix, then generate ops for differences
     // For optimal patches, a more sophisticated algorithm like LCS could be used
 
@@ -541,7 +569,7 @@ fn diffArrays(allocator: std.mem.Allocator, ops: *std.ArrayList(Operation), path
     for (0..min_len) |i| {
         const elem_path = try buildArrayPath(allocator, path, i);
         defer allocator.free(elem_path);
-        try diffValues(allocator, ops, elem_path, from[i], to[i]);
+        try diffValues(allocator, ops, elem_path, from[i], to[i], depth + 1);
     }
 
     // Handle extra elements in 'to' array - add them
@@ -570,7 +598,7 @@ fn diffArrays(allocator: std.mem.Allocator, ops: *std.ArrayList(Operation), path
     }
 }
 
-fn diffObjects(allocator: std.mem.Allocator, ops: *std.ArrayList(Operation), path: []const u8, from: []Member, to: []Member) PatchError!void {
+fn diffObjects(allocator: std.mem.Allocator, ops: *std.ArrayList(Operation), path: []const u8, from: []Member, to: []Member, depth: usize) PatchError!void {
     // Track which keys in 'to' we've processed
     var processed = std.StringHashMap(bool).init(allocator);
     defer processed.deinit();
@@ -582,7 +610,7 @@ fn diffObjects(allocator: std.mem.Allocator, ops: *std.ArrayList(Operation), pat
             // Key exists in both - diff the values
             const member_path = try buildObjectPath(allocator, path, fm.k);
             defer allocator.free(member_path);
-            try diffValues(allocator, ops, member_path, fm.v, tv.v);
+            try diffValues(allocator, ops, member_path, fm.v, tv.v, depth + 1);
             processed.put(fm.k, true) catch return error.OutOfMemory;
         } else {
             // Key removed
@@ -1313,4 +1341,46 @@ test "diff numerically-equal numbers produces no replace op" {
     defer freeDiffOperations(allocator, ops3);
     try std.testing.expectEqual(@as(usize, 1), ops3.len);
     try std.testing.expectEqual(OpType.replace, ops3[0].op);
+}
+
+// QUAL-0027: structural recursion in cloneValue/diffValues must be depth-bounded
+// so a hand-built deeply-nested Value passed to the public apply/diff entry
+// points returns an error instead of overflowing the native stack.
+fn buildDeepArrayValue(arena: std.mem.Allocator, depth: usize) !Value {
+    var node: Value = .{ .num = .{ .lexeme = "0", .sign = 1, .digits = "0", .exp10 = 0 } };
+    var i: usize = 0;
+    while (i < depth) : (i += 1) {
+        const items = try arena.alloc(Value, 1);
+        items[0] = node;
+        node = .{ .arr = items };
+    }
+    return node;
+}
+
+test "apply depth-bounds deep clone (QUAL-0027)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const deep = try buildDeepArrayValue(arena, max_patch_depth + 50);
+    // No-op patch: apply must clone `deep`, which is depth-bounded.
+    const result = apply(std.testing.allocator, deep, &[_]Operation{});
+    try std.testing.expectError(error.DepthLimit, result);
+
+    // A shallow value clones fine.
+    const shallow = try buildDeepArrayValue(arena, 4);
+    const ok = try apply(std.testing.allocator, shallow, &[_]Operation{});
+    defer freeValue(std.testing.allocator, ok);
+    try std.testing.expect(ok == .arr);
+}
+
+test "diff depth-bounds deep walk (QUAL-0027)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const deep_from = try buildDeepArrayValue(arena, max_patch_depth + 50);
+    const deep_to = try buildDeepArrayValue(arena, max_patch_depth + 50);
+    const result = diff(std.testing.allocator, deep_from, deep_to);
+    try std.testing.expectError(error.DepthLimit, result);
 }
