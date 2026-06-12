@@ -1215,7 +1215,16 @@ appending one `match_end`, :523).
 - **File:** src/emitter.zig:178 (`Encoder.writeValue`, recursive calls :187 array,
   :195 object); public via src/json.zig:232-237 (`StreamingEncoder` / `streamingEncoder`).
 - **Category:** dos (OWASP A04 Insecure Design; CWE-674 Uncontrolled Recursion)
-- **Status:** Open — **net-new (incomplete cycle-1 SEC-0021 remediation)**
+- **Status:** Closed (cycle 2)
+- **Resolution:** Threaded a structural `depth` counter through the streaming
+  `Encoder.writeValue` (src/emitter.zig) via an internal `writeValueDepth`
+  worker (public `writeValue` signature unchanged) and added `DepthLimit` to the
+  encoder's `Error` set. The worker returns `error.DepthLimit` once `depth >
+  max_serialize_depth` (256) before recursing into `.arr`/`.obj`, matching the
+  buffered `emitValue` bound (SEC-0021). Verified by tests
+  `streaming encoder depth-bounds a maliciously deep value (SEC-0026)`
+  (a `max_serialize_depth + 5`-deep array → `error.DepthLimit`, no crash) and
+  `streaming encoder within depth bound still succeeds (SEC-0026)`.
 - **Why net-new:** SEC-0021 (commit `c658e24`) added `max_serialize_depth` (256) +
   `error.DepthLimit` to the buffered `emitValue` (src/emitter.zig:365) and
   `encode.encodeJsonValue` walkers, and the `unmarshal` clone/free walkers — but the
@@ -1293,9 +1302,19 @@ fn parseAtom(self: *Parser) ParseError!Frag {
 - **File:** src/schema.zig:1070 (`validateNode`: `if (depth > ctx.opts.max_ref_depth) return;`)
 - **Category:** correctness / validation-bypass (OWASP A04/A10; CWE-755 Improper
   Handling of Exceptional Conditions)
-- **Status:** Open — pre-existing (present at base `284b139:src/schema.zig:1058`), but
-  it **contradicts the cycle-1 fail-closed `$ref` claim** (QUAL-0009 / `APPSEC_REVIEW.md`
-  §4 "schema `$ref` recursion … bounded"), so it is recorded here as a distinct gap.
+- **Status:** Closed (cycle 2)
+- **Resolution:** Replaced the bare `return;` at the `$ref` depth cap in
+  `validateNode` (src/schema.zig) with a fail-CLOSED `addError(inst_ptr,
+  node.location, "$ref", "max $ref depth exceeded")` followed by `return;`, so a
+  `$ref`/`$dynamicRef` chain truncated at `max_ref_depth` records an error
+  (verdict `ok = false`) exactly like the cycle-1 unresolved-`$ref` branch
+  (QUAL-0009) — instead of silently dropping the deeper constraints. The cycle-1
+  unresolved-`$ref` fail-closed logic was left untouched. Verified by test
+  `$ref depth cap fails closed (SEC-0028)` (a self-referential `allOf`/`$ref`
+  string schema applied to `123` with `max_ref_depth = 8` → `ok == false`).
+- **Pre-existing context:** Present at base `284b139:src/schema.zig:1058`, but
+  it **contradicted the cycle-1 fail-closed `$ref` claim** (QUAL-0009 / `APPSEC_REVIEW.md`
+  §4 "schema `$ref` recursion … bounded"), so it was recorded here as a distinct gap.
 - **Evidence:**
 
 ```zig

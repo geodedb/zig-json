@@ -963,7 +963,16 @@ minor semantic/observability gap. None affect the success path or normal inputs.
 - **Severity:** Low
 - **File:** src/async.zig:1242 (`next` returns `?json.Value`; error recorded in `parser.last_error`)
 - **Category:** api-contract
-- **Status:** Open
+- **Status:** Closed (cycle 2)
+- **Resolution:** Added an additive `last_error: ?ParseError` field to
+  `AsyncIterator` (initialized to `null`) plus a `pub fn lastError(self: *Self)
+  ?ParseError` accessor. The `.err` arm of `next()` now captures the parse error
+  into `last_error` before returning `null`, so a caller can distinguish a clean
+  end-of-stream (`lastError() == null`) from a malformed/truncated stream
+  (`lastError() != null`). `next()`'s signature is unchanged. Verified by test
+  `AsyncIterator lastError distinguishes parse error from EOF (QUAL-0039)`
+  (malformed input → `next() == null` and `lastError() != null`; clean input →
+  value then `next() == null` with `lastError() == null`).
 - **Evidence:** The newly-implemented `next` (QUAL-0023) returns `null` for end-of-stream, "need more data", **and** a malformed-input parse error alike; `AsyncIterator` exposes no public accessor for `parser.last_error`, so a consumer cannot tell "stream finished" from "the stream was malformed and truncated."
 - **Why it matters:** This is not a regression (the prior stub always returned `null`), but the real implementation now silently truncates a malformed stream as if it were a clean EOF — the same data-integrity footgun flagged for the synchronous reader in QUAL-0014, but on the async iterator surface.
 - **Fix:** Add `pub fn lastError(self: *Self) ?ParseError { return self.parser.last_error; }` (or have `next` return `!?json.Value`) and document that `next() == null` may indicate an error the caller must check.

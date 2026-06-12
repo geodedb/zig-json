@@ -1163,6 +1163,10 @@ pub const AsyncIterator = struct {
     pending: std.ArrayList(json.Value),
     /// Read cursor into `pending`.
     pending_pos: usize,
+    /// QUAL-0039: the last parse error that caused `next()` to stop, or null on
+    /// a clean end-of-stream. Lets a caller distinguish "stream finished" from
+    /// "stream was malformed and truncated" (see `lastError`).
+    last_error: ?ParseError,
 
     pub fn init(allocator: std.mem.Allocator, opts: AsyncParseOptions) Self {
         return .{
@@ -1170,6 +1174,7 @@ pub const AsyncIterator = struct {
             .items_yielded = 0,
             .pending = .empty,
             .pending_pos = 0,
+            .last_error = null,
         };
     }
 
@@ -1239,8 +1244,21 @@ pub const AsyncIterator = struct {
             },
             // No (more) complete value available with the input fed so far.
             .need_data, .yielded => return null,
-            .err => return null,
+            // QUAL-0039: a parse error also yields null from next(); record it
+            // so lastError() can distinguish this from a clean end-of-stream.
+            .err => |e| {
+                self.last_error = e;
+                return null;
+            },
         }
+    }
+
+    /// QUAL-0039: the parse error that caused the most recent `next()` to stop,
+    /// or null if the stream ended cleanly. Because `next()` returns `null` for
+    /// both a clean EOF and a malformed/truncated stream, callers that need to
+    /// tell the two apart must check this after `next()` returns `null`.
+    pub fn lastError(self: *Self) ?ParseError {
+        return self.last_error;
     }
 
     /// Move the array's elements into `pending` and free the (now-empty) array
@@ -1658,6 +1676,42 @@ test "AsyncIterator unwraps array elements across chunks (GAP-0003)" {
     iter.freeValue(v3.?);
 
     try std.testing.expect(iter.next() == null);
+}
+
+// QUAL-0039: a parse error and a clean end-of-stream both make next() return
+// null; lastError() must let the caller distinguish them. Malformed input
+// drives next() to null with a non-null lastError(); clean input leaves it null.
+test "AsyncIterator lastError distinguishes parse error from EOF (QUAL-0039)" {
+    const allocator = std.testing.allocator;
+
+    // Malformed input: next() returns null AND lastError() reports the failure.
+    {
+        var iter = AsyncIterator.init(allocator, .{});
+        defer iter.deinit();
+
+        try iter.feed("{ this is not valid json");
+        iter.endInput();
+
+        const v = iter.next();
+        try std.testing.expect(v == null);
+        try std.testing.expect(iter.lastError() != null);
+    }
+
+    // Clean EOF: next() returns null but lastError() stays null.
+    {
+        var iter = AsyncIterator.init(allocator, .{});
+        defer iter.deinit();
+
+        try iter.feed("1");
+        iter.endInput();
+
+        const v1 = iter.next();
+        try std.testing.expect(v1 != null);
+        freeValue(allocator, v1.?);
+
+        try std.testing.expect(iter.next() == null);
+        try std.testing.expect(iter.lastError() == null);
+    }
 }
 
 // QUAL-0025: surrogate-pair escapes decode to the correct UTF-8 code point.

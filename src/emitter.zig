@@ -44,7 +44,10 @@ pub fn Encoder(comptime WriterType: type) type {
         depth: usize,
 
         const Self = @This();
-        const Error = error{WriteFailed} || std.mem.Allocator.Error;
+        // `DepthLimit` (SEC-0026) mirrors the buffered emitValue bound so a
+        // maliciously deep Value returns an error instead of overflowing the
+        // native stack during the streaming walk.
+        const Error = error{ WriteFailed, DepthLimit } || std.mem.Allocator.Error;
 
         const StateKind = enum { object, array };
         const State = struct {
@@ -176,6 +179,16 @@ pub fn Encoder(comptime WriterType: type) type {
 
         /// Write a json.Value
         pub fn writeValue(self: *Self, value: Value) Error!void {
+            return self.writeValueDepth(value, 0);
+        }
+
+        /// Recursive worker for `writeValue` carrying the structural depth.
+        /// SEC-0026: a hand-built or CBOR-decoded `Value` deeper than
+        /// `max_serialize_depth` would overflow the native stack here; bound it
+        /// and return `error.DepthLimit`, matching the buffered `emitValue`
+        /// walker (SEC-0021).
+        fn writeValueDepth(self: *Self, value: Value, depth: usize) Error!void {
+            if (depth > max_serialize_depth) return error.DepthLimit;
             switch (value) {
                 .null => try self.writeNull(),
                 .bool => |b| try self.writeBool(b),
@@ -184,7 +197,7 @@ pub fn Encoder(comptime WriterType: type) type {
                 .arr => |arr| {
                     try self.beginArray();
                     for (arr) |item| {
-                        try self.writeValue(item);
+                        try self.writeValueDepth(item, depth + 1);
                     }
                     try self.endArray();
                 },
@@ -192,7 +205,7 @@ pub fn Encoder(comptime WriterType: type) type {
                     try self.beginObject();
                     for (obj) |m| {
                         try self.writeKey(m.k);
-                        try self.writeValue(m.v);
+                        try self.writeValueDepth(m.v, depth + 1);
                     }
                     try self.endObject();
                 },
@@ -741,6 +754,52 @@ test "stringify within depth bound still succeeds (SEC-0021)" {
     const result = try stringify(std.testing.allocator, node);
     defer std.testing.allocator.free(result);
     try std.testing.expect(result.len == (depth * 2) + 4); // "[" * depth + "true" + "]" * depth
+}
+
+test "streaming encoder depth-bounds a maliciously deep value (SEC-0026)" {
+    // The streaming writeValue walker must enforce the same depth bound as the
+    // buffered emitValue path (SEC-0021); without it a hand-built deep Value
+    // overflows the native stack instead of returning error.DepthLimit.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var node: Value = .null;
+    const depth = max_serialize_depth + 5;
+    for (0..depth) |_| {
+        const arr = try a.alloc(Value, 1);
+        arr[0] = node;
+        node = .{ .arr = arr };
+    }
+
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    var enc = encoder(std.testing.allocator, &aw.writer, .{});
+    defer enc.deinit();
+
+    try std.testing.expectError(error.DepthLimit, enc.writeValue(node));
+}
+
+test "streaming encoder within depth bound still succeeds (SEC-0026)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var node: Value = .{ .bool = true };
+    const depth: usize = 10;
+    for (0..depth) |_| {
+        const arr = try a.alloc(Value, 1);
+        arr[0] = node;
+        node = .{ .arr = arr };
+    }
+
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    var enc = encoder(std.testing.allocator, &aw.writer, .{});
+    defer enc.deinit();
+
+    try enc.writeValue(node);
+    try std.testing.expectEqual((depth * 2) + 4, aw.written().len); // "[" * depth + "true" + "]" * depth
 }
 
 test "stringify of long ascii string is correct (PERF-0005)" {

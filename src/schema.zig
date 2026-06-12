@@ -1067,7 +1067,15 @@ fn navigateSchema(node: *const SchemaNode, segment: []const u8) ?*const SchemaNo
 }
 
 fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, inst_ptr: []const u8, depth: u16) !void {
-    if (depth > ctx.opts.max_ref_depth) return;
+    // SEC-0028: the $ref recursion depth cap must fail CLOSED. A bare `return;`
+    // here silently drops every deeper constraint, letting an over-deep or
+    // self-referential $ref chain validate any instance with zero errors
+    // (validation bypass), contradicting the cycle-1 fail-closed $ref fix
+    // (QUAL-0009). Record an error instead so truncation produces ok = false.
+    if (depth > ctx.opts.max_ref_depth) {
+        try ctx.addError(inst_ptr, node.location, "$ref", "max $ref depth exceeded");
+        return;
+    }
 
     // Boolean schema
     if (node.is_bool_schema) {
@@ -1859,6 +1867,34 @@ test "resolvable $ref still validates" {
         defer freeReport(allocator, result);
         try std.testing.expect(!result.ok);
     }
+}
+
+// SEC-0028: hitting the $ref recursion depth cap must fail CLOSED. A
+// self-referential $ref cycle whose mandatory constraints sit below the cap
+// must not let an invalid instance validate with zero errors once the cycle is
+// truncated. Use a low max_ref_depth so the cap is hit deterministically.
+test "$ref depth cap fails closed (SEC-0028)" {
+    const allocator = std.testing.allocator;
+
+    const schema_json =
+        \\{"$defs":{"a":{"allOf":[{"type":"string"},{"$ref":"#/$defs/a"}]}},"$ref":"#/$defs/a"}
+    ;
+    var err = json.ParseError.init();
+    var schema_doc = try json.parse(allocator, schema_json, .{}, &err);
+    defer schema_doc.deinit();
+
+    var compiled = try compile(allocator, &schema_doc, .{}, null, &err);
+    defer compiled.deinit();
+
+    // A number applied to a string-typed (recursively self-referential) schema
+    // must NOT validate as ok even when the recursion is truncated at the cap.
+    const inst_json = "123";
+    var inst_doc = try json.parse(allocator, inst_json, .{}, &err);
+    defer inst_doc.deinit();
+
+    const result = try validate(allocator, &compiled, inst_doc.root, .{ .max_ref_depth = 8 });
+    defer freeReport(allocator, result);
+    try std.testing.expect(!result.ok);
 }
 
 // QUAL-0010: combinator evaluators must PROPAGATE error.OutOfMemory rather than
