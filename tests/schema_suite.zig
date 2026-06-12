@@ -423,7 +423,7 @@ test "schema suite: summary" {
 // ============================================================
 //
 // The vendored JSON-Schema-Test-Suite above only runs when the
-// `tests/JSON-Schema-Test-Suite` submodule has been initialized. To guarantee
+// `testdata/JSON-Schema-Test-Suite` submodule has been initialized. To guarantee
 // *executable* draft2020-12 conformance evidence under `zig build test-schema`
 // even in a no-network checkout, the tests below validate representative
 // draft2020-12 behaviors directly against the public `json` schema API. They run

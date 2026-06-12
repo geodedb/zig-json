@@ -1350,3 +1350,100 @@ overlaps SEC-0021 / QUAL-0027's systemic-depth gap and is not re-numbered here.)
   closed exactly like the unresolved-`$ref` branch.
 - **Acceptance criteria:** Validating the cyclic-`$ref` schema above against a
   type-violating instance yields `ok = false`.
+
+---
+
+## CYCLE-3 verification — re-review 2026-06-11
+
+Independent adversarial re-review of the cycle-2 fix batch (`git diff 80a6aaa..HEAD --
+src/*.zig`; files: async, cbor, emitter, number, parser, regex_ecma262, schema,
+tokenizer). Threat model unchanged (untrusted input to parser/serializer). Result:
+**CLEAN — all 7 cycle-2 closures verified, no new findings.** Full suite `zig build
+test` passes (exit 0, Zig 0.16.0).
+
+Verification detail:
+
+- **SEC-0022 (reader number lexeme ownership).** VERIFIED. `parseNumberToken`
+  (tokenizer.zig:642) dupes `lexeme` into `owned_lexeme`, a distinct allocation from the
+  `digits` dupe (:645); both freed exactly once in `freeValue` (:524-526). Error paths are
+  ordered with `errdefer` so an OOM between the two dupes neither leaks nor double-frees
+  (the `digits_buf` errdefer + `owned_lexeme` errdefer cover every exit). Both call sites
+  (in-memory :507, reader :1537) route through it, so no `token.bytes`/`number_buffer`
+  alias is retained. Public API pairs `readValue`/`readValueFromReader` with the matching
+  `json.freeValue` (json.zig:336). No remaining alias to `number_buffer`.
+
+- **SEC-0023 (isMultipleOf panic-safe + CBOR float normalization).** VERIFIED.
+  `isMultipleOf` short-circuits to `false` when either operand's `.digits` is not
+  decimal-only (`isDecimalDigits`, number.zig:489) *before* any `(c-'0')` loop, so NaN /
+  Infinity / `.`/`e` mantissas (CBOR floats and the parser's `Infinity` literal) can no
+  longer underflow. `sliceAliases` (cbor.zig:201) pointer-range containment is sound:
+  integers / NaN / +Inf alias `digits==lexeme`, -Inf aliases `lexeme[1..]` (inner fully
+  within outer → not freed separately); finite floats get a distinct `parseNumber` digits
+  buffer (parseNumber returns `.lexeme = lexeme`, fresh `.digits`) → freed once. The
+  `errdefer free(lexeme)` does not fire on the success/fallback return, so no double-free
+  and no leak. Containment is `@intFromPtr` arithmetic, allocator-independent (arena `free`
+  is a harmless no-op; non-overlap of distinct allocations guarantees no
+  misclassification; the adjacent `inner_start==outer_end` case is excluded by the
+  `inner_end<=outer_end` bound).
+
+- **SEC-0024 (widened token counters).** VERIFIED. `Token.line/col/offset` and both
+  tokenizers' `line/col` are now `u64`; reader `@intCast(self.total_read)`
+  (tokenizer.zig:1137) is identity-widening on 64-bit `usize`, no truncation/panic.
+  Per-byte `line/col += 1` are u64. (32-bit `usize` wraps at 4 GiB inherently — outside
+  the 64-bit threat model, not worsened by this change.)
+
+- **SEC-0025 (regex total-instruction cap).** VERIFIED. `max_program_insts = 100_000` is
+  enforced *inside* `Frag.concat` (regex_ecma262.zig:765) after every merge, plus a final
+  guard in `compilePattern` (:583). Every fragment merge — `applyBounded`'s `min` and
+  `optional` clone loops, `applyStar/Plus/Optional`, `parseConcat`, `parseAlternation` —
+  funnels through `concat`, so nested-quantifier multiplication
+  (`((a{1000}){1000}){1000}`) is rejected at the second nesting level with peak transient
+  allocation ≈ 2× the cap. No alternative construct bypasses `concat`. `Frag.len()` is now
+  a checked `std.math.cast(u32,..) orelse error.InvalidPattern` (:67), removing the bare
+  `@intCast` panic.
+
+- **SEC-0026 (streaming encoder depth bound).** VERIFIED. `writeValue` delegates to
+  `writeValueDepth` (emitter.zig:190), which checks `depth > max_serialize_depth` before
+  every `.arr`/`.obj` recursion. The buffered `emitValue` (:375) and size-estimator (:356)
+  are likewise bounded. No unbounded public recursion entry remains in the emitter.
+
+- **SEC-0027 (regex parser depth bound).** VERIFIED. `parseAtom` increments `self.depth`
+  and rejects at `max_parse_depth = 256` *before* recursing into `parseAlternation` for
+  every `(` (regex_ecma262.zig:433-435). That is the sole recursive entry of the
+  recursive-descent compiler (alternation→concat→quantified→atom→alternation), so deep
+  `(((…)))` returns `error.InvalidPattern` without stack overflow.
+
+- **SEC-0028 (schema $ref fail-closed).** VERIFIED. The depth-cap branch
+  (schema.zig:1075) now calls `addError(... "max $ref depth exceeded")` before returning,
+  so a truncated `$ref` chain produces `ok = false`.`try` propagates OOM rather than
+  swallowing it.
+
+New cycle-2 code specifically audited for introduced defects — none found:
+
+- Tokenizer lexeme-ownership change: no double-free/leak on any error path (above).
+- CBOR `floatToNormalizedValue` + `sliceAliases`: sound across page/GPA/arena/FBA
+  allocators (above).
+- Regex on-stack `FixedBufferAllocator` scratch (16 KiB) + page_allocator fallback: the
+  work-list reservations (`work ≤ 2n+2`, `current/next ≤ n+1`, `in_* = n`) are provable
+  upper bounds — the epsilon-closure DFS pushes ≤ 2 successors per *marked* instruction
+  (dedup via `in_list`), so total pushes ≤ 1+2n ≤ reservation and the lists never
+  reallocate; all `pc` indices are bounds-checked (`cur_pc >= instructions.len → continue`)
+  → no OOB. Fallback selection (`scratchBytes(n) <= 16 KiB`) and `scratchBytes` arithmetic
+  cannot overflow (n ≤ max_program_insts). A capacity-exceed on the FBA would surface as a
+  clean `error.OutOfMemory` (→ schema `catch false`), never an OOB — but the bound proof
+  shows it cannot be exceeded.
+- Parser JSON5 `-Infinity`/`+Infinity` (parser.zig:621): gated entirely on `opts.json5`
+  (strict mode skips it; test confirms strict rejects `-Infinity`/`Infinity`/`NaN`);
+  bounds-checked 8-byte compare; `-` followed by non-`Infinity` falls through to normal
+  number parsing; `digits = "Infinity"` static literal is consistent with the pre-existing
+  `parseJson5Literal` path and safe under the arena allocator (no per-slice free) and under
+  `isMultipleOf` (SEC-0023 guard rejects it). PERF-0011 ASCII string fast-skip
+  (parser.zig:548) only fast-paths `c < 0x80`; `c >= 0x80` still hits full UTF-8
+  validation — behavior-preserving, no UTF-8 bypass.
+- `async.zig` QUAL-0039 `lastError()`: stores a `ParseError` *value*; its `message` is
+  `@errorName(err)`, a static read-only string, so the stored copy can never dangle.
+- No new reachable `@intCast`/`@truncate`/`unreachable`/`catch unreachable` in production
+  paths of the changed lines (the only `@bitCast` additions are test CBOR vectors; the one
+  `@intCast` replaced by a checked cast is a hardening).
+
+No findings reopened. Next available ID remains **SEC-0029** (unused).

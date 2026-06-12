@@ -44,7 +44,10 @@ fn floatToNormalizedValue(allocator: std.mem.Allocator, f64_val: f64) !json.Valu
     var buf: [32]u8 = undefined;
     const formatted = std.fmt.bufPrint(&buf, "{d}", .{f64_val}) catch return error.InvalidFloat;
     const lexeme = try allocator.dupe(u8, formatted);
-    errdefer allocator.free(lexeme);
+    // QUAL-0041: `normalizedFloatNumber` is infallible — it always takes ownership
+    // of `lexeme` (either via `parseNumber`'s `.lexeme = lexeme` or via the fallback
+    // `Value`). No `errdefer allocator.free(lexeme)` is needed: there is no error
+    // path between this allocation and the value that owns `lexeme`.
     return normalizedFloatNumber(allocator, lexeme);
 }
 
@@ -56,7 +59,12 @@ fn floatToNormalizedValue(allocator: std.mem.Allocator, f64_val: f64) !json.Valu
 /// human-readable `lexeme` is preserved for display and CBOR re-encoding; the
 /// distinct `digits` allocation is reclaimed by `freeValue` (which frees both
 /// the lexeme and any non-aliased digits buffer).
-fn normalizedFloatNumber(allocator: std.mem.Allocator, lexeme: []const u8) !json.Value {
+///
+/// QUAL-0041: This helper is infallible. Its only error source — `parseNumber` —
+/// is fully caught into the raw-lexeme fallback below, so no error can escape and
+/// the return type is a plain `json.Value` (not an error union). The function
+/// always takes ownership of `lexeme`.
+fn normalizedFloatNumber(allocator: std.mem.Allocator, lexeme: []const u8) json.Value {
     const n = number_mod.parseNumber(lexeme, allocator) catch {
         // Defensive: if normalization fails for any reason, fall back to the
         // raw lexeme. isMultipleOf stays panic-safe regardless because it

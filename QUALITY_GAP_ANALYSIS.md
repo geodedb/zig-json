@@ -1020,3 +1020,141 @@ minor semantic/observability gap. None affect the success path or normal inputs.
 - **cbor.zig** `length > self.data.len - self.pos`: `readArgument` runs first and `readByte` guards `pos >= data.len`, so `data.len - pos` never underflows; the `@intCast(length)` to `ensureTotalCapacityPrecise` runs only after the bound check.
 - **jsonld.zig** `processContextDepth` `.arr` branch: the inner errdefer frees `current` only when `current != result`, and the success path frees `result` (≠ `current`) once; `acc`/`result` are always distinct objects, so no double-free across the inner/outer errdefers.
 - **schema.zig** `addError`: each duped field has its own immediately-following `errdefer`, freed in reverse order on a later-field OOM; on append-success no errdefer fires. Both `$ref` and `$dynamicRef` record the unresolved-ref error; no `catch {}`/`catch continue` survives in the `if`/`not`/`anyOf`/`oneOf`/`contains` evaluators (only the benign best-effort cache `put` catches remain).
+
+---
+
+## Cycle-3 re-review (2026-06-11)
+
+**Scope:** Verified the Cycle-2 closures (QUAL-0035..0040) hold and hunted for NEW
+quality defects introduced by the Cycle-2 diff (`git diff 80a6aaa..HEAD -- 'src/*.zig'`:
+async, cbor, emitter, number, parser, regex_ecma262, schema, tokenizer).
+
+**Gate:** `zig build fmt-check` exit 0; `zig build` exit 0; `zig build test` exit 0.
+
+**Closures verified (6/6):**
+
+- **QUAL-0035** (regex `parseAlternation` errdefer leak) — VERIFIED. `errdefer
+  acc.deinit` (regex_ecma262.zig:230) and `errdefer branch.deinit` (:238) added after
+  each moved-out fragment; `Frag.concat` (:140-165) now nulls each transferred `ranges`
+  as ownership moves and `errdefer`s reclamation of `other`, so a mid-merge OOM neither
+  leaks nor double-frees. Backed by the `FailingAllocator`-driven "alternation compile is
+  leak-clean under OOM (QUAL-0035)" test. The `max_program_insts` overflow `return` at the
+  tail of `concat` fires the same errdefer on already-zeroed `other` (safe no-op).
+- **QUAL-0036** (stale `runNFA` doc) — VERIFIED. `grep -n runNFA src/regex_ecma262.zig`
+  returns nothing; comment at :75 now reads `executeMatch`.
+- **QUAL-0037** (duplicated `skipValue` doc) — VERIFIED. The two stale lines are gone;
+  `skipValue` carries a single coherent SEC-0002/QUAL-0038 paragraph (tokenizer.zig:179-186).
+- **QUAL-0038** (skip vs read depth off-by-one) — VERIFIED. Both `skipValue` impls
+  (tokenizer.zig:189-204 and :1192-1208) now use `depth` counting containers entered,
+  checked `>= max_depth` before descending — identical to `readArray`/`readObject`. The
+  "skipValue and readValue agree on the depth boundary (QUAL-0038)" test sweeps depths
+  `1..max_depth+3` and asserts identical accept/reject verdicts.
+- **QUAL-0039** (async parse-error vs EOF) — VERIFIED. `last_error: ?ParseError` field
+  added (async.zig:1166), captured in the `.err` arm of `next()` (:1248), exposed via
+  `lastError()` (:1262); `next()` signature unchanged. Backed by the
+  "lastError distinguishes parse error from EOF (QUAL-0039)" test.
+- **QUAL-0040** (`Frag.len()` unchecked `@intCast`) — VERIFIED. `len()` now returns
+  `ParseError!u32` via `std.math.cast(... ) orelse error.InvalidPattern`
+  (regex_ecma262.zig:115-117); all 6 call sites updated to `try`. No panic path remains.
+
+**No findings reopened.**
+
+**Cycle-2 changed code judged safe (to bound false positives):**
+
+- **cbor.zig `sliceAliases`** (pointer-range containment for the `digits`-vs-`lexeme`
+  free decision): correct for every current producer. `parseNumber` always `dupe`s a
+  fresh, distinct `digits` (number.zig:116) → not contained → freed separately. Integer/
+  NaN/Infinity set `digits = lexeme` or `lexeme[1..]` → fully contained → not freed. Two
+  live allocations can never overlap, so the documented "adjacent allocation" false
+  positive is unreachable; the `len == 0` guards make empty slices no-ops. Maintainable,
+  not a latent bug.
+- **tokenizer.zig `parseNumberToken`** `owned_lexeme` dupe (:642): `errdefer
+  allocator.free(owned_lexeme)` (:643) covers the subsequent `digits` dupe failure;
+  `digits_buf` has its own earlier errdefer; success path deinits `digits_buf` once.
+  No leak / no double-free on any path. `freeValue` frees the two distinct allocations
+  exactly once each (:545-548).
+- **SEC-0024 offset/line/col `@intCast`**: `offset`/`line`/`col` widened `u32`→`u64`;
+  every `@intCast(start_pos)` / `@intCast(self.total_read)` is now `usize`→`u64`, a no-op
+  widening on 32- and 64-bit, so it can no longer truncate/panic.
+- **parser.zig GAP-0009 signed-Infinity** (`digits = "Infinity"` literal, :633): parser
+  is arena-backed (`arena.deinit()` reclaims the tree); literal `digits` are never
+  individually freed, matching the pre-existing unsigned `Infinity`/`NaN` literals
+  (:234/:242). No free-of-literal risk.
+- **emitter.zig SEC-0026** `writeValueDepth`: additive `DepthLimit` error variant, depth
+  bound mirrors the buffered `emitValue` walker; all recursion sites pass `depth + 1`.
+- **No new `catch {}` / `catch unreachable` / `catch continue` and no new reachable
+  `@intCast`/`@truncate`/`unreachable`/`@panic`** in any Cycle-2 added line (the only
+  `@intCast` tokens in `+` lines are inside doc comments describing the *removed* casts).
+
+**New findings:** one, Low severity.
+
+| ID | Sev | File | Category | Title |
+|----|-----|------|----------|-------|
+| QUAL-0041 | Low | cbor.zig:47,59 | maintainability | `normalizedFloatNumber` declares a fallible (`!`) return it can never produce; `floatToNormalizedValue`'s `errdefer` on `lexeme` is unreachable dead cleanup — **Closed (cycle 3)** |
+
+## QUAL-0041: `normalizedFloatNumber` has an overstated error signature and a dead `errdefer`
+
+- **Severity:** Low
+- **File:** src/cbor.zig:59 (signature), :60-70 (body), :47 (caller's dead errdefer)
+- **Category:** maintainability
+- **Status:** Closed (cycle 3)
+- **Resolution (cycle 3):** Took option (a) — made `normalizedFloatNumber`
+  infallible. Its only error source (`number_mod.parseNumber`) is fully caught into
+  the raw-lexeme fallback, so no error can escape; the signature is now
+  `fn normalizedFloatNumber(...) json.Value` (no `!`), and the caller
+  `floatToNormalizedValue` drops the `try` and the dead
+  `errdefer allocator.free(lexeme)` at `cbor.zig:47`. `floatToNormalizedValue` keeps
+  its `!json.Value` because it has real error sources (`allocator.dupe`,
+  `bufPrint ... catch return error.InvalidFloat`) above the call. The fallback path
+  always takes ownership of `lexeme`, so removing the `errdefer` introduces no leak
+  or double-free. Float decode behavior and the `sliceAliases` free model are
+  unchanged. Verified by the pre-existing `std.testing.allocator` decode+free tests
+  ("decode single-precision float" cbor.zig:1957, "decode half-precision float"
+  cbor.zig:1946, "QUAL-0001: CBOR NaN/Infinity decode then free" cbor.zig:2050) which
+  stay green, plus the full gate (`zig build test`/`test-all` pass).
+- **Evidence:**
+
+  ```zig
+  // floatToNormalizedValue (caller):
+  const lexeme = try allocator.dupe(u8, formatted);
+  errdefer allocator.free(lexeme);          // :47 — only fires if the callee errors
+  return normalizedFloatNumber(allocator, lexeme);
+
+  // normalizedFloatNumber:
+  fn normalizedFloatNumber(allocator: std.mem.Allocator, lexeme: []const u8) !json.Value {
+      const n = number_mod.parseNumber(lexeme, allocator) catch {
+          return .{ .num = .{ .lexeme = lexeme, ... } };   // fallback — no error escapes
+      };
+      return .{ .num = n };
+  }
+  ```
+
+  `normalizedFloatNumber` has exactly one error source — `parseNumber` — and it is fully
+  caught and converted to a fallback `Value`. No `try` propagates and no `return error`
+  exists, so the function can never return an error despite its `!json.Value` type.
+- **Why it matters:** Two coupled smells. (1) The `!` on `normalizedFloatNumber` is a
+  phantom error union: a maintainer reading the signature will assume a failure path that
+  does not exist, and any future edit that *adds* a real error here would silently change
+  the contract that callers (and the dead `errdefer`) appear to already handle. (2) The
+  `errdefer allocator.free(lexeme)` at :47 is therefore unreachable cleanup — it can only
+  fire if `normalizedFloatNumber` errors, which it cannot. It is harmless today (no leak,
+  no double-free: on the fallback path the returned `Value` owns `lexeme` and `freeValue`
+  reclaims it once) but it misrepresents the ownership/error contract and is exactly the
+  kind of "defensive but dead" code that masks a real leak if the function later becomes
+  fallible without the caller being re-checked.
+- **Root cause:** `normalizedFloatNumber` was extracted (SEC-0023) as the shared
+  finite-float producer but kept a fallible signature even though its only failure mode is
+  swallowed internally; the caller's pre-existing `errdefer` was left in place after the
+  extraction.
+- **Fix (minimal churn):** Either (a) make `normalizedFloatNumber` infallible —
+  `fn normalizedFloatNumber(...) json.Value` — and drop the now-meaningless `try`/`!` and
+  the `errdefer allocator.free(lexeme)` at :47 (the fallback already takes ownership of
+  `lexeme`); or (b) if a real error path is intended, make the fallback `return
+  error.InvalidFloat` (not a silent fallback) so the `errdefer` becomes live and the
+  contract is honest. Option (a) matches current behavior with the least churn.
+- **How to verify:** `zig build test` stays green (behavior is unchanged); the signature
+  no longer advertises an error the body cannot produce, and there is no `errdefer`
+  guarding an unreachable failure.
+- **Acceptance criteria:** `normalizedFloatNumber`'s return type reflects its actual
+  fallibility (infallible, or with a real propagating error), and no `errdefer` remains
+  that can only fire on an impossible error from it.

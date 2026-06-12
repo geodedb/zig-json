@@ -24,6 +24,9 @@ Reviewed: `src/parser.zig`, `src/tokenizer.zig`, `src/number.zig`, `src/simd.zig
 | PERF-0009 | P3 | memory | json.zig:87 | `Value`/`Number` (~48 B) copied by value through every array/object element |
 | PERF-0010 | P2 | allocation | regex_ecma262.zig:538,605,638 | NFA match() allocates 5 page_allocator scratch buffers per call; anchored patterns re-seed a dead thread every byte |
 | PERF-0011 | P3 | algorithmic | parser.zig:444,457,94 | SIMD fast paths re-scan the same span scalar (validate / line-col), making string + whitespace skips multi-pass |
+| PERF-0012 | P3 | allocation/algorithmic | cbor.zig:48,60 / number.zig:77 | CBOR finite-float decode now routes every float through `number.parseNumber` — adds a redundant parse pass + 2 extra allocations per float vs. the prior single dupe |
+| PERF-0013 | P3 | allocation | tokenizer.zig:614,642,645 | Reader/streaming number decode does 3 allocations per number (throwaway `digits_buf` ArrayList + `lexeme` dupe + `digits` dupe); int case could share one buffer |
+| PERF-0014 | P4 | algorithmic | number.zig:219 | `isMultipleOf` adds an O(n) `isDecimalDigits` re-scan of both mantissas on every schema `multipleOf` check |
 
 ---
 
@@ -630,6 +633,225 @@ Reviewed: `src/parser.zig`, `src/tokenizer.zig`, `src/number.zig`, `src/simd.zig
   the extra pass is a *net* slowdown — it is only clearly negative on short strings;
   on long strings the dupe-vs-reallocs win likely dominates. Needs the micro-bench to
   confirm sign and magnitude.
+
+---
+
+## PERF-0012: CBOR finite-float decode now re-parses through `number.parseNumber` (extra pass + 2 allocations per float)
+
+- **Severity:** P3
+- **File:** src/cbor.zig:48 (`floatToNormalizedValue` → `normalizedFloatNumber`),
+  :60 (`number_mod.parseNumber(lexeme, allocator)`); src/number.zig:77-117
+  (intermediate `digits_buf` ArrayList + final dupe)
+- **Category:** allocation / algorithmic
+- **Status:** Deferred (cycle 3)
+- **Resolution (cycle 3 — Deferred with rationale):** No code change. These extra
+  allocations are the deliberate, correctness-preserving cost of the SEC-0023 (CBOR
+  float normalization) safety fix: routing every finite float through
+  `number.parseNumber` is what guarantees `.digits` is decimal-only so downstream
+  numeric keywords (notably schema `multipleOf` → `number.isMultipleOf`) never
+  underflow on a `.`/`e`/`N`/`I` byte. Reducing it requires eliminating the
+  intermediate normalization buffer (tracked under the already-deferred PERF-0004)
+  or re-aliasing the lexeme/digits (the SEC-0022 use-after-free hazard class). The
+  cost is ≤2 small allocations per float and is only material for float-dense
+  workloads — an acceptable trade for memory safety and `multipleOf` correctness.
+  Not Closed (no code change); revisit alongside PERF-0004.
+- **Context — why the change landed:** SEC-0023 routed all CBOR floats through a
+  shared `floatToNormalizedValue` so `.digits` is decimal-only (NaN/Inf/`.`/`e`
+  no longer reach `isMultipleOf`'s `(c - '0')` loop). That correctness fix is
+  sound and necessary; the cost below is the *perf side effect* of how it was
+  implemented (a full re-parse), not an argument to revert it.
+- **Evidence:**
+
+  ```zig
+  // cbor.zig:33-48  floatToNormalizedValue (finite path)
+  var buf: [32]u8 = undefined;
+  const formatted = std.fmt.bufPrint(&buf, "{d}", .{f64_val}) catch ...;
+  const lexeme = try allocator.dupe(u8, formatted);     // alloc #1 (kept)
+  return normalizedFloatNumber(allocator, lexeme);
+  // cbor.zig:60
+  const n = number_mod.parseNumber(lexeme, allocator) catch { ... };
+  ```
+
+  `number.parseNumber` (number.zig:77-117) then **re-scans** the freshly
+  formatted decimal it was just handed, builds a `digits_buf` ArrayList one
+  `append` per digit (alloc #2, grows by doubling), and `dupe`s the normalized
+  mantissa into a final `digits` slice (alloc #3). The pre-cycle-2 code did a
+  single `dupe` and aliased `digits` into `lexeme` (1 alloc, 0 extra passes).
+- **Cost:** Per **finite** CBOR float (half/single/double, in-memory
+  `Decoder.floatToValue` at cbor.zig:882 and `StreamingDecoder` at
+  cbor.zig:1531/1536/1541): one `bufPrint` + **3 allocations** + one redundant
+  parse pass over the formatted string, vs. `bufPrint` + **1 allocation** + 0
+  parse before. `floatToValue` is called per array/map element
+  (cbor.zig:713/736 `decodeValue` → `floatToValue`), so a float-dense CBOR
+  payload (sensor telemetry, ML tensors, time-series) pays this per element —
+  the dominant per-float cost for small floats is now the two added allocations
+  and the second scan, not the IEEE decode. NaN/Infinity are unaffected (they
+  short-circuit before `parseNumber`).
+- **Root cause:** Normalization was bolted on by re-parsing the already-parsed
+  decimal rather than computing the decimal-only mantissa + `exp10` inline from
+  the `bufPrint` output. `bufPrint("{d}")` already emits a clean
+  `[-]int[.frac][e±exp]` form whose mantissa bounds are trivially scannable in
+  place — no ArrayList and no second `dupe` are needed.
+- **Optimization:** Inline the digit-only normalization in
+  `normalizedFloatNumber` over the `formatted` buffer (locate int/frac/exp
+  spans, fold scale into `exp10`, strip leading/trailing zeros by index) and do
+  a **single** `dupe` of the contiguous mantissa — or, for the common
+  no-fraction-no-exponent case (e.g. `4`, `100`), alias `digits` into the
+  `lexeme` allocation exactly as integers/NaN/Inf already do (the
+  `sliceAliases` check at cbor.zig:110 and the `n.lexeme.ptr != n.digits.ptr`
+  guards at encode.zig:33,1962 already support a shared allocation). That drops
+  the per-float cost back to ~1 alloc + 0 redundant passes while keeping the
+  decimal-only `.digits` guarantee SEC-0023 needs.
+- **How to verify:** Micro-bench `decode` of a CBOR array of 100k doubles under a
+  counting allocator; expect allocations/float to drop from 3 to ~1 and a
+  throughput gain. Add a no-fraction case (`4.0`) and assert
+  `n.lexeme.ptr == n.digits.ptr` once aliasing is restored. SEC-0023 tests
+  (cbor.zig:2120-2195) and `isMultipleOf` decimal-only guarantee stay green.
+- **Confidence:** `confidence::confirmed` for the extra pass + 2 added
+  allocations (read directly at cbor.zig:48,60 and number.zig:77-117; the
+  pre-cycle-2 single-dupe shape is in the same diff hunk).
+  `confidence::suspected` for the net magnitude (needs the counting-allocator
+  micro-bench to size the win and confirm float-dense CBOR is a real workload).
+
+---
+
+## PERF-0013: Reader/streaming number decode does 3 allocations per number (throwaway `digits_buf` + lexeme dupe + digits dupe)
+
+- **Severity:** P3
+- **File:** src/tokenizer.zig:614 (`digits_buf` ArrayList), :642 (`owned_lexeme`
+  dupe, SEC-0022), :645 (`digits` dupe); callers `readValueDepth`
+  (tokenizer.zig:507) and `readValueFromReaderDepth` (tokenizer.zig:1537)
+- **Category:** allocation
+- **Status:** Deferred (cycle 3)
+- **Resolution (cycle 3 — Deferred with rationale):** No code change. The per-number
+  `lexeme` dupe is the deliberate, correctness-preserving cost of the SEC-0022
+  (reader number use-after-free) fix: on the reader path `token.bytes` aliased
+  `number_buffer`, which the next number's `clearRetainingCapacity()` overwrote and
+  `deinit` freed — owning the lexeme is what removes that hazard. Collapsing the
+  three allocations (throwaway `digits_buf` + lexeme dupe + digits dupe) back into a
+  shared buffer would re-introduce the SEC-0022 aliasing hazard class, and the
+  intermediate-buffer elimination is already tracked under the deferred PERF-0004.
+  The cost is a bounded handful of small allocations per number, only material for
+  number-dense workloads — an acceptable trade for memory safety. Not Closed (no
+  code change); revisit alongside PERF-0004.
+- **Context — why the lexeme dupe landed:** SEC-0022 fixed a real
+  use-after-free: on the reader path `token.bytes` aliased `number_buffer`,
+  which `clearRetainingCapacity()` on the next number overwrote and `deinit`
+  freed. Duping `lexeme` into owned memory is **necessary and correct** for the
+  reader path. The finding here is that the implementation now performs **three**
+  allocations per number where one or two would suffice — it is not an argument
+  to remove the dupe.
+- **Evidence:**
+
+  ```zig
+  // tokenizer.zig:614  throwaway intermediate, built one append per digit
+  var digits_buf: std.ArrayList(u8) = .empty;          // alloc #1 (freed at :646)
+  digits_buf.appendSlice(allocator, lexeme[start..int_end]) ...;
+  if (frac_len > 0) digits_buf.appendSlice(allocator, lexeme[frac_start..frac_end]) ...;
+  ...
+  // tokenizer.zig:642  SEC-0022 lexeme dupe (kept)
+  const owned_lexeme = allocator.dupe(u8, lexeme) ...;  // alloc #2 (kept)
+  // tokenizer.zig:645  normalized mantissa dupe (kept)
+  const digits = allocator.dupe(u8, normalized) ...;    // alloc #3 (kept)
+  ```
+
+- **Cost:** Per number on the tokenizer `readValue` path **and** the reader
+  `readValueFromReader` path: **3 allocations** (`digits_buf` ArrayList that is
+  immediately freed, plus the two retained `owned_lexeme` and `digits` dupes),
+  plus per-digit `appendSlice` growth on `digits_buf`. This is the same
+  intermediate-ArrayList shape PERF-0004 flagged for `number.parseNumber` and
+  left as a deferred residual; the SEC-0022 dupe added a *third* allocation on
+  top. On number-dense documents parsed through the tokenizer/reader entry
+  points (NDJSON streams, telemetry over a reader) this allocation churn
+  dominates the numeric decode.
+- **Root cause:** Two separate issues compounded. (1) `digits_buf` is a
+  throwaway ArrayList used only to compute `normalized = digits_buf.items[lz..end]`
+  — but for any number **without** an interior structure change (i.e. whenever
+  the integer and fraction digits are already contiguous in `lexeme` with the
+  decimal point in between, which after stripping is most reals, and for *all*
+  pure integers the mantissa is a single contiguous run of `lexeme`), the
+  normalized mantissa is a **sub-slice of `lexeme`** and needs no separate
+  buffer. (2) `owned_lexeme` and `digits` are always two distinct allocations,
+  even when `digits` is a sub-run of the lexeme bytes.
+- **Optimization:** (1) Compute the normalized-mantissa bounds by index over
+  `lexeme` directly (mirroring the PERF-0004 close in `number.parseNumber`),
+  eliminating `digits_buf` for the contiguous case — fall back to a buffer only
+  when integer and fraction must be concatenated across the removed `.`.
+  (2) After duping `owned_lexeme`, point `digits` at the corresponding sub-slice
+  of `owned_lexeme` (`owned_lexeme[mantissa_lo..mantissa_hi]`) instead of a
+  second `dupe`, and let `freeValue` use the existing `n.lexeme.ptr != n.digits.ptr`
+  aliasing guard (encode.zig already does this; tokenizer `freeValue` at
+  tokenizer.zig:137 frees both unconditionally and would need the same alias
+  check). That drops the common integer case from 3 allocations to 1.
+- **How to verify:** Counting-allocator micro-bench of `readValue` /
+  `readValueFromReader` over an array of 10k integers and 10k reals; expect
+  allocations/number to drop from 3 → 1 (integers) / → 2 (reals needing
+  concatenation). SEC-0022 ownership tests (tokenizer.zig:1834-1870) and the
+  number normalization tests stay green; the `freeValue` alias guard must be
+  added in lockstep to avoid a double-free.
+- **Confidence:** `confidence::confirmed` for the 3-allocation count and that
+  `digits_buf` is a throwaway (read at tokenizer.zig:614-646). `confidence::suspected`
+  that the int case can always alias `lexeme` (needs to confirm the sign-strip
+  and normalization never reorder bytes — for integers `start` only skips a
+  leading `-` and leading zeros, both of which are sub-slice operations, so the
+  alias is sound; the micro-bench sizes the win).
+
+---
+
+## PERF-0014: `isMultipleOf` adds an O(n) decimal-digit re-scan of both mantissas per call
+
+- **Severity:** P4
+- **File:** src/number.zig:219 (`isDecimalDigits(n.digits)` / `isDecimalDigits(div.digits)`),
+  :13-18 (`isDecimalDigits`)
+- **Category:** algorithmic
+- **Status:** Deferred (cycle 3)
+- **Resolution (cycle 3 — Deferred with rationale):** No code change. The O(n)
+  `isDecimalDigits` re-scan is the deliberate, correctness-preserving cost of the
+  SEC-0023 guard: it ensures a non-decimal mantissa (NaN/Infinity/`3.14`) short-
+  circuits `isMultipleOf` to `false` instead of underflowing `(c - '0')`. Removing
+  it safely requires the CBOR producers to never emit a non-decimal-only `.digits`
+  in the first place — which is exactly the intermediate-buffer/normalization work
+  tracked under the deferred PERF-0004/PERF-0012. The scan is a small, bounded extra
+  pass over already-in-cache mantissa bytes, only on the `multipleOf` path — an
+  acceptable trade for panic-safety and correctness. Not Closed (no code change);
+  revisit alongside PERF-0004/PERF-0012.
+- **Context — why it landed:** SEC-0023 added the guard so a non-decimal
+  mantissa (NaN/Infinity/`3.14`) short-circuits to `false` instead of
+  underflowing `(c - '0')`. Correct and necessary for the CBOR producers that
+  bypass `parseNumber`. The cost is a small, bounded extra pass.
+- **Evidence:**
+
+  ```zig
+  // number.zig:219 — runs on EVERY isMultipleOf call, before any modulus work
+  if (!isDecimalDigits(n.digits) or !isDecimalDigits(div.digits)) return false;
+  ```
+
+  `isDecimalDigits` (number.zig:13) is a scalar `for` loop over every byte of the
+  slice.
+- **Cost:** For each schema `multipleOf` check, two linear scans of the dividend
+  and divisor mantissas **in addition to** the existing digit loops that already
+  walk the same bytes (the u64 fast path and big-int fallback both re-iterate
+  `digits`). For short numbers (the common schema case) this is negligible; for
+  pathologically long mantissas validated against `multipleOf` in a tight loop it
+  doubles the per-call byte-touch count of the guard region. This is the lowest-
+  priority finding — flagged for completeness, not because it is likely to matter.
+- **Root cause:** The validity check is a separate pre-pass rather than being
+  folded into the existing single walk of `digits` that the modulus computation
+  already performs (which could detect a non-digit byte and bail in the same
+  loop).
+- **Optimization:** Fold the non-decimal-byte detection into the existing
+  digit-accumulation loops (u64 fast path and big-int path) so a stray byte bails
+  mid-walk, eliminating the dedicated pre-scan — or, since every `parseNumber`-
+  produced `Number` is decimal-only by construction, set a `digits_decimal_only`
+  bit on `Number` at construction time and check the bit instead of re-scanning
+  (this touches the public `Number` layout, so measure first). Given P4 severity,
+  doing nothing is also defensible.
+- **How to verify:** Micro-bench `isMultipleOf` over 1M short Number pairs;
+  expect a small cycles/call reduction when the pre-scan is folded in. SEC-0023
+  panic-safety tests (number.zig:524-557) stay green.
+- **Confidence:** `confidence::confirmed` that the guard is an extra O(n) pass
+  (read at number.zig:219). `confidence::suspected` that it is ever a measurable
+  cost — for typical short schema numbers it is in the noise.
 
 ---
 

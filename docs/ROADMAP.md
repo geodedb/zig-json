@@ -73,7 +73,7 @@ JSON Schema 2020-12 support is exercised at two levels:
   with emphasis on ECMA-262 `pattern`/`patternProperties` alternation and groups.
 - **Full official suite (optional)** — the upstream
   [JSON-Schema-Test-Suite](https://github.com/json-schema-org/JSON-Schema-Test-Suite)
-  is wired as a git submodule at `tests/JSON-Schema-Test-Suite` (see
+  is wired as a git submodule at `testdata/JSON-Schema-Test-Suite` (see
   `.gitmodules`). Run `git submodule update --init` to fetch the draft2020-12
   fixtures; `zig build test-schema` then executes the full file-driven suite in
   addition to the inline floor. When the submodule is not initialized (e.g. a
@@ -890,16 +890,24 @@ defer allocator.free(nquads);
 
 ### #36 - CBOR Encoding (RFC 8949)
 
-**Status**: Completed
+**Status**: Completed (core); tag handling **partial** — see caveat below (GAP-0006)
 
 Concise Binary Object Representation encoding and decoding per RFC 8949.
+
+> **CBOR tag caveat (GAP-0006):** Tag *decoding* is currently partial. The
+> decoder skips/unwraps tagged values to reach the enclosed item, but the tag
+> number is **discarded** — semantic tags (e.g. datetime, bignum) are not
+> interpreted and are **not round-tripped** through decode → re-encode. The
+> `tag_datetime` / `use_definite_length` / `allow_unknown_tags` options listed in
+> some docs do not yet exist. Full semantic tag support is tracked under GAP-0006.
 
 **Features**:
 
 - Full major type support (0-7)
 - Indefinite-length encoding
 - Canonical encoding option
-- Tag support (datetime, bignum, etc.)
+- Tag support — **partial**: tags are unwrapped on decode but not interpreted or
+  round-tripped (datetime, bignum semantics pending; see GAP-0006 caveat above)
 - Diagnostic notation output
 - Streaming encoding
 

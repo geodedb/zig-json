@@ -16,13 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   alternation and groups (GAP-0010, GAP-0002 regression coverage).
 - `.gitmodules` wiring the official
   [JSON-Schema-Test-Suite](https://github.com/json-schema-org/JSON-Schema-Test-Suite)
-  as a submodule at `tests/JSON-Schema-Test-Suite`. Full file-driven suite
+  as a submodule at `testdata/JSON-Schema-Test-Suite`. Full file-driven suite
   conformance requires `git submodule update --init`; without it the suite tests
   skip gracefully while the inline floor still runs (GAP-0010).
 
 ### Fixed
 - Reconciled the JSON Schema test-suite fixture path in
-  `tests/schema_suite.zig` to `tests/JSON-Schema-Test-Suite/tests/draft2020-12/`,
+  `tests/schema_suite.zig` to `testdata/JSON-Schema-Test-Suite/tests/draft2020-12/`,
   matching the declared submodule location so `git submodule update --init`
   lands fixtures where the runner expects them (GAP-0010).
 - Restored the `negative_infinity: -Infinity` member to `examples/10_json5.zig`;

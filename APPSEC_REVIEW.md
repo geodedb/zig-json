@@ -443,3 +443,108 @@ branch. None are memory-corruption; all are bounded-resource / fail-open DoS-cla
 none are bypassable. The residual risk is the rewrite's own new recursion/expansion
 coverage gaps (SEC-0025..0027) plus one pre-existing fail-open (SEC-0028) — recorded in
 `SECURITY_GAP_ANALYSIS.md` for a cycle-3 pass. Net direction: **risk reduced**.
+
+---
+
+## Cycle-3 appsec addendum — 2026-06-11
+
+Independent defensive re-review after **two** remediation cycles. Scope: confirm the
+two High regressions (SEC-0022 reader-UAF, SEC-0025 regex compile-bomb) and the rest
+of SEC-0022..0028 are genuinely closed and non-bypassable; hunt for any net-new
+vulnerability the Cycle-2 diff introduced. Method: read `git diff 80a6aaa..HEAD --
+src/*.zig` plus the current state of every changed function; reason about the CBOR
+`sliceAliases` free model against arena/page/GPA/FBA layouts; run the full suite under
+the leak-checking allocator. Exit 0.
+
+### Risk-posture delta
+
+Net direction after Cycle-2: **risk reduced again, no regressions introduced.** The
+two Cycle-1 coverage Highs that Cycle-2 targeted are closed with layered, choke-point
+enforcement (not point patches), and the Cycle-2 changes themselves introduce **no**
+new memory-corruption, fail-open, or unbounded-resource defect. All of SEC-0001..0028
+remain Closed. The library's untrusted-input posture is now defensible for parser,
+tokenizer, number model, regex engine, schema validator, CBOR decoder, JSONPath, and
+time paths.
+
+### Highs re-confirmed closed (independently, not bypassable)
+
+- **SEC-0022 (reader-path Number.lexeme UAF) — CLOSED.** `parseNumberToken`
+  (tokenizer.zig:638-639) now `allocator.dupe`s `lexeme` into a **distinct** owned
+  allocation, separate from the `digits` dupe; `freeValue` frees both exactly once
+  (`if (n.lexeme.len > 0) free(lexeme); free(digits);`). No surviving alias to the
+  reused/`clearRetainingCapacity()`'d `number_buffer`; the value outlives tokenizer
+  `deinit`. Two regression tests (own-lexeme + survives-deinit) pass under
+  `std.testing.allocator` — a double-free or leak would trip it. No double-free path.
+- **SEC-0025 (nested-quantifier compile bomb) — CLOSED, non-bypassable.** The
+  `max_program_insts = 100_000` ceiling is enforced **inside `Frag.concat`**
+  (regex_ecma262.zig:164), the single choke point every fragment merge funnels
+  through, and `applyBounded` routes **each** of its `min` mandatory and `max-min`
+  optional copies through `concat` (lines 393, 403). So `(((a{1000}){1000}){1000})` is
+  rejected *mid-expansion* (~after 100k transient insts, ~4 MB) before the
+  multiplication completes — not after a 40 GB allocation. `compilePattern` carries a
+  final belt-and-suspenders guard (line 587). Per-quantifier `{n}`/`{n,m}` accumulation
+  is overflow-checked (`std.math.mul/add`) and capped at `max_repeat=1000`. No
+  construct (star/plus/optional/alternation/group/bounded) bypasses `concat`.
+
+Also re-confirmed sound: **SEC-0023** (`isMultipleOf` rejects non-decimal
+`digits`/divisor up front at number.zig:220; CBOR floats normalized to decimal-only via
+`floatToNormalizedValue`), **SEC-0024** (`Token`/tokenizer `line`/`col`/`offset`
+widened to `u64`; `@intCast(total_read)` is a no-op widening on 64-bit — no >4 GiB
+panic), **SEC-0026** (streaming `Encoder.writeValueDepth` bounded at
+`max_serialize_depth=256` → `error.DepthLimit`), **SEC-0027** (regex parser `self.depth`
+checked against `max_parse_depth=256` *before* recursing per `(`), **SEC-0028** (`$ref`
+depth cap now `addError`s then returns → fail-closed; regression test asserts
+`!result.ok`).
+
+### CBOR `sliceAliases` free model — VERDICT: SOUND
+
+The subtlest Cycle-2 change. `freeValue` frees `digits` separately **iff**
+`!sliceAliases(digits, lexeme)`. Taxonomy of every CBOR Number producer: unsigned int
+(`digits == lexeme`), negative int (`digits == lexeme[1..]`), NaN (`== lexeme`),
++Infinity (`== lexeme`), -Infinity (`== lexeme[1..]`) are all **aliased** (sub-slices of
+the one `lexeme` allocation); a **finite float** gets `digits` from
+`parseNumber`'s unconditional `a.dupe` — a **distinct** allocation.
+
+`sliceAliases` returns true only on strict byte-range containment
+(`inner_start >= outer_start and inner_end <= outer_end`), with a `len == 0` short
+circuit. The safety argument is allocator-independent: at `freeValue` time both
+`lexeme` and a float's `digits` are **live, distinct** allocations, and any conforming
+allocator (arena, page, GPA, FixedBuffer) gives live distinct allocations **disjoint**
+byte ranges. A non-empty range can be ⊆ another non-empty range only if they overlap —
+forbidden for two live allocations — so a distinct float `digits` can **never** satisfy
+containment ⇒ always freed (no leak). Adjacency is explicitly handled: `digits` just
+*before* `lexeme` fails `inner_start >= outer_start`; just *after* fails
+`inner_end <= outer_end`. The aliased cases are genuine sub-slices ⇒ containment true ⇒
+digits free skipped, lexeme freed once (no invalid interior free, no double-free).
+Empirically: aliased `-5`/`-0`/`-Infinity`/`23` → true; 100k distinct float-style alloc
+pairs → **0** false aliases; full suite green under the leak/double-free-checking
+allocator. There is **no** allocator layout where the containment check frees twice or
+skips a required free.
+
+### Other Cycle-2 surfaces checked
+
+- **Regex on-stack 16 KiB `FixedBufferAllocator` + heap fallback — no OOB, fails
+  closed.** `scratchBytes(n)` exactly accounts for the two `bool` maps + three
+  `ensureTotalCapacityPrecise` reservations (`work=2n+2`, `current=n+1`, `next=n+1`);
+  the stack FBA is chosen only when `scratchBytes(n) <= 16 KiB`, else `page_allocator`.
+  Reservations are taken up front, so no mid-scan realloc on the stack path; any
+  over-budget append returns `error.OutOfMemory` (FBA never writes OOB) rather than
+  corrupting. Programs near the 100k-inst ceiling exceed 16 KiB and take the heap path.
+- **JSON5 `-Infinity` branch — strict-mode-unreachable, no mis-parse, no invalid
+  free.** Gated on `self.opts.json5` (parser.zig:621); in strict mode `-` → `parseNumber`
+  skips the branch and falls to `InvalidNumber` (`I` is a non-digit), and `+`/`.`/`I`/`N`
+  dispatch all require `json5`. Strict-reject test covers `-Infinity`/`Infinity`/`NaN`/
+  `+Infinity`/`-NaN`. The static `"Infinity"` `digits` literal is safe: the strict
+  parser is **arena**-backed and performs no per-node `allocator.free`, so the `.rodata`
+  slice is never individually freed.
+
+### NEW findings: NONE
+
+No net-new vulnerability introduced by the Cycle-2 changes. The next free Gap-ID
+remains **SEC-0029** (unused). The domain-pass Cycle-3 verification of SEC-0022..0028 is
+**confirmed**, not challenged.
+
+**Conclusion.** CYCLE-3 APPSEC: CLEAN. Both Cycle-2 Highs (SEC-0022, SEC-0025) are
+genuinely closed and non-bypassable; SEC-0023/0024/0026/0027/0028 re-confirmed sound;
+the CBOR `sliceAliases` free model is verified safe across every allocator layout; no
+new findings. Net risk direction after two cycles: **reduced**.
