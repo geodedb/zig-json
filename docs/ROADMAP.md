@@ -61,6 +61,27 @@ All planned features have been completed. The library is feature-complete.
 
 ---
 
+## Conformance Testing
+
+JSON Schema 2020-12 support is exercised at two levels:
+
+- **Inline conformance floor** — `tests/schema_suite.zig` ships a set of
+  fixture-independent draft2020-12 conformance tests that run unconditionally
+  under `zig build test-schema` (no network, no submodule required). They cover
+  the core keyword families — `type`, `required`, `properties`, `enum`, `const`,
+  `minimum`/`maximum`, `multipleOf`, `items`, `anyOf`/`oneOf`/`not`, and `$ref` —
+  with emphasis on ECMA-262 `pattern`/`patternProperties` alternation and groups.
+- **Full official suite (optional)** — the upstream
+  [JSON-Schema-Test-Suite](https://github.com/json-schema-org/JSON-Schema-Test-Suite)
+  is wired as a git submodule at `tests/JSON-Schema-Test-Suite` (see
+  `.gitmodules`). Run `git submodule update --init` to fetch the draft2020-12
+  fixtures; `zig build test-schema` then executes the full file-driven suite in
+  addition to the inline floor. When the submodule is not initialized (e.g. a
+  no-network checkout), the file-driven suite tests skip gracefully and the
+  inline floor still runs.
+
+---
+
 ## Feature Details
 
 ### #7 - JSON to Zig Type Unmarshaling/Decoding
@@ -70,6 +91,7 @@ All planned features have been completed. The library is feature-complete.
 Unmarshal/decode JSON directly into native Zig types.
 
 **API**:
+
 ```zig
 // Unmarshal JSON bytes directly to a Zig type
 pub fn unmarshal(comptime T: type, allocator: Allocator, input: []const u8) !T
@@ -82,6 +104,7 @@ pub fn unmarshalWithInfo(comptime T: type, allocator: Allocator, input: []const 
 ```
 
 **Features**:
+
 - Primitive type decoding (bool, integers, floats, strings)
 - Optional type handling
 - Struct field mapping with comptime reflection
@@ -97,6 +120,7 @@ pub fn unmarshalWithInfo(comptime T: type, allocator: Allocator, input: []const 
 Low-level streaming tokenizer for memory-efficient parsing.
 
 **API**:
+
 ```zig
 pub const Tokenizer = struct {
     pub fn init(input: []const u8, options: TokenizerOptions) Tokenizer;
@@ -113,6 +137,7 @@ pub const Tokenizer = struct {
 Types can customize JSON serialization/deserialization via `jsonMarshal` and `jsonUnmarshal` methods.
 
 **Example**:
+
 ```zig
 const CustomDate = struct {
     year: u16, month: u8, day: u8,
@@ -135,6 +160,7 @@ const CustomDate = struct {
 Customize JSON field names and behavior per struct field via `json_config`.
 
 **Example**:
+
 ```zig
 const Person = struct {
     first_name: []const u8,
@@ -148,6 +174,7 @@ const Person = struct {
 ```
 
 **Supported Options**:
+
 - `name` - Custom field name
 - `omitempty` - Omit if empty/zero
 - `skip` - Skip field entirely
@@ -165,6 +192,7 @@ const Person = struct {
 First-class time types with automatic marshaling.
 
 **Types**:
+
 - `Timestamp` - RFC 3339 timestamps ("2024-01-15T10:30:00Z")
 - `UnixTimestamp` - Unix seconds (numbers)
 - `UnixTimestampMs` - Unix milliseconds (numbers)
@@ -179,6 +207,7 @@ First-class time types with automatic marshaling.
 Multiple encoding formats for `[]u8` fields.
 
 **Formats**:
+
 ```zig
 pub const BinaryFormat = enum {
     utf8,       // Default - UTF-8 string
@@ -199,6 +228,7 @@ pub const BinaryFormat = enum {
 Fine-grained control over encoding and unmarshaling.
 
 **EncodeOptions**:
+
 - `indent` - Pretty-print indentation
 - `deterministic` - Sort keys alphabetically
 - `stringify_numbers` - Encode all numbers as strings
@@ -211,6 +241,7 @@ Fine-grained control over encoding and unmarshaling.
 - `use_fmt_formatter` - Use format() method for types
 
 **UnmarshalOptions**:
+
 - `ignore_unknown_fields` - Silently ignore unknown fields
 - `use_field_tags` - Use json_config for field mapping
 - `default_binary_format` - Default binary decoding
@@ -226,6 +257,7 @@ Fine-grained control over encoding and unmarshaling.
 Promote nested struct fields to the parent level.
 
 **Example**:
+
 ```zig
 const User = struct {
     id: u64,
@@ -249,6 +281,7 @@ const User = struct {
 Capture unknown JSON fields into a designated struct field.
 
 **Example**:
+
 ```zig
 const Config = struct {
     name: []const u8,
@@ -269,6 +302,7 @@ const Config = struct {
 Rich semantic errors with JSON Pointer paths.
 
 **Types**:
+
 ```zig
 pub const UnmarshalErrorInfo = struct {
     path: []const u8,      // e.g., "/users/0/email"
@@ -298,6 +332,7 @@ pub const UnmarshalErrorKind = enum {
 Encode/decode NaN and Infinity as JSON strings.
 
 **Example**:
+
 ```zig
 const options = EncodeOptions{ .allow_nan_infinity = true };
 // NaN -> "NaN", Infinity -> "Infinity", -Infinity -> "-Infinity"
@@ -315,6 +350,7 @@ const unmarshal_opts = UnmarshalOptions{ .allow_nan_infinity = true };
 Use Zig's `format()` method for custom string encoding.
 
 **Example**:
+
 ```zig
 const Point = struct {
     x: i32, y: i32,
@@ -337,12 +373,14 @@ const Point = struct {
 Build JSON output incrementally without constructing a Value tree first.
 
 **API**:
+
 ```zig
 pub fn StreamingEncoder(comptime WriterType: type) type;
 pub fn streamingEncoder(allocator: Allocator, writer: anytype, options: EncoderOptions) StreamingEncoder(@TypeOf(writer));
 ```
 
 **Example**:
+
 ```zig
 var buf: std.ArrayList(u8) = .empty;
 defer buf.deinit(allocator);
@@ -361,6 +399,7 @@ try enc.endObject();
 ```
 
 **Methods**:
+
 - `beginObject()` / `endObject()` - Start/end JSON object
 - `beginArray()` / `endArray()` - Start/end JSON array
 - `writeKey(key)` - Write object key
@@ -378,12 +417,14 @@ try enc.endObject();
 Read JSON values directly from tokenizer without building full tree first.
 
 **API**:
+
 ```zig
 pub fn readValue(tokenizer: *Tokenizer) !json.Value;
 pub fn freeValue(allocator: Allocator, value: json.Value) void;
 ```
 
 **Example**:
+
 ```zig
 var tokenizer = json.Tokenizer.init(allocator, input, .{});
 defer tokenizer.deinit();
@@ -404,6 +445,7 @@ defer json.freeValue(allocator, value);
 Use `std.StringHashMap(json.Value)` as an alternative to `[]json.Member` for capturing unknown fields.
 
 **Example**:
+
 ```zig
 const Config = struct {
     name: []const u8,
@@ -416,6 +458,7 @@ const Config = struct {
 ```
 
 **Benefits**:
+
 - O(1) lookup for captured fields by key
 - More convenient for accessing specific unknown fields
 - Same round-trip behavior as []json.Member
@@ -429,6 +472,7 @@ const Config = struct {
 Parse JSON5, an extension of JSON with additional syntax features.
 
 **Features**:
+
 - Single-line (`//`) and multi-line (`/* */`) comments
 - Trailing commas in objects and arrays
 - Unquoted object keys (ECMAScript identifiers)
@@ -440,6 +484,7 @@ Parse JSON5, an extension of JSON with additional syntax features.
 - NaN and Infinity literals
 
 **Usage**:
+
 ```zig
 var err = json.ParseError.init();
 var doc = try json.parse(allocator, input, .{ .json5 = true }, &err);
@@ -454,6 +499,7 @@ var doc = try json.parse(allocator, input, .{ .json5 = true }, &err);
 Apply and parse JSON Patch documents for modifying JSON values.
 
 **Operations**:
+
 - `add` - Add a value at the target path
 - `remove` - Remove the value at the target path
 - `replace` - Replace the value at the target path
@@ -462,6 +508,7 @@ Apply and parse JSON Patch documents for modifying JSON values.
 - `test` - Test that a value equals an expected value
 
 **API**:
+
 ```zig
 // Apply a patch
 const result = try json.applyPatch(allocator, doc, &ops);
@@ -480,12 +527,14 @@ const ops = try json.parsePatch(allocator, patch_value);
 Apply JSON Merge Patch for simpler partial updates.
 
 **Rules**:
+
 - If patch is not an object, it replaces the target entirely
 - For each key in the patch:
   - If value is `null`, remove the key from target
   - Otherwise, recursively merge
 
 **API**:
+
 ```zig
 const result = try json.applyMergePatch(allocator, target, patch);
 defer json.freePatchValue(allocator, result);
@@ -500,6 +549,7 @@ defer json.freePatchValue(allocator, result);
 Parse newline-delimited JSON (NDJSON/JSON Lines) format.
 
 **API**:
+
 ```zig
 // Parse all lines at once
 var err: json.JsonlError = undefined;
@@ -525,6 +575,7 @@ while (try iter.next(&err)) |*d| {
 Generate JSON Schema (draft 2020-12) from Zig type definitions.
 
 **Supported Types**:
+
 - Structs → object schema with properties
 - Enums → string enum schema
 - Optionals → anyOf with null
@@ -533,6 +584,7 @@ Generate JSON Schema (draft 2020-12) from Zig type definitions.
 - Primitives → appropriate type schemas
 
 **API**:
+
 ```zig
 const Person = struct {
     name: []const u8,
@@ -554,6 +606,7 @@ defer json.freeSchema(allocator, schema);
 Register custom format validators for JSON Schema validation.
 
 **API**:
+
 ```zig
 fn validatePhoneNumber(str: []const u8) bool {
     return std.mem.startsWith(u8, str, "+") and str.len >= 10;
@@ -577,6 +630,7 @@ const result = try json.validate(allocator, &schema, doc.root, .{
 Query JSON documents using JSONPath syntax (Stefan Goessner specification).
 
 **Supported Operators**:
+
 - `$` - Root element
 - `.name` or `['name']` - Child element
 - `..` - Recursive descent
@@ -586,6 +640,7 @@ Query JSON documents using JSONPath syntax (Stefan Goessner specification).
 - `[?(@.field == value)]` - Filter expression
 
 **API**:
+
 ```zig
 const result = try json.jsonpath(allocator, doc.root, "$.users[*].name");
 defer result.deinit();
@@ -604,6 +659,7 @@ for (result.values) |value| {
 User-defined format strings for time types beyond RFC 3339/ISO 8601.
 
 **Supported Format Specifiers**:
+
 - `%Y` - 4-digit year
 - `%y` - 2-digit year
 - `%m` - 2-digit month
@@ -618,6 +674,7 @@ User-defined format strings for time types beyond RFC 3339/ISO 8601.
 - `%Z` - Timezone name
 
 **API**:
+
 ```zig
 const SqlTimestamp = json.FormattedTimestamp(json.TimeFormat.sql_datetime);
 
@@ -631,6 +688,7 @@ defer allocator.free(s);
 ```
 
 **Built-in Formats**:
+
 - `TimeFormat.rfc3339` - RFC 3339 (`2024-01-15T10:30:00Z`)
 - `TimeFormat.sql_datetime` - SQL format (`2024-01-15 10:30:00`)
 - `TimeFormat.us_date` - US date (`01/15/2024`)
@@ -646,6 +704,7 @@ defer allocator.free(s);
 Tokenize JSON from any `std.io.Reader` source without loading the entire input into memory.
 
 **API**:
+
 ```zig
 var file = try std.fs.cwd().openFile("large.json", .{});
 defer file.close();
@@ -673,6 +732,7 @@ defer json.freeValue(allocator, value);
 Generate JSON Patch documents that transform one JSON value into another.
 
 **API**:
+
 ```zig
 // Generate diff
 const ops = try json.diffPatch(allocator, from, to);
@@ -696,6 +756,7 @@ defer json.freePatchValue(allocator, patch_json);
 Improved performance for JSON Schema validation through caching of resolved `$ref` and `$dynamicRef` references.
 
 **Benefits**:
+
 - Avoids repeated URI parsing and resolution during validation
 - Significant speedup for schemas with many references
 - Automatic cache invalidation per validation session
@@ -710,6 +771,7 @@ Improved performance for JSON Schema validation through caching of resolved `$re
 Vectorized JSON parsing operations using SIMD instructions for improved performance.
 
 **Features**:
+
 - Whitespace skipping using SIMD vector comparisons
 - Structural character detection (braces, brackets, quotes, colons, commas)
 - String boundary scanning with quote detection
@@ -717,6 +779,7 @@ Vectorized JSON parsing operations using SIMD instructions for improved performa
 - Batch processing for large documents
 
 **API**:
+
 ```zig
 const simd = json.simd;
 
@@ -747,12 +810,14 @@ const valid = simd.validateUtf8SIMD(input);
 Non-blocking incremental JSON parsing for async contexts with progress reporting.
 
 **Features**:
+
 - Incremental parsing with configurable yield intervals
 - Progress callbacks and cancellation support
 - Memory-efficient streaming from any source
 - Resume parsing after yielding
 
 **API**:
+
 ```zig
 const async_parser = json.async_parser;
 
@@ -796,12 +861,14 @@ while (true) {
 JSON for Linked Data (JSON-LD) processing including context expansion, compaction, and serialization.
 
 **Features**:
+
 - Context expansion and compaction (JSON-LD 1.1)
 - Document flattening
 - N-Quads serialization
 - Frame processing
 
 **API**:
+
 ```zig
 const jsonld = json.jsonld;
 
@@ -828,6 +895,7 @@ defer allocator.free(nquads);
 Concise Binary Object Representation encoding and decoding per RFC 8949.
 
 **Features**:
+
 - Full major type support (0-7)
 - Indefinite-length encoding
 - Canonical encoding option
@@ -836,6 +904,7 @@ Concise Binary Object Representation encoding and decoding per RFC 8949.
 - Streaming encoding
 
 **API**:
+
 ```zig
 const cbor = json.cbor;
 
@@ -857,6 +926,7 @@ defer allocator.free(diag);
 ```
 
 **Supported CBOR Types**:
+
 - Unsigned integers (major type 0)
 - Negative integers (major type 1)
 - Byte strings (major type 2)
@@ -880,5 +950,6 @@ Contributions are welcome! Please check the linked issues for detailed specifica
 ## References
 
 This roadmap is inspired by Go's `encoding/json/v2` package design:
+
 - [Go Blog: A new experimental Go API for JSON](https://go.dev/blog/jsonv2-exp)
 - [Go encoding/json/v2 Package](https://pkg.go.dev/encoding/json/v2)

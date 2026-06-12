@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Inline JSON Schema draft2020-12 conformance floor in `tests/schema_suite.zig`:
+  fixture-independent tests that run under `zig build test-schema` with no
+  network and no vendored suite, covering `type`, `required`, `properties`,
+  `enum`, `const`, `minimum`/`maximum`, `multipleOf`, `items`,
+  `anyOf`/`oneOf`/`not`, `$ref`, and ECMA-262 `pattern`/`patternProperties`
+  alternation and groups (GAP-0010, GAP-0002 regression coverage).
+- `.gitmodules` wiring the official
+  [JSON-Schema-Test-Suite](https://github.com/json-schema-org/JSON-Schema-Test-Suite)
+  as a submodule at `tests/JSON-Schema-Test-Suite`. Full file-driven suite
+  conformance requires `git submodule update --init`; without it the suite tests
+  skip gracefully while the inline floor still runs (GAP-0010).
+
+### Fixed
+- Reconciled the JSON Schema test-suite fixture path in
+  `tests/schema_suite.zig` to `tests/JSON-Schema-Test-Suite/tests/draft2020-12/`,
+  matching the declared submodule location so `git submodule update --init`
+  lands fixtures where the runner expects them (GAP-0010).
+- Restored the `negative_infinity: -Infinity` member to `examples/10_json5.zig`;
+  the JSON5 parser now accepts `-Infinity` (GAP-0009), so the example again
+  demonstrates the advertised JSON5 Infinity-literal support.
+
 ## [0.1.0] - 2026-01-24
 
 Initial public release under Apache-2.0 license.

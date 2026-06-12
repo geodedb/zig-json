@@ -5,7 +5,15 @@
 const std = @import("std");
 const json = @import("json");
 
-const suite_path = "testdata/JSON-Schema-Test-Suite/tests/draft2020-12/";
+// Canonical vendored-suite location. The official JSON-Schema-Test-Suite is
+// wired as a git submodule at `tests/JSON-Schema-Test-Suite` (see `.gitmodules`);
+// `git submodule update --init` populates this path. When the submodule has not
+// been initialized (e.g. a no-network checkout) the fixture directory is absent
+// and the file-driven suite tests skip gracefully (see `suiteAvailable`). The
+// inline conformance floor at the bottom of this file always runs regardless,
+// so `zig build test-schema` produces executable conformance evidence even
+// without the vendored suite (GAP-0010).
+const suite_path = "tests/JSON-Schema-Test-Suite/tests/draft2020-12/";
 const metaschema_path = "testdata/metaschema/";
 
 // Test result tracking
@@ -407,4 +415,197 @@ test "schema suite: summary" {
         const pass_rate = @as(f64, @floatFromInt(passed_tests)) / @as(f64, @floatFromInt(total_tests - skipped_tests));
         std.debug.print("  Pass rate: {d:.1}%\n", .{pass_rate * 100});
     }
+}
+
+// ============================================================
+// Inline conformance floor (fixture-INDEPENDENT) — GAP-0010
+// ============================================================
+//
+// The vendored JSON-Schema-Test-Suite above only runs when the
+// `tests/JSON-Schema-Test-Suite` submodule has been initialized. To guarantee
+// *executable* draft2020-12 conformance evidence under `zig build test-schema`
+// even in a no-network checkout, the tests below validate representative
+// draft2020-12 behaviors directly against the public `json` schema API. They run
+// REGARDLESS of whether the vendored suite is present.
+//
+// Coverage emphasizes the GAP-0002 regression area (ECMA-262 `pattern` with
+// alternation `|` and groups `()`), plus a spread across the core keyword
+// families: type, required, properties, enum, const, minimum/maximum,
+// multipleOf, items, anyOf/oneOf/not, and $ref.
+
+/// Compile `schema_json` and assert that `instance_json` validates with the
+/// expected outcome. Parses both with the strict (non-JSON5) parser, compiles
+/// the schema via the public `json.compileSchema`, validates via
+/// `json.validate`, and frees the report with `ValidationReport.deinit` — all
+/// leak-clean under `std.testing.allocator`.
+fn expectValidate(schema_json: []const u8, instance_json: []const u8, expect_ok: bool) !void {
+    const allocator = std.testing.allocator;
+
+    var err = json.ParseError.init();
+
+    var schema_doc = try json.parse(allocator, schema_json, .{}, &err);
+    defer schema_doc.deinit();
+
+    var compiled = try json.compileSchema(allocator, &schema_doc, .{}, null, &err);
+    defer compiled.deinit();
+
+    var inst_doc = try json.parse(allocator, instance_json, .{}, &err);
+    defer inst_doc.deinit();
+
+    var report = try json.validate(allocator, &compiled, inst_doc.root, .{});
+    defer report.deinit(allocator);
+
+    try std.testing.expectEqual(expect_ok, report.ok);
+}
+
+test "inline conformance: type keyword" {
+    try expectValidate("{\"type\":\"string\"}", "\"hello\"", true);
+    try expectValidate("{\"type\":\"string\"}", "42", false);
+    try expectValidate("{\"type\":\"integer\"}", "7", true);
+    try expectValidate("{\"type\":\"integer\"}", "7.5", false);
+    try expectValidate("{\"type\":\"boolean\"}", "true", true);
+    try expectValidate("{\"type\":\"null\"}", "null", true);
+    try expectValidate("{\"type\":\"array\"}", "[1,2,3]", true);
+    try expectValidate("{\"type\":\"object\"}", "{\"a\":1}", true);
+    try expectValidate("{\"type\":[\"string\",\"number\"]}", "3.5", true);
+    try expectValidate("{\"type\":[\"string\",\"number\"]}", "true", false);
+}
+
+test "inline conformance: required keyword" {
+    const schema = "{\"required\":[\"name\",\"age\"]}";
+    try expectValidate(schema, "{\"name\":\"a\",\"age\":1}", true);
+    try expectValidate(schema, "{\"name\":\"a\"}", false);
+    try expectValidate(schema, "{}", false);
+}
+
+test "inline conformance: properties keyword" {
+    const schema =
+        "{\"properties\":{\"name\":{\"type\":\"string\"},\"age\":{\"type\":\"integer\"}}}";
+    try expectValidate(schema, "{\"name\":\"a\",\"age\":1}", true);
+    try expectValidate(schema, "{\"name\":42}", false);
+    // Properties not present are not constrained.
+    try expectValidate(schema, "{\"other\":true}", true);
+}
+
+test "inline conformance: enum keyword" {
+    const schema = "{\"enum\":[\"red\",\"green\",\"blue\"]}";
+    try expectValidate(schema, "\"green\"", true);
+    try expectValidate(schema, "\"yellow\"", false);
+    try expectValidate("{\"enum\":[1,2,3]}", "2", true);
+    try expectValidate("{\"enum\":[1,2,3]}", "4", false);
+}
+
+test "inline conformance: const keyword" {
+    try expectValidate("{\"const\":\"fixed\"}", "\"fixed\"", true);
+    try expectValidate("{\"const\":\"fixed\"}", "\"other\"", false);
+    try expectValidate("{\"const\":42}", "42", true);
+    try expectValidate("{\"const\":42}", "43", false);
+}
+
+test "inline conformance: minimum and maximum" {
+    const schema = "{\"minimum\":0,\"maximum\":100}";
+    try expectValidate(schema, "50", true);
+    try expectValidate(schema, "0", true);
+    try expectValidate(schema, "100", true);
+    try expectValidate(schema, "-1", false);
+    try expectValidate(schema, "101", false);
+    try expectValidate("{\"exclusiveMinimum\":0}", "0", false);
+    try expectValidate("{\"exclusiveMinimum\":0}", "1", true);
+}
+
+test "inline conformance: multipleOf" {
+    try expectValidate("{\"multipleOf\":3}", "9", true);
+    try expectValidate("{\"multipleOf\":3}", "10", false);
+    try expectValidate("{\"multipleOf\":0.5}", "1.5", true);
+    try expectValidate("{\"multipleOf\":0.5}", "1.25", false);
+}
+
+test "inline conformance: items keyword" {
+    const schema = "{\"items\":{\"type\":\"integer\"}}";
+    try expectValidate(schema, "[1,2,3]", true);
+    try expectValidate(schema, "[1,\"two\",3]", false);
+    try expectValidate(schema, "[]", true);
+}
+
+test "inline conformance: anyOf / oneOf / not" {
+    const any_of = "{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"integer\"}]}";
+    try expectValidate(any_of, "\"x\"", true);
+    try expectValidate(any_of, "5", true);
+    try expectValidate(any_of, "true", false);
+
+    const one_of = "{\"oneOf\":[{\"type\":\"integer\"},{\"minimum\":2}]}";
+    // 1 is an integer but < 2 → matches exactly one branch.
+    try expectValidate(one_of, "1", true);
+    // 3 is an integer AND >= 2 → matches both branches → oneOf fails.
+    try expectValidate(one_of, "3", false);
+
+    const not_schema = "{\"not\":{\"type\":\"string\"}}";
+    try expectValidate(not_schema, "42", true);
+    try expectValidate(not_schema, "\"str\"", false);
+}
+
+test "inline conformance: $ref to $defs" {
+    const schema =
+        "{\"$defs\":{\"pos\":{\"type\":\"integer\",\"minimum\":1}}," ++
+        "\"properties\":{\"count\":{\"$ref\":\"#/$defs/pos\"}}}";
+    try expectValidate(schema, "{\"count\":5}", true);
+    try expectValidate(schema, "{\"count\":0}", false);
+    try expectValidate(schema, "{\"count\":\"x\"}", false);
+}
+
+// ---- GAP-0002 regression area: ECMA-262 `pattern` alternation + groups ----
+
+test "inline conformance: pattern with alternation in a group (GAP-0002)" {
+    const schema = "{\"type\":\"string\",\"pattern\":\"^(cat|dog)$\"}";
+    try expectValidate(schema, "\"cat\"", true);
+    try expectValidate(schema, "\"dog\"", true);
+    try expectValidate(schema, "\"fish\"", false);
+    // The group is anchored: "catdog" must NOT match a single (cat|dog).
+    try expectValidate(schema, "\"catdog\"", false);
+}
+
+test "inline conformance: pattern with bare alternation, unanchored (GAP-0002)" {
+    // Unanchored alternation: the pattern is "found in" the string.
+    const schema = "{\"type\":\"string\",\"pattern\":\"cat|dog\"}";
+    try expectValidate(schema, "\"I have a dog\"", true);
+    try expectValidate(schema, "\"a cat sat\"", true);
+    try expectValidate(schema, "\"only fish here\"", false);
+}
+
+test "inline conformance: pattern with multiple alternation groups (GAP-0002)" {
+    const schema = "{\"type\":\"string\",\"pattern\":\"^(a|b)(c|d)$\"}";
+    try expectValidate(schema, "\"ac\"", true);
+    try expectValidate(schema, "\"ad\"", true);
+    try expectValidate(schema, "\"bc\"", true);
+    try expectValidate(schema, "\"bd\"", true);
+    try expectValidate(schema, "\"aa\"", false);
+    try expectValidate(schema, "\"abc\"", false);
+}
+
+test "inline conformance: pattern group quantifier applies to whole group (GAP-0002)" {
+    // A quantifier after a group must apply to the WHOLE group, not just the
+    // last atom: "(ab)+" matches "ab", "abab", but not "aba".
+    const schema = "{\"type\":\"string\",\"pattern\":\"^(ab)+$\"}";
+    try expectValidate(schema, "\"ab\"", true);
+    try expectValidate(schema, "\"abab\"", true);
+    try expectValidate(schema, "\"aba\"", false);
+}
+
+test "inline conformance: pattern alternation inside group with bounded quantifier (GAP-0002)" {
+    const schema = "{\"type\":\"string\",\"pattern\":\"^(a|b|c){2,3}$\"}";
+    try expectValidate(schema, "\"ab\"", true);
+    try expectValidate(schema, "\"abc\"", true);
+    try expectValidate(schema, "\"a\"", false);
+    try expectValidate(schema, "\"abca\"", false);
+    try expectValidate(schema, "\"xy\"", false);
+}
+
+test "inline conformance: patternProperties with alternation (GAP-0002)" {
+    // patternProperties keys matching ^(id|ref)$ must be integers.
+    const schema =
+        "{\"patternProperties\":{\"^(id|ref)$\":{\"type\":\"integer\"}}}";
+    try expectValidate(schema, "{\"id\":1,\"ref\":2}", true);
+    try expectValidate(schema, "{\"id\":\"x\"}", false);
+    // Keys not matching the pattern are unconstrained.
+    try expectValidate(schema, "{\"name\":\"x\"}", true);
 }

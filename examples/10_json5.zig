@@ -153,12 +153,14 @@ pub fn main() !void {
     // =========================================================================
     std.debug.print("\n=== 7. Special Number Values ===\n", .{});
 
-    // Note: the parser accepts `Infinity`, `NaN`, a leading `+`, and leading/
-    // trailing decimal points. Negative infinity (`-Infinity`) is a JSON5 form
-    // the current parser does not yet accept, so it is omitted here.
+    // The parser accepts `Infinity`, `-Infinity`, `NaN`, a leading `+`, and
+    // leading/trailing decimal points. `-Infinity` is a first-class JSON5 number
+    // (JSON5 §7 number grammar is `[+-]?(Infinity|NaN|...)`); the parser now
+    // accepts it (GAP-0009), so it is demonstrated here.
     const special_json =
         \\{
         \\  infinity: Infinity,
+        \\  negative_infinity: -Infinity,
         \\  not_a_number: NaN,
         \\  positive: +42,
         \\  leading_decimal: .5,
