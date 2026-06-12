@@ -1019,7 +1019,30 @@ ephemeral buffer.
   CWE-754. The cycle-1 rewrite of `isMultipleOf` (SEC-0003/0010) made this
   digit-only loop the primary path while marking the finding Closed, but never
   enforced the `digits`-is-decimal-only invariant that CBOR violates.
-- **Status:** Open
+- **Status:** Closed (cycle 2)
+- **Resolution:** Both halves of the recommended fix were applied.
+  (1) **`isMultipleOf` is now defensive** (src/number.zig): a new
+  `isDecimalDigits` helper gates the modulus loops — if either `n.digits` or
+  `div.digits` contains a non-`[0-9]` byte the function short-circuits to
+  `false` ("not a multiple") *before* the `(c - '0')` fast path, big-int
+  fallback (`setFromDecimal`/`:315`), and `stringToU64Checked`. A NaN/Infinity
+  sentinel mantissa, a fractional `"3.14"`, or a scientific `"1.5e20"` can no
+  longer underflow `u8` (no Debug/ReleaseSafe panic) or compute a bogus modulus
+  (no ReleaseFast bypass). (2) **CBOR float producers are normalized**
+  (src/cbor.zig): every float path (in-memory `Decoder.floatToValue` and
+  `StreamingDecoder.decodeSimpleOrFloat`, half/single/double) now routes through
+  a shared `floatToNormalizedValue`, which keeps heap-owned `"NaN"`/`"Infinity"`
+  sentinel lexemes but runs finite floats through `number.parseNumber` so
+  `.digits` is decimal-only with the scale folded into `exp10` — exactly the
+  canonical-parser shape. `freeValue` was updated with a `sliceAliases` check so
+  the now-distinct normalized `digits` allocation is freed without double-freeing
+  the aliased integer/NaN/Infinity case. The CBOR encoder still round-trips via
+  the preserved human `lexeme`. Verified by "isMultipleOf - non-digit mantissa
+  does not panic (SEC-0023)" (number.zig) and "decode CBOR float multipleOf is
+  panic-safe and correct (SEC-0023)" + "decode CBOR float normalizes digits to
+  decimal-only (SEC-0023)" (cbor.zig): decoded `4.0 isMultipleOf 2 == true`,
+  `3.5 isMultipleOf 2 == false`, and NaN/±Infinity `isMultipleOf` anything ==
+  `false`, all with no panic in Debug and ReleaseSafe.
 - **Evidence:**
 
 ```zig

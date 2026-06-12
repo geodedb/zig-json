@@ -17,6 +17,60 @@
 
 const std = @import("std");
 const json = @import("json.zig");
+const number_mod = @import("number.zig");
+
+/// SEC-0023: Shared producer for every CBOR float (half/single/double, on both
+/// the in-memory and streaming decoders). NaN/Infinity become heap-owned
+/// sentinel lexemes (so the encoder round-trips them and `free` never touches a
+/// literal); finite floats are normalized so `.digits` is decimal-only with the
+/// scale folded into `exp10`. This guarantees downstream numeric keywords
+/// (notably schema `multipleOf` → `number.isMultipleOf`) never see a `.`/`e`/
+/// `N`/`I` byte in `.digits`, which previously underflowed `(c - '0')`.
+fn floatToNormalizedValue(allocator: std.mem.Allocator, f64_val: f64) !json.Value {
+    // Special values: the lexeme MUST be heap-owned (like every other decoded
+    // number) so the caller's free()/freeValue() never frees a string literal.
+    if (std.math.isNan(f64_val)) {
+        const lexeme = try allocator.dupe(u8, "NaN");
+        return .{ .num = .{ .lexeme = lexeme, .sign = 1, .digits = lexeme, .exp10 = 0 } };
+    } else if (std.math.isInf(f64_val)) {
+        if (f64_val < 0) {
+            const lexeme = try allocator.dupe(u8, "-Infinity");
+            return .{ .num = .{ .lexeme = lexeme, .sign = -1, .digits = lexeme[1..], .exp10 = 0 } };
+        }
+        const lexeme = try allocator.dupe(u8, "Infinity");
+        return .{ .num = .{ .lexeme = lexeme, .sign = 1, .digits = lexeme, .exp10 = 0 } };
+    }
+
+    var buf: [32]u8 = undefined;
+    const formatted = std.fmt.bufPrint(&buf, "{d}", .{f64_val}) catch return error.InvalidFloat;
+    const lexeme = try allocator.dupe(u8, formatted);
+    errdefer allocator.free(lexeme);
+    return normalizedFloatNumber(allocator, lexeme);
+}
+
+/// SEC-0023: Build a normalized finite-float Number from a heap-owned `lexeme`
+/// (the `{d}`-formatted decimal). `parseNumber` produces a separately-allocated
+/// decimal-only `.digits` with the scale folded into `exp10`, mirroring the
+/// canonical JSON parser so downstream numeric keywords (notably `multipleOf`)
+/// operate on a digit-only mantissa instead of underflowing on `.`/`e`. The
+/// human-readable `lexeme` is preserved for display and CBOR re-encoding; the
+/// distinct `digits` allocation is reclaimed by `freeValue` (which frees both
+/// the lexeme and any non-aliased digits buffer).
+fn normalizedFloatNumber(allocator: std.mem.Allocator, lexeme: []const u8) !json.Value {
+    const n = number_mod.parseNumber(lexeme, allocator) catch {
+        // Defensive: if normalization fails for any reason, fall back to the
+        // raw lexeme. isMultipleOf stays panic-safe regardless because it
+        // rejects non-decimal `.digits`.
+        return .{ .num = .{
+            .lexeme = lexeme,
+            .sign = if (lexeme.len > 0 and lexeme[0] == '-') @as(i8, -1) else @as(i8, 1),
+            .digits = if (lexeme.len > 0 and lexeme[0] == '-') lexeme[1..] else lexeme,
+            .exp10 = 0,
+        } };
+    };
+    // parseNumber sets `.lexeme = lexeme` and allocates a fresh `.digits`.
+    return .{ .num = n };
+}
 
 /// CBOR major types (3 high bits of the initial byte)
 pub const MajorType = enum(u3) {
@@ -825,34 +879,7 @@ pub const Decoder = struct {
     }
 
     fn floatToValue(self: *Self, value: anytype) !json.Value {
-        const f64_val: f64 = @floatCast(value);
-
-        // Handle special values. The lexeme MUST be heap-owned (like every
-        // other decoded number) so the caller's free()/freeValue() never frees
-        // a static string literal.
-        if (std.math.isNan(f64_val)) {
-            const lexeme = try self.allocator.dupe(u8, "NaN");
-            return .{ .num = .{ .lexeme = lexeme, .sign = 1, .digits = lexeme, .exp10 = 0 } };
-        } else if (std.math.isInf(f64_val)) {
-            if (f64_val < 0) {
-                const lexeme = try self.allocator.dupe(u8, "-Infinity");
-                return .{ .num = .{ .lexeme = lexeme, .sign = -1, .digits = lexeme[1..], .exp10 = 0 } };
-            }
-            const lexeme = try self.allocator.dupe(u8, "Infinity");
-            return .{ .num = .{ .lexeme = lexeme, .sign = 1, .digits = lexeme, .exp10 = 0 } };
-        }
-
-        var buf: [32]u8 = undefined;
-        const formatted = std.fmt.bufPrint(&buf, "{d}", .{f64_val}) catch {
-            return error.InvalidFloat;
-        };
-        const lexeme = try self.allocator.dupe(u8, formatted);
-        return .{ .num = .{
-            .lexeme = lexeme,
-            .sign = if (f64_val < 0) @as(i8, -1) else @as(i8, 1),
-            .digits = lexeme,
-            .exp10 = 0,
-        } };
+        return floatToNormalizedValue(self.allocator, @as(f64, @floatCast(value)));
     }
 };
 
@@ -860,12 +887,36 @@ pub const Decoder = struct {
 // Helper Functions
 // =============================================================================
 
+/// True iff `inner` lies entirely within the byte range of `outer` (i.e. it is
+/// a sub-slice of the same allocation). Used by freeValue to distinguish an
+/// aliased `digits` (integers/NaN/Infinity) from a distinct normalized-float
+/// `digits` buffer that must be freed separately (SEC-0023).
+fn sliceAliases(inner: []const u8, outer: []const u8) bool {
+    if (outer.len == 0 or inner.len == 0) return false;
+    const inner_start = @intFromPtr(inner.ptr);
+    const inner_end = inner_start + inner.len;
+    const outer_start = @intFromPtr(outer.ptr);
+    const outer_end = outer_start + outer.len;
+    // `inner` aliases `outer` only if it lies fully within outer's byte range.
+    // A distinct allocation that happens to sit adjacent (inner_start ==
+    // outer_end) is NOT an alias, so its `inner_end` must also be bounded.
+    return inner_start >= outer_start and inner_end <= outer_end;
+}
+
 fn freeValue(allocator: std.mem.Allocator, value: json.Value) void {
     switch (value) {
         .null, .bool => {},
         .num => |n| {
-            // Free the lexeme if it was heap-allocated
-            // We always allocate lexeme in CBOR decoding
+            // SEC-0023: normalized finite floats own a `.digits` buffer that is
+            // a DISTINCT allocation from `.lexeme` (parseNumber dupes the
+            // decimal-only mantissa). Integers, NaN, and Infinity instead alias
+            // `.digits` into the `.lexeme` allocation. Free the distinct digits
+            // buffer first, then the lexeme; never double-free an aliased slice.
+            if (n.digits.len > 0 and !sliceAliases(n.digits, n.lexeme)) {
+                allocator.free(n.digits);
+            }
+            // Free the lexeme if it was heap-allocated.
+            // We always allocate lexeme in CBOR decoding.
             if (n.lexeme.len > 0) {
                 allocator.free(n.lexeme);
             }
@@ -1475,27 +1526,19 @@ pub const StreamingDecoder = struct {
                 const bytes = try self.readBytes(2);
                 const bits = std.mem.bigToNative(u16, @bitCast(bytes[0..2].*));
                 const f16_val: f16 = @bitCast(bits);
-                const float: f64 = f16_val;
-                var buf: [32]u8 = undefined;
-                const formatted = std.fmt.bufPrint(&buf, "{d}", .{float}) catch return error.InvalidFloat;
-                const lexeme = try self.allocator.dupe(u8, formatted);
-                return .{ .num = .{ .lexeme = lexeme, .sign = if (float < 0) @as(i8, -1) else 1, .digits = lexeme, .exp10 = 0 } };
+                // SEC-0023: route through the shared producer so NaN/Infinity get
+                // sentinels and finite floats get decimal-only digits.
+                return floatToNormalizedValue(self.allocator, @as(f64, f16_val));
             },
             26 => {
                 const bytes = try self.readBytes(4);
                 const float: f32 = @bitCast(std.mem.bigToNative(u32, @bitCast(bytes[0..4].*)));
-                var buf: [32]u8 = undefined;
-                const formatted = std.fmt.bufPrint(&buf, "{d}", .{float}) catch return error.InvalidFloat;
-                const lexeme = try self.allocator.dupe(u8, formatted);
-                return .{ .num = .{ .lexeme = lexeme, .sign = if (float < 0) @as(i8, -1) else 1, .digits = lexeme, .exp10 = 0 } };
+                return floatToNormalizedValue(self.allocator, @as(f64, float));
             },
             27 => {
                 const bytes = try self.readBytes(8);
                 const float: f64 = @bitCast(std.mem.bigToNative(u64, @bitCast(bytes[0..8].*)));
-                var buf: [32]u8 = undefined;
-                const formatted = std.fmt.bufPrint(&buf, "{d}", .{float}) catch return error.InvalidFloat;
-                const lexeme = try self.allocator.dupe(u8, formatted);
-                return .{ .num = .{ .lexeme = lexeme, .sign = if (float < 0) @as(i8, -1) else 1, .digits = lexeme, .exp10 = 0 } };
+                return floatToNormalizedValue(self.allocator, float);
             },
             31 => return error.InvalidSimpleValue, // Break code shouldn't appear here
             else => return error.InvalidSimpleValue,
@@ -2067,4 +2110,86 @@ test "QUAL-0019: CBOR encode i64 minInt does not panic and round-trips" {
 
     try std.testing.expect(decoded == .num);
     try std.testing.expectEqualStrings("-9223372036854775808", decoded.num.lexeme);
+}
+
+// SEC-0023: CBOR float / NaN / Infinity decode must produce a Number whose
+// `multipleOf` check is panic-safe and correct. Before the fix, the decoded
+// `.digits` carried '.', 'e', 'N', or 'I' and `isMultipleOf`'s `(c - '0')` loop
+// underflowed (panic in ReleaseSafe) or produced a bogus modulus (bypass).
+fn cborDouble(bits: u64) [9]u8 {
+    var out: [9]u8 = undefined;
+    out[0] = 0xFB; // major 7, additional 27 -> IEEE 754 double
+    std.mem.writeInt(u64, out[1..9], bits, .big);
+    return out;
+}
+
+test "decode CBOR float multipleOf is panic-safe and correct (SEC-0023)" {
+    const allocator = std.testing.allocator;
+    const two = json.Number{ .lexeme = "2", .sign = 1, .digits = "2", .exp10 = 0 };
+
+    // Integer-valued float 4.0 IS a multiple of 2.
+    {
+        const data = cborDouble(@bitCast(@as(f64, 4.0)));
+        const value = try decode(allocator, &data, .{});
+        defer free(allocator, value);
+        try std.testing.expect(value == .num);
+        try std.testing.expect(value.num.isMultipleOf(two));
+    }
+
+    // Fractional float 3.5 is NOT a multiple of 2 (and must not panic).
+    {
+        const data = cborDouble(@bitCast(@as(f64, 3.5)));
+        const value = try decode(allocator, &data, .{});
+        defer free(allocator, value);
+        try std.testing.expect(value == .num);
+        try std.testing.expect(!value.num.isMultipleOf(two));
+    }
+
+    // NaN is never a multiple of anything; must not panic.
+    {
+        const data = cborDouble(@bitCast(std.math.nan(f64)));
+        const value = try decode(allocator, &data, .{});
+        defer free(allocator, value);
+        try std.testing.expect(value == .num);
+        try std.testing.expect(!value.num.isMultipleOf(two));
+    }
+
+    // +Infinity is never a multiple of anything; must not panic.
+    {
+        const data = cborDouble(@bitCast(std.math.inf(f64)));
+        const value = try decode(allocator, &data, .{});
+        defer free(allocator, value);
+        try std.testing.expect(value == .num);
+        try std.testing.expect(!value.num.isMultipleOf(two));
+    }
+
+    // -Infinity is never a multiple of anything; must not panic.
+    {
+        const data = cborDouble(@bitCast(-std.math.inf(f64)));
+        const value = try decode(allocator, &data, .{});
+        defer free(allocator, value);
+        try std.testing.expect(value == .num);
+        try std.testing.expect(!value.num.isMultipleOf(two));
+    }
+}
+
+test "decode CBOR float normalizes digits to decimal-only (SEC-0023)" {
+    const allocator = std.testing.allocator;
+
+    // 6.0 must normalize so that isMultipleOf works and digits are decimal-only.
+    const data = cborDouble(@bitCast(@as(f64, 6.0)));
+    const value = try decode(allocator, &data, .{});
+    defer free(allocator, value);
+    try std.testing.expect(value == .num);
+
+    // Every char in the normalized mantissa must be a decimal digit.
+    for (value.num.digits) |c| {
+        try std.testing.expect(c >= '0' and c <= '9');
+    }
+
+    // 6.0 is a multiple of 3 and of 2, not of 4.
+    const three = json.Number{ .lexeme = "3", .sign = 1, .digits = "3", .exp10 = 0 };
+    const four = json.Number{ .lexeme = "4", .sign = 1, .digits = "4", .exp10 = 0 };
+    try std.testing.expect(value.num.isMultipleOf(three));
+    try std.testing.expect(!value.num.isMultipleOf(four));
 }

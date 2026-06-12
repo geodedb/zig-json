@@ -142,6 +142,17 @@ fn allZeros(s: []const u8) bool {
     return true;
 }
 
+/// True iff every byte of `s` is an ASCII decimal digit '0'-'9'. Used by
+/// isMultipleOf (SEC-0023) to reject non-normalized mantissas before the
+/// `(c - '0')` modulus loops, which would otherwise underflow or compute a
+/// bogus result on bytes like '.', 'e', 'N', 'I', or '-'.
+fn isDecimalDigits(s: []const u8) bool {
+    for (s) |c| {
+        if (c < '0' or c > '9') return false;
+    }
+    return true;
+}
+
 /// Compare two numbers: returns -1 if a < b, 0 if a == b, 1 if a > b
 pub fn compare(a: Number, b: Number) i32 {
     // Handle zeros
@@ -197,6 +208,16 @@ pub fn compare(a: Number, b: Number) i32 {
 /// SEC-0010: the divisor may exceed u64, so a big-integer fallback is used when
 /// it does not fit; the u64 fast path uses u128 intermediates to avoid overflow.
 pub fn isMultipleOf(n: Number, div: Number) bool {
+    // SEC-0023: the digit-only fast/slow paths below do `(c - '0')`, which
+    // underflows or yields a nonsense modulus if `digits` carries non-decimal
+    // bytes. The canonical JSON parser guarantees decimal-only `digits`, but
+    // other producers (notably CBOR float / NaN / Infinity decode) do not. A
+    // non-decimal mantissa (NaN, Infinity, "3.14", "1.5e20", ...) is never an
+    // exact integer multiple of anything, and a non-decimal divisor is not a
+    // valid modulus base, so short-circuit to "not a multiple" rather than
+    // panicking or computing a bogus result.
+    if (!isDecimalDigits(n.digits) or !isDecimalDigits(div.digits)) return false;
+
     // Division by zero
     if (div.digits.len == 1 and div.digits[0] == '0') return false;
 
@@ -497,4 +518,39 @@ test "parse number - all zeros normalizes to zero" {
     try std.testing.expectEqualStrings("0", n.digits);
     try std.testing.expectEqual(@as(i32, 0), n.exp10);
     try std.testing.expectEqual(@as(i8, 1), n.sign);
+}
+
+// SEC-0023: isMultipleOf must never underflow `(c - '0')` or panic when a
+// Number carries a non-digit-only `.digits` slice (as produced by CBOR float /
+// NaN / Infinity decode paths, which do not go through parseNumber). A
+// non-decimal-digit mantissa is never an integer multiple of anything, so the
+// defined result is `false`.
+test "isMultipleOf - non-digit mantissa does not panic (SEC-0023)" {
+    const div = Number{ .lexeme = "2", .sign = 1, .digits = "2", .exp10 = 0 };
+
+    // Fractional mantissa with a '.' (e.g. "3.14"): '.' - '0' would underflow u8.
+    const dotty = Number{ .lexeme = "3.14", .sign = 1, .digits = "3.14", .exp10 = 0 };
+    try std.testing.expect(!isMultipleOf(dotty, div));
+
+    // Scientific mantissa with an 'e' (e.g. "1.5e20").
+    const exp_str = Number{ .lexeme = "1.5e20", .sign = 1, .digits = "1.5e20", .exp10 = 0 };
+    try std.testing.expect(!isMultipleOf(exp_str, div));
+
+    // NaN sentinel mantissa.
+    const nan = Number{ .lexeme = "NaN", .sign = 1, .digits = "NaN", .exp10 = 0 };
+    try std.testing.expect(!isMultipleOf(nan, div));
+
+    // Infinity sentinel mantissa.
+    const inf = Number{ .lexeme = "Infinity", .sign = 1, .digits = "Infinity", .exp10 = 0 };
+    try std.testing.expect(!isMultipleOf(inf, div));
+
+    // Non-digit divisor must also be rejected (never a valid modulus base).
+    const bad_div = Number{ .lexeme = "Infinity", .sign = 1, .digits = "Infinity", .exp10 = 0 };
+    const ten = Number{ .lexeme = "10", .sign = 1, .digits = "10", .exp10 = 0 };
+    try std.testing.expect(!isMultipleOf(ten, bad_div));
+
+    // Big-int fallback path (divisor exceeds u64) with a non-digit dividend must
+    // also stay panic-safe.
+    const big_div = Number{ .lexeme = "99999999999999999999", .sign = 1, .digits = "99999999999999999999", .exp10 = 0 };
+    try std.testing.expect(!isMultipleOf(dotty, big_div));
 }
