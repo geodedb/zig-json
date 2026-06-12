@@ -548,3 +548,69 @@ remains **SEC-0029** (unused). The domain-pass Cycle-3 verification of SEC-0022.
 genuinely closed and non-bypassable; SEC-0023/0024/0026/0027/0028 re-confirmed sound;
 the CBOR `sliceAliases` free model is verified safe across every allocator layout; no
 new findings. Net risk direction after two cycles: **reduced**.
+
+---
+
+## Cycle-4 convergence note — final close-out verification (2026-06-11)
+
+Final defensive convergence check over the close-out diff `21e7b57..HEAD --
+src/*.zig` (depth bounds + leak-safe `errdefer` in `patch.zig` and `jsonld.zig`;
+`cbor.zig` float helper made infallible). Method: read the diff + current state of
+every changed function; trace every public entry that walks an untrusted `Value`;
+re-scan the whole `src/` tree for any unbounded self-recursive `Value` walker; run
+the full suite under `std.testing.allocator`. `zig build test` exits **0** (the new
+depth-bound + leak-clean regression tests in both files run under the
+leak/double-free-checking allocator).
+
+**1. patch.zig depth bounds — SOUND, every public entry covered.** New
+`max_patch_depth = 256` (matches parser/CBOR/unmarshal). `cloneValue` now delegates
+to `cloneValueDepth(…, 0)` and `diffValues` is depth-threaded, both returning
+`error.DepthLimit` (added to `PatchError`) past the cap — *before* recursing, so no
+stack overflow. Because the public `apply` (clones `doc` first, line 59), `diff`
+(line 490), `mergePatch`, and `patchToValue` all funnel through the same
+`cloneValue`/`diffValues`, every untrusted-`Value` entry is bounded by the single
+choke point. **errdefer is leak-safe with no double-free:** the `.arr`/`.obj`
+builders free already-built children (`freeValue`) + the backing buffer on mid-loop
+failure; the `.obj` per-iteration `errdefer allocator.free(k)` frees only the
+*just-duped, not-yet-appended* key (the appended members are owned by the outer
+errdefer), so the failing key is freed exactly once and successful keys exactly once
+via `toOwnedSlice`. No interior/double free.
+
+**2. jsonld.zig depth bounds — SOUND.** New `max_node_depth = 256` checked on entry
+to `expandInternal` (returns `error.NodeDepthExceeded`) and incremented per
+`.arr`/`.obj` level. `expand` is the single pre-step of **every** public transform —
+`compact`, `flatten`, `frame` (both document *and* frame), and `toNQuads` all call
+`self.expand(...)` first — so the post-expand walkers (`compactInternal`,
+`frameInternal`, `generateNodeMap`, the module `cloneValue`) only ever recurse over a
+tree whose depth was already capped at 256 before it was built; they cannot be driven
+unbounded from untrusted input. The new `.arr`/`.obj` `errdefer`s free already-expanded
+children/members + in-progress keys; the non-error "member dropped" branch frees the
+dropped key+value explicitly (no leak, no double-free — the scoped append + per-key
+errdefer never overlap). Leak-clean tests pass.
+
+**3. cbor.zig infallible helper — SOUND, no dropped cleanup.** `normalizedFloatNumber`
+is now `json.Value` (not `!`); its only fallible op (`parseNumber`) is fully caught
+into the raw-lexeme fallback, so no error can escape. The removed
+`errdefer allocator.free(lexeme)` in `floatToNormalizedValue` is correct: with an
+infallible callee there is **no error path** between the `lexeme` dupe and the value
+that owns it — `normalizedFloatNumber` unconditionally takes ownership (parseNumber
+sets `.lexeme = lexeme`; the fallback embeds it). The NaN/`±Infinity` static-literal
+fix and the `sliceAliases` digits-free model (Cycle-3) are untouched and intact.
+
+**4. Whole-tree recursion re-scan — no net-new exposure.** Every self-recursive
+`Value`/wire walker reachable from untrusted input is now bounded: parser
+(`max_depth`), CBOR decode (SEC-0001 tag depth), streaming `skipValue` (SEC-0002,
+iterative), jsonpath (`max_query_depth`), emitter buffered + streaming (SEC-0021/0026,
+`max_serialize_depth`), unmarshal clone/free (`max_value_depth`), regex compile
+(`max_parse_depth`) + run (`max_program_insts`/`Budget`), and now patch + JSON-LD
+node-walk. No remaining unbounded recursion, unbounded attacker-sized allocation,
+integer-overflow panic, or memory-corruption reachable from a single untrusted document
+that is not already Closed (SEC-0001..0028) or honestly Deferred (PERF, QUAL-0029 inert
+loader, GAP-0006 CBOR tag round-trip, regex capture groups).
+
+**Verdict — CYCLE-4 APPSEC: CONVERGED.** Overall risk posture for a service feeding
+untrusted bytes to this library after the full four-cycle remediation: **LOW** (down
+from the Cycle-1 baseline of HIGH). The close-out code is sound — depth bounds reach
+every public entry, return errors rather than panicking, and are leak-safe with no
+double-free; the infallible-helper change drops no cleanup. **No new findings.** Next
+free Gap-ID remains **SEC-0029** (unused). Remediation complete.
