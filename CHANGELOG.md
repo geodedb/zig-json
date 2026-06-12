@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-06-12
+
+Security, correctness, and robustness release. Resolves a full multi-cycle
+defensive audit (security + quality + performance + requirements-gap, plus an
+OWASP-2025 appsec pass) run to convergence — ~70 findings closed. The audit
+trail lives in `SECURITY_GAP_ANALYSIS.md`, `QUALITY_GAP_ANALYSIS.md`,
+`PERF_GAP_ANALYSIS.md`, `GAP_ANALYSIS.md`, and `APPSEC_REVIEW.md`. No public API
+was removed (changes are additive: new error variants, depth-limit constants,
+and a `ValidationReport.deinit`).
+
+### Security
+- **Memory-safety fixes (untrusted input):** CBOR NaN/Infinity decode no longer
+  frees a static-string lexeme (invalid free); JSON-LD context-cache eviction
+  no longer uses-after-free; streaming/reader number values now own their bytes
+  (no dangling lexeme after the tokenizer/parser buffer is reused); the generic
+  `free` no longer double-frees a cloned `Number`'s interior `digits`.
+- **Denial-of-service fixes:** recursion depth bounds added across the streaming
+  tokenizer, JSONPath, CBOR (including tag nesting), JSON-LD, unmarshal,
+  serialize/clone walkers, schema `$ref`, and JSON Patch apply/diff — a
+  maliciously deep document now returns an error instead of overflowing the
+  stack. Number exponent accumulation saturates instead of panicking;
+  `multipleOf` no longer materializes attacker-sized zero padding; the regex
+  engine caps bounded repetition and total program size and uses a global step
+  budget; the parallel chunker covers the whole input and never reads
+  uninitialized results; `Timestamp` conversion validates its range.
+- **Output safety:** the emitter escapes U+2028/U+2029 (JS string-literal
+  breakout) and validates UTF-8 on the escape path.
+
 ### Added
 - Inline JSON Schema draft2020-12 conformance floor in `tests/schema_suite.zig`:
   fixture-independent tests that run under `zig build test-schema` with no
@@ -19,8 +47,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as a submodule at `testdata/JSON-Schema-Test-Suite`. Full file-driven suite
   conformance requires `git submodule update --init`; without it the suite tests
   skip gracefully while the inline floor still runs (GAP-0010).
+- `ValidationReport.deinit(allocator)` for explicit, consistent ownership.
 
 ### Fixed
+- **ECMA-262 regex now supports alternation `|` and grouping `()`** (previously
+  silent no-ops that made JSON Schema `pattern`/`patternProperties` reject valid
+  strings); rewritten as a Pike NFA (GAP-0002).
+- Streaming tokenizer now normalizes fractional numbers correctly (GAP-0001);
+  `AsyncIterator` yields values instead of always returning `null` (GAP-0003);
+  `diffPatch` compares numbers by value, not lexeme (GAP-0007); JSON Schema
+  fails closed on an unresolved `$ref` and propagates `OutOfMemory` from
+  combinators instead of deriving a verdict from it.
+- Examples build again (`examples/build.zig.zon` added) and were migrated to the
+  Zig 0.16 API (GAP-0005); `docs/API.md` reconciled with the implementation
+  (GAP-0008); declared minimum Zig version corrected to 0.16.0 (GAP-0012).
 - Reconciled the JSON Schema test-suite fixture path in
   `tests/schema_suite.zig` to `testdata/JSON-Schema-Test-Suite/tests/draft2020-12/`,
   matching the declared submodule location so `git submodule update --init`
@@ -28,6 +68,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Restored the `negative_infinity: -Infinity` member to `examples/10_json5.zig`;
   the JSON5 parser now accepts `-Infinity` (GAP-0009), so the example again
   demonstrates the advertised JSON5 Infinity-literal support.
+
+### Performance
+- Strict-parser hot path: SIMD whitespace/string scanning, a no-escape string
+  fast-path (single `dupe`), and small-object linear key dedup (~44–52% higher
+  string/object parse throughput); removed an O(n²) leading-zero strip in number
+  normalization.
 
 ## [0.1.0] - 2026-01-24
 
