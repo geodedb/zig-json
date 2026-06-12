@@ -40,12 +40,15 @@ pub const Token = struct {
     /// For number tokens: the raw lexeme
     /// For other tokens: the literal characters
     bytes: []const u8,
-    /// Line number (1-indexed)
-    line: u32,
-    /// Column number (1-indexed)
-    col: u32,
-    /// Byte offset in input
-    offset: u32,
+    /// Line number (1-indexed). SEC-0024: `u64` so an attacker-controlled reader
+    /// stream past 4 GiB cannot overflow the counter / panic on the offset cast.
+    line: u64,
+    /// Column number (1-indexed). SEC-0024: widened to `u64` (see `line`).
+    col: u64,
+    /// Byte offset in input. SEC-0024: `u64` so `@intCast(total_read)` on the
+    /// reader path is a no-op widening on 64-bit instead of a checked-illegal
+    /// `u32` truncation once the stream exceeds `maxInt(u32)`.
+    offset: u64,
 };
 
 /// Tokenizer error codes
@@ -75,8 +78,9 @@ pub const TokenizerOptions = struct {
 pub const Tokenizer = struct {
     input: []const u8,
     pos: usize,
-    line: u32,
-    col: u32,
+    // SEC-0024: `u64` line/col counters (match the widened `Token` fields).
+    line: u64,
+    col: u64,
     opts: TokenizerOptions,
     /// Allocator for string decoding
     allocator: std.mem.Allocator,
@@ -172,26 +176,34 @@ pub const Tokenizer = struct {
         return self.peeked.?;
     }
 
-    /// Skip the current value (object, array, or primitive)
-    /// Useful for efficiently skipping over values you don't need
     /// Skip the current value without building it. SEC-0002: the skip is fully
     /// iterative (no native recursion) and the nesting `depth` is a `usize`
     /// checked against `opts.max_depth`, so neither the old `u16` counter
     /// overflow (panic at >65535) nor a stack overflow on deep input is
-    /// reachable; over-deep input returns `error.MaxDepthExceeded`.
+    /// reachable; over-deep input returns `error.MaxDepthExceeded`. QUAL-0038:
+    /// the depth bound matches `readArray`/`readObject` — `depth` counts
+    /// containers currently entered and over-deep input is rejected at the same
+    /// boundary as `readValue` for the same `max_depth`.
     pub fn skipValue(self: *Tokenizer) TokenizerError!void {
         const token = try self.next();
 
         switch (token.type) {
             .object_start, .array_start => {
-                var depth: usize = 1;
-                if (depth > self.opts.max_depth) return error.MaxDepthExceeded;
+                // QUAL-0038: identical convention to `readArray`/`readObject` —
+                // `depth` counts containers already entered; reject BEFORE
+                // entering one more when `depth >= max_depth`. The outermost
+                // container is entered at depth 0 (like `readValueDepth(.., 0)`),
+                // so for a given `max_depth` `skipValue` and `readValue` accept
+                // and reject exactly the same nesting.
+                var depth: usize = 0;
+                if (depth >= self.opts.max_depth) return error.MaxDepthExceeded;
+                depth += 1; // entered the outermost container
                 while (depth > 0) {
                     const t = try self.next();
                     switch (t.type) {
                         .object_start, .array_start => {
+                            if (depth >= self.opts.max_depth) return error.MaxDepthExceeded;
                             depth += 1;
-                            if (depth > self.opts.max_depth) return error.MaxDepthExceeded;
                         },
                         .object_end, .array_end => depth -= 1,
                         .eof => return error.UnexpectedEof,
@@ -250,7 +262,7 @@ pub const Tokenizer = struct {
         }
     }
 
-    fn scanString(self: *Tokenizer, start_line: u32, start_col: u32, start_pos: usize) TokenizerError!Token {
+    fn scanString(self: *Tokenizer, start_line: u64, start_col: u64, start_pos: usize) TokenizerError!Token {
         self.advance(); // consume opening quote
         self.string_buffer.clearRetainingCapacity();
 
@@ -363,7 +375,7 @@ pub const Tokenizer = struct {
         try self.string_buffer.appendSlice(self.allocator, buf[0..len]);
     }
 
-    fn scanTrue(self: *Tokenizer, start_line: u32, start_col: u32, start_pos: usize) TokenizerError!Token {
+    fn scanTrue(self: *Tokenizer, start_line: u64, start_col: u64, start_pos: usize) TokenizerError!Token {
         if (self.pos + 4 > self.input.len) return error.UnexpectedEof;
         if (!std.mem.eql(u8, self.input[self.pos..][0..4], "true")) {
             return error.UnexpectedToken;
@@ -379,7 +391,7 @@ pub const Tokenizer = struct {
         };
     }
 
-    fn scanFalse(self: *Tokenizer, start_line: u32, start_col: u32, start_pos: usize) TokenizerError!Token {
+    fn scanFalse(self: *Tokenizer, start_line: u64, start_col: u64, start_pos: usize) TokenizerError!Token {
         if (self.pos + 5 > self.input.len) return error.UnexpectedEof;
         if (!std.mem.eql(u8, self.input[self.pos..][0..5], "false")) {
             return error.UnexpectedToken;
@@ -395,7 +407,7 @@ pub const Tokenizer = struct {
         };
     }
 
-    fn scanNull(self: *Tokenizer, start_line: u32, start_col: u32, start_pos: usize) TokenizerError!Token {
+    fn scanNull(self: *Tokenizer, start_line: u64, start_col: u64, start_pos: usize) TokenizerError!Token {
         if (self.pos + 4 > self.input.len) return error.UnexpectedEof;
         if (!std.mem.eql(u8, self.input[self.pos..][0..4], "null")) {
             return error.UnexpectedToken;
@@ -411,7 +423,7 @@ pub const Tokenizer = struct {
         };
     }
 
-    fn scanNumber(self: *Tokenizer, start_line: u32, start_col: u32, start_pos: usize) TokenizerError!Token {
+    fn scanNumber(self: *Tokenizer, start_line: u64, start_col: u64, start_pos: usize) TokenizerError!Token {
         const num_start = self.pos;
 
         // Optional minus sign
@@ -504,9 +516,15 @@ fn readValueDepth(tokenizer: *Tokenizer, depth: u16) TokenizerError!json.Value {
 pub fn freeValue(allocator: std.mem.Allocator, value: json.Value) void {
     switch (value) {
         .null, .bool => {}, // no allocation
-        // SEC-0014: parseNumberToken now owns the digit buffer; lexeme is a
-        // borrowed slice into the tokenizer input/number buffer and is not freed.
-        .num => |n| allocator.free(n.digits),
+        // SEC-0014: `parseNumberToken` owns the digit buffer. SEC-0022:
+        // `parseNumberToken` now also owns `lexeme` (a fresh dupe, never an
+        // alias of the tokenizer's input or the reader's reused/freed
+        // `number_buffer`), and `lexeme` and `digits` are two distinct
+        // allocations, so both are freed exactly once here (no double-free).
+        .num => |n| {
+            if (n.lexeme.len > 0) allocator.free(n.lexeme);
+            allocator.free(n.digits);
+        },
         .str => |s| allocator.free(s),
         .arr => |arr| {
             for (arr) |item| {
@@ -524,13 +542,18 @@ pub fn freeValue(allocator: std.mem.Allocator, value: json.Value) void {
     }
 }
 
-/// Parse a number lexeme into a normalized `Number`. The returned `digits`
-/// slice is owned by `allocator` and must be freed via `freeValue`.
+/// Parse a number lexeme into a normalized `Number`. The returned `lexeme` and
+/// `digits` slices are BOTH owned by `allocator` and must be freed via
+/// `freeValue`.
 ///
 /// SEC-0014 / GAP-0001: build `digits` from the full mantissa (integer +
 /// fraction) so the value matches the canonical parser. QUAL-0012 / SEC-0004:
 /// accumulate the exponent with saturating arithmetic so a long exponent run
-/// clamps to the i32 limit instead of overflowing and panicking.
+/// clamps to the i32 limit instead of overflowing and panicking. SEC-0022: dupe
+/// `lexeme` into owned memory so the returned `Number` fully owns its bytes and
+/// outlives the tokenizer — the reader path's `token.bytes` aliases the
+/// `number_buffer` that is `clearRetainingCapacity()`'d on the next number and
+/// `deinit`'d with the tokenizer, so a borrowed `lexeme` was a use-after-free.
 fn parseNumberToken(allocator: std.mem.Allocator, lexeme: []const u8) TokenizerError!json.Number {
     var sign: i8 = 1;
     var start: usize = 0;
@@ -615,11 +638,15 @@ fn parseNumberToken(allocator: std.mem.Allocator, lexeme: []const u8) TokenizerE
         exp10 = 0;
     }
 
+    // SEC-0022: own the lexeme bytes (a distinct allocation from `digits`).
+    const owned_lexeme = allocator.dupe(u8, lexeme) catch return error.OutOfMemory;
+    errdefer allocator.free(owned_lexeme);
+
     const digits = allocator.dupe(u8, normalized) catch return error.OutOfMemory;
     digits_buf.deinit(allocator);
 
     return .{
-        .lexeme = lexeme,
+        .lexeme = owned_lexeme,
         .sign = sign,
         .digits = digits,
         .exp10 = exp10,
@@ -1040,10 +1067,12 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
         buf_len: usize,
         /// The underlying reader
         reader: ReaderType,
-        /// Current line number
-        line: u32,
-        /// Current column number
-        col: u32,
+        /// Current line number. SEC-0024: `u64` so a >4 GiB single-line stream
+        /// cannot overflow the counter on the per-byte `self.line += 1` /
+        /// `self.col += 1` increments.
+        line: u64,
+        /// Current column number. SEC-0024: widened to `u64` (see `line`).
+        col: u64,
         /// Total bytes read (for error reporting)
         total_read: usize,
         /// Options
@@ -1160,20 +1189,25 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
         /// Skip the current value. SEC-0002: fully iterative with a `usize`
         /// nesting `depth` checked against `opts.max_depth`, so a deeply nested
         /// stream returns `error.MaxDepthExceeded` instead of overflowing the
-        /// `u16` counter or the native stack.
+        /// `u16` counter or the native stack. QUAL-0038: uses the same depth
+        /// convention as `readArrayFromReader`/`readObjectFromReader` so the
+        /// same `max_depth` accepts/rejects the same nesting on both paths.
         pub fn skipValue(self: *Self) ReaderTokenizerError!void {
             const token = try self.next();
 
             switch (token.type) {
                 .object_start, .array_start => {
-                    var depth: usize = 1;
-                    if (depth > self.opts.max_depth) return error.MaxDepthExceeded;
+                    // QUAL-0038: `depth` counts containers already entered;
+                    // reject before entering one more when `depth >= max_depth`.
+                    var depth: usize = 0;
+                    if (depth >= self.opts.max_depth) return error.MaxDepthExceeded;
+                    depth += 1; // entered the outermost container
                     while (depth > 0) {
                         const t = try self.next();
                         switch (t.type) {
                             .object_start, .array_start => {
+                                if (depth >= self.opts.max_depth) return error.MaxDepthExceeded;
                                 depth += 1;
-                                if (depth > self.opts.max_depth) return error.MaxDepthExceeded;
                             },
                             .object_end, .array_end => depth -= 1,
                             .eof => return error.UnexpectedEof,
@@ -1244,7 +1278,7 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
             }
         }
 
-        fn scanString(self: *Self, start_line: u32, start_col: u32, start_pos: usize) ReaderTokenizerError!Token {
+        fn scanString(self: *Self, start_line: u64, start_col: u64, start_pos: usize) ReaderTokenizerError!Token {
             self.advance(); // consume opening quote
             self.string_buffer.clearRetainingCapacity();
 
@@ -1341,7 +1375,7 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
             try self.string_buffer.appendSlice(self.allocator, buf[0..len]);
         }
 
-        fn scanTrue(self: *Self, start_line: u32, start_col: u32, start_pos: usize) ReaderTokenizerError!Token {
+        fn scanTrue(self: *Self, start_line: u64, start_col: u64, start_pos: usize) ReaderTokenizerError!Token {
             const expected = "true";
             var i: usize = 0;
             while (i < expected.len) : (i += 1) {
@@ -1357,7 +1391,7 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
             };
         }
 
-        fn scanFalse(self: *Self, start_line: u32, start_col: u32, start_pos: usize) ReaderTokenizerError!Token {
+        fn scanFalse(self: *Self, start_line: u64, start_col: u64, start_pos: usize) ReaderTokenizerError!Token {
             const expected = "false";
             var i: usize = 0;
             while (i < expected.len) : (i += 1) {
@@ -1373,7 +1407,7 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
             };
         }
 
-        fn scanNull(self: *Self, start_line: u32, start_col: u32, start_pos: usize) ReaderTokenizerError!Token {
+        fn scanNull(self: *Self, start_line: u64, start_col: u64, start_pos: usize) ReaderTokenizerError!Token {
             const expected = "null";
             var i: usize = 0;
             while (i < expected.len) : (i += 1) {
@@ -1389,7 +1423,7 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
             };
         }
 
-        fn scanNumber(self: *Self, start_line: u32, start_col: u32, start_pos: usize) ReaderTokenizerError!Token {
+        fn scanNumber(self: *Self, start_line: u64, start_col: u64, start_pos: usize) ReaderTokenizerError!Token {
             self.number_buffer.clearRetainingCapacity();
 
             // First character already peeked
@@ -1798,4 +1832,153 @@ test "ReaderTokenizer surfaces IoError instead of EOF (QUAL-0014)" {
     var tokenizer = try readerTokenizer(allocator, &failing, .{});
     defer tokenizer.deinit();
     try std.testing.expectError(error.IoError, readValueFromReader(&tokenizer));
+}
+
+// SEC-0022: the reader-path number `lexeme` must be owned, not a borrowed slice
+// into the reused/freed `number_buffer`. Reading a multi-element array of numbers
+// previously left `arr[0].num.lexeme` aliasing the buffer, which the next number
+// scan `clearRetainingCapacity()`'d and overwrote (corruption) and `deinit`
+// freed (use-after-free). After the read completes, each element's `lexeme` must
+// still hold its own bytes, and freeing under `std.testing.allocator` must be
+// leak/double-free-clean.
+test "readValueFromReader owns each number lexeme (SEC-0022)" {
+    const allocator = std.testing.allocator;
+    const input = "[1.5,2.5,3.5]";
+    var reader: std.Io.Reader = .fixed(input);
+
+    // A tiny buffer guarantees the number buffer is reused across the three
+    // numbers (the bug's trigger), but even with the default buffer the
+    // `clearRetainingCapacity()` on each scan is enough to corrupt an aliased
+    // lexeme.
+    var tokenizer = try readerTokenizer(allocator, &reader, .{ .buffer_size = 4 });
+    defer tokenizer.deinit();
+
+    const value = try readValueFromReader(&tokenizer);
+    defer freeValue(allocator, value);
+
+    try std.testing.expect(value == .arr);
+    try std.testing.expectEqual(@as(usize, 3), value.arr.len);
+
+    // Each element's lexeme must still be its own bytes after all three numbers
+    // were decoded (the second/third scan must not have clobbered the first).
+    try std.testing.expect(value.arr[0] == .num);
+    try std.testing.expectEqualStrings("1.5", value.arr[0].num.lexeme);
+    try std.testing.expectEqualStrings("2.5", value.arr[1].num.lexeme);
+    try std.testing.expectEqualStrings("3.5", value.arr[2].num.lexeme);
+
+    // The lexeme must not alias the tokenizer's number buffer (which is freed on
+    // deinit) — proving the value outlives the reader.
+    const buf_ptr = @intFromPtr(tokenizer.number_buffer.items.ptr);
+    const buf_end = buf_ptr + tokenizer.number_buffer.capacity;
+    const lex_ptr = @intFromPtr(value.arr[0].num.lexeme.ptr);
+    try std.testing.expect(lex_ptr < buf_ptr or lex_ptr >= buf_end);
+}
+
+// SEC-0022 (UAF on serialize): the canonical exploit — read a value from a
+// reader, deinit the tokenizer (freeing number_buffer), then read each lexeme.
+// With the borrowed alias this read freed memory; with the fix the bytes are
+// owned by the value and survive the tokenizer's destruction.
+test "readValueFromReader number lexeme survives tokenizer deinit (SEC-0022)" {
+    const allocator = std.testing.allocator;
+    const input = "[1.5,2.5,3.5]";
+    var reader: std.Io.Reader = .fixed(input);
+
+    var tokenizer = try readerTokenizer(allocator, &reader, .{ .buffer_size = 4 });
+    const value = try readValueFromReader(&tokenizer);
+    defer freeValue(allocator, value);
+
+    // Destroy the tokenizer (frees number_buffer) BEFORE inspecting lexemes.
+    tokenizer.deinit();
+
+    try std.testing.expect(value == .arr);
+    try std.testing.expectEqualStrings("1.5", value.arr[0].num.lexeme);
+    try std.testing.expectEqualStrings("2.5", value.arr[1].num.lexeme);
+    try std.testing.expectEqualStrings("3.5", value.arr[2].num.lexeme);
+}
+
+// SEC-0024: the reader stream offset/line/col must not panic past 4 GiB. The
+// `Token.offset` and reader `line`/`col` counters must be wide enough (or
+// saturate) so a `total_read` beyond `maxInt(u32)` produces a defined token
+// instead of a checked-illegal-cast / overflow panic.
+test "Token offset/line/col are wide enough for >4GiB streams (SEC-0024)" {
+    // Type-level guarantee: the token offset field must hold a value larger than
+    // maxInt(u32) without truncation/panic. Constructing such a token must work.
+    const big: u64 = @as(u64, std.math.maxInt(u32)) + 100;
+    const tok = Token{
+        .type = .eof,
+        .bytes = "",
+        .line = std.math.maxInt(u32) + @as(u64, 5),
+        .col = std.math.maxInt(u32) + @as(u64, 7),
+        .offset = big,
+    };
+    try std.testing.expectEqual(big, tok.offset);
+    try std.testing.expect(tok.offset > std.math.maxInt(u32));
+    try std.testing.expect(tok.line > std.math.maxInt(u32));
+    try std.testing.expect(tok.col > std.math.maxInt(u32));
+
+    // Reproduce the offset-cast overflow path: a reader whose total_read is
+    // already past 4 GiB must emit its next token's offset without panicking.
+    const allocator = std.testing.allocator;
+    const input = "42";
+    var reader: std.Io.Reader = .fixed(input);
+    var tokenizer = try readerTokenizer(allocator, &reader, .{});
+    defer tokenizer.deinit();
+    tokenizer.total_read = @as(u64, std.math.maxInt(u32)) + 1; // simulate >4GiB consumed
+    tokenizer.line = std.math.maxInt(u32); // near the line ceiling
+    tokenizer.col = std.math.maxInt(u32); // near the col ceiling
+    const t = try tokenizer.next();
+    try std.testing.expectEqual(TokenType.number, t.type);
+    try std.testing.expect(t.offset > std.math.maxInt(u32));
+}
+
+// QUAL-0038: skipValue and readValue must accept/reject the SAME nesting depth
+// for a given max_depth. Build a document nested exactly at the limit and one
+// level deeper, and assert both entry points agree on the accept/reject verdict.
+test "skipValue and readValue agree on the depth boundary (QUAL-0038)" {
+    const allocator = std.testing.allocator;
+    const max_depth: u16 = 8;
+
+    // A document with `n` nested arrays: "[[[...]]]" with n '[' and n ']'.
+    const buildNested = struct {
+        fn make(a: std.mem.Allocator, n: usize) ![]u8 {
+            const buf = try a.alloc(u8, n * 2);
+            for (0..n) |i| {
+                buf[i] = '[';
+                buf[buf.len - 1 - i] = ']';
+            }
+            return buf;
+        }
+    }.make;
+
+    // Probe a range of nesting depths around the limit and require identical
+    // accept/reject decisions from readValue and skipValue.
+    var depth: usize = 1;
+    while (depth <= max_depth + 3) : (depth += 1) {
+        const doc = try buildNested(allocator, depth);
+        defer allocator.free(doc);
+
+        // readValue verdict.
+        var read_ok = true;
+        {
+            var tok = Tokenizer.init(allocator, doc, .{ .max_depth = max_depth });
+            defer tok.deinit();
+            if (readValue(&tok)) |v| {
+                freeValue(allocator, v);
+            } else |err| {
+                if (err == error.MaxDepthExceeded) read_ok = false else return err;
+            }
+        }
+
+        // skipValue verdict.
+        var skip_ok = true;
+        {
+            var tok = Tokenizer.init(allocator, doc, .{ .max_depth = max_depth });
+            defer tok.deinit();
+            if (tok.skipValue()) |_| {} else |err| {
+                if (err == error.MaxDepthExceeded) skip_ok = false else return err;
+            }
+        }
+
+        try std.testing.expectEqual(read_ok, skip_ok);
+    }
 }

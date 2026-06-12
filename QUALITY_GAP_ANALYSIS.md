@@ -911,7 +911,12 @@ minor semantic/observability gap. None affect the success path or normal inputs.
 - **Severity:** Low
 - **File:** src/tokenizer.zig:175-176 (above the new SEC-0002 doc at :177-181)
 - **Category:** maintainability
-- **Status:** Open
+- **Status:** Closed (cycle 2)
+- **Resolution:** The two stale lines ("Skip the current value (object, array, or
+  primitive)" / "Useful for efficiently skipping over values you don't need")
+  were deleted, leaving `skipValue` with a single coherent doc comment (the
+  SEC-0002 iterative-depth paragraph, now also noting the QUAL-0038 depth-bound
+  alignment). No code change.
 - **Evidence:**
 
   ```zig
@@ -932,8 +937,23 @@ minor semantic/observability gap. None affect the success path or normal inputs.
 - **Severity:** Low
 - **File:** src/tokenizer.zig:188 and :1169-1170 (`skipValue`) vs :630/:665 and reader twins :1515/:1550 (`readArray`/`readObject`)
 - **Category:** reliability
-- **Status:** Open
-- **Evidence:** `skipValue` starts `var depth: usize = 1;` and errors when `depth > self.opts.max_depth`; `readArray`/`readObject` start `depth` at 0 for the root and error when `depth >= max_depth`. The two public entry points therefore accept a slightly different maximum nesting for the same configured `max_depth`.
+- **Status:** Closed (cycle 2)
+- **Resolution:** Both `skipValue` implementations (in-memory and reader) were
+  rewritten to use the **identical depth convention** as
+  `readArray`/`readObject` and their reader twins: `depth` counts containers
+  *already entered* and is checked `depth >= max_depth` *before* entering one
+  more, with the outermost container entered at depth 0 (mirroring
+  `readValueDepth(.., 0)`). A new regression test "skipValue and readValue agree
+  on the depth boundary (QUAL-0038)" feeds documents nested across the whole
+  range `1..max_depth+3` and asserts `readValue` and `skipValue` return the
+  **same** accept/reject verdict at every depth. Note: an empirical trace showed
+  the prior `start-1, > max_depth` (skip) vs `start-0, >= max_depth` (read)
+  conventions were already arithmetically equivalent (both accept ≤ `max_depth`
+  containers, reject > `max_depth`), so this is a behavior-preserving
+  normalization that removes the *apparent* off-by-one and locks the equivalence
+  with a test — not a boundary-shifting change. Verified: full suite green
+  before and after, with the new test passing.
+- **Evidence:** `skipValue` started `var depth: usize = 1;` and errored when `depth > self.opts.max_depth`; `readArray`/`readObject` started `depth` at 0 for the root and errored when `depth >= max_depth`. The two conventions read as if they accept a slightly different maximum nesting for the same configured `max_depth` (though they are in fact equivalent).
 - **Why it matters:** Each path is self-consistent and neither overflows or panics (so this is not a crash), but for a given `max_depth` the build path and the skip path disagree on the exact boundary by one level — a subtle behavioral inconsistency that can surprise callers who rely on `skipValue` and `readValue` rejecting the same documents.
 - **Fix:** Normalize both to the same convention (e.g. both check `depth > max_depth` with `depth` counting containers entered), and add a test asserting `skipValue` and `readValue` reject/accept the same nesting boundary.
 - **Acceptance criteria:** A test feeding a document nested exactly at `max_depth` and at `max_depth + 1` produces the same accept/reject verdict from `readValue` and `skipValue`.

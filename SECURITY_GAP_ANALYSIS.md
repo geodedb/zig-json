@@ -939,7 +939,26 @@ following are **new** defects introduced or left by the cycle-1 changes.
   (`parseNumberToken(tokenizer.allocator, token.bytes)`).
 - **Category:** memory-safety (use-after-free / dangling pointer) — CWE-416,
   CWE-825. Regression introduced by the SEC-0014 / GAP-0001 ownership change.
-- **Status:** Open
+- **Status:** Closed (cycle 2)
+- **Resolution:** `parseNumberToken` now **dupes the lexeme into owned memory**
+  (a distinct allocation from `digits`), so every `Number` returned from
+  `readValue`/`readValueFromReader` fully owns both its `lexeme` and `digits`
+  bytes and outlives the tokenizer — the reader path's `lexeme` no longer aliases
+  the ephemeral `number_buffer` that `clearRetainingCapacity()` rewrites on the
+  next number and `deinit` frees. `freeValue` (`.num` arm) now frees **both**
+  `lexeme` and `digits`; because they are two separate `allocator.dupe`
+  allocations (never an interior alias of one another), each is freed exactly
+  once with no double-free. An `errdefer` frees the duped lexeme if the
+  subsequent `digits` dupe OOMs. The in-memory path is unchanged behaviorally
+  (its borrow into caller-owned input was already sound) but now also owns its
+  lexeme, keeping a single uniform ownership contract. Verified under
+  `std.testing.allocator`: "readValueFromReader owns each number lexeme
+  (SEC-0022)" reads `[1.5,2.5,3.5]` with a 4-byte buffer (forcing buffer reuse)
+  and asserts each element's `lexeme` is its own bytes and does not alias the
+  number buffer; "readValueFromReader number lexeme survives tokenizer deinit
+  (SEC-0022)" `deinit`s the tokenizer *before* reading the lexemes and asserts
+  the bytes are intact (the canonical UAF-on-serialize exploit). Before the fix
+  these read `"3.5"` (corruption) and poisoned/freed bytes (UAF) respectively.
 - **Evidence:**
 
 ```zig
@@ -1051,7 +1070,21 @@ in ReleaseFast.
 - **Category:** dos (panic) — CWE-190 (integer overflow). Pre-existing field
   widths; reachable specifically because the cycle-1 SEC-0002 work enabled
   bounded, indefinitely-long streaming reads from an attacker Reader.
-- **Status:** Open
+- **Status:** Closed (cycle 2)
+- **Resolution:** `Token.offset`, `Token.line`, and `Token.col` were **widened
+  from `u32` to `u64`**, as were the in-memory `Tokenizer.line`/`col`, the reader
+  `ReaderTokenizer.line`/`col`, and the `scanString`/`scanTrue`/`scanFalse`/
+  `scanNull`/`scanNumber` `start_line`/`start_col` parameters on both paths.
+  `total_read` was already `usize`, so `.offset = @intCast(self.total_read)` is
+  now a widening `usize`→`u64` cast that cannot panic on 64-bit (and fits on
+  32-bit), and the per-byte `self.col += 1` / `self.line += 1` increments no
+  longer overflow on a >4 GiB single line. Widening was the minimal clean fix and
+  did not ripple beyond the tokenizer (the parser does not consume these reader
+  fields). Public API stays source-compatible (the fields only grew). Verified by
+  "Token offset/line/col are wide enough for >4GiB streams (SEC-0024)", which
+  constructs a token with `offset`/`line`/`col` values past `maxInt(u32)` and
+  drives a reader whose `total_read` is pre-set beyond 4 GiB, asserting the next
+  token's offset emits without a checked-illegal-cast panic.
 - **Evidence:**
 
 ```zig
