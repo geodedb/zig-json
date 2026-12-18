@@ -2350,3 +2350,10 @@ test "SONNY-2768: pointer %XX decoding takes exactly two hex digits" {
     try std.testing.expectEqualStrings("a%_1b", decodePointerSegment("a%_1b", &buf).?);
     try std.testing.expectEqualStrings("a%-0b", decodePointerSegment("a%-0b", &buf).?);
 }
+
+test "SONNY-2780: percent escape at the end of a pointer segment" {
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("key/", decodePointerSegment("key%2F", &buf).?);
+    try std.testing.expectEqualStrings("%", decodePointerSegment("%25", &buf).?);
+    try std.testing.expectEqualStrings("%2", decodePointerSegment("%2", &buf).?);
+}

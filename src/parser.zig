@@ -488,7 +488,7 @@ const Parser = struct {
         while (self.peek()) |c| {
             if (c == '\\') {
                 self.advance();
-                const escaped = try self.parseEscape();
+                const escaped = if (self.opts.json5) try self.parseEscape5() else try self.parseEscape();
                 try result.appendSlice(self.alloc(), escaped);
             } else if (c == '"') {
                 self.advance();
@@ -1620,4 +1620,15 @@ test "SONNY-2768: parser accepts upper, lower and mixed case \\u hex" {
         defer doc.deinit();
         try std.testing.expectEqualStrings(c.want, doc.root.str);
     }
+}
+
+test "SONNY-2780: JSON5 hex escapes work in both quote styles" {
+    for ([_][]const u8{ "\"\\x41\"", "'\\x41'" }) |input| {
+        var err = ParseError.init();
+        var doc = try parse(std.testing.allocator, input, .{ .json5 = true }, &err);
+        defer doc.deinit();
+        try std.testing.expectEqualStrings("A", doc.root.str);
+    }
+    try expectParseInvalidEscape("\"\\x41\"", .{});
+    try expectParseInvalidEscape("\"\\xG1\"", .{ .json5 = true });
 }

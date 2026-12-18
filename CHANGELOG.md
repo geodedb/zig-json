@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.22] - 2026-12-18
+
+### Fixed
+
+- Async parsing combines escaped UTF-16 surrogate pairs and counts the decoded
+  bytes against the string limit. JSON5 accepts hexadecimal escapes in either
+  style of quoted string. Strict JSON continues to reject them (SONNY-2780).
+- Typed decoding preserves borrowed defaults and reports allocation failures.
+  Callers with exhaustive switches on `UnmarshalErrorKind` must handle
+  `.out_of_memory`. Encoding releases partially built values on error (SONNY-2449).
+
 ## [0.1.21] - 2026-11-15
 
 ### Changed
