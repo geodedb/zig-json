@@ -705,15 +705,6 @@ pub const AsyncParser = struct {
         while (self.pos < self.input.items.len) {
             const c = self.input.items[self.pos];
 
-            if (c == '"') {
-                self.advance();
-                return result.toOwnedSlice(self.allocator);
-            }
-
-            if (c < 0x20) {
-                return error.InvalidString;
-            }
-
             // Enforce the configured maximum decoded string length. This caps
             // unbounded buffer growth from a single oversized string (a DoS
             // guard) the same way the synchronous tokenizer does. Checked on the
@@ -723,6 +714,15 @@ pub const AsyncParser = struct {
             // error.StringTooLong (NQUAL-004).
             if (result.items.len > self.opts.max_string_len) {
                 return error.StringTooLong;
+            }
+
+            if (c == '"') {
+                self.advance();
+                return result.toOwnedSlice(self.allocator);
+            }
+
+            if (c < 0x20) {
+                return error.InvalidString;
             }
 
             if (c == '\\') {
@@ -752,17 +752,18 @@ pub const AsyncParser = struct {
                         self.bytes_since_yield += 4;
                         self.total_bytes_processed += 4;
 
-                        // Handle codepoint
-                        if (cp < 0x80) {
-                            try result.append(self.allocator, @intCast(cp));
-                        } else if (cp < 0x800) {
-                            try result.append(self.allocator, @intCast(0xC0 | (cp >> 6)));
-                            try result.append(self.allocator, @intCast(0x80 | (cp & 0x3F)));
-                        } else {
-                            try result.append(self.allocator, @intCast(0xE0 | (cp >> 12)));
-                            try result.append(self.allocator, @intCast(0x80 | ((cp >> 6) & 0x3F)));
-                            try result.append(self.allocator, @intCast(0x80 | (cp & 0x3F)));
-                        }
+                        var scalar: u21 = cp;
+                        if (cp >= 0xd800 and cp <= 0xdbff) {
+                            const tail = self.input.items[self.pos..];
+                            if (tail.len < 6 or !std.mem.eql(u8, tail[0..2], "\\u")) return error.InvalidEscape;
+                            const low = unicode.parseHex4(tail[2..6]) orelse return error.InvalidEscape;
+                            if (low < 0xdc00 or low > 0xdfff) return error.InvalidEscape;
+                            scalar = 0x10000 + (@as(u21, cp - 0xd800) << 10) + (low - 0xdc00);
+                            for (0..6) |_| self.advance();
+                        } else if (cp >= 0xdc00 and cp <= 0xdfff) return error.InvalidEscape;
+                        var bytes: [4]u8 = undefined;
+                        const n = unicode.encodeUtf8(scalar, &bytes) catch return error.InvalidEscape;
+                        try result.appendSlice(self.allocator, bytes[0..n]);
                         continue;
                     },
                     else => return error.InvalidEscape,
@@ -1701,5 +1702,47 @@ test "SONNY-2768: AsyncParser rejects \\u escapes that are not four hex digits" 
         try std.testing.expect(result == .completed);
         defer allocator.free(result.completed.str);
         try std.testing.expectEqualStrings("\xC3\xA9", result.completed.str);
+    }
+}
+
+test "SONNY-2780: async surrogate pairs form one scalar across input chunks" {
+    const a = std.testing.allocator;
+    var parser = AsyncParser.init(a, .{});
+    defer parser.deinit();
+    try parser.addInput("\"\\uD83D");
+    try parser.addInput("\\uDE00\"");
+    parser.endInput();
+    const value = parser.parse();
+    try std.testing.expect(value == .completed);
+    defer a.free(value.completed.str);
+    try std.testing.expectEqualStrings("😀", value.completed.str);
+    for ([_][]const u8{ "\"\\uD800\"", "\"\\uDC00\"", "\"\\uD800\\u0041\"", "\"\\uD800\\uD800\"" }) |bad| {
+        var invalid = AsyncParser.init(a, .{});
+        defer invalid.deinit();
+        try invalid.addInput(bad);
+        invalid.endInput();
+        const result = invalid.parse();
+        if (result == .completed) a.free(result.completed.str);
+        try std.testing.expect(result == .err);
+        try std.testing.expectEqual(ParseError.ErrorCode.invalid_escape, result.err.code);
+    }
+}
+
+test "SONNY-2780: final surrogate pair counts four decoded bytes" {
+    const a = std.testing.allocator;
+    for ([_]usize{ 3, 4 }) |limit| {
+        var parser = AsyncParser.init(a, .{ .max_string_len = limit });
+        defer parser.deinit();
+        try parser.addInput("\"\\uD83D\\uDE00\"");
+        parser.endInput();
+        const result = parser.parse();
+        defer if (result == .completed) a.free(result.completed.str);
+        if (limit == 3) {
+            try std.testing.expect(result == .err);
+            try std.testing.expectEqual(ParseError.ErrorCode.invalid_string, result.err.code);
+        } else {
+            try std.testing.expect(result == .completed);
+            try std.testing.expectEqualStrings("😀", result.completed.str);
+        }
     }
 }
