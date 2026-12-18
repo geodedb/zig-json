@@ -1286,7 +1286,9 @@ fn toValueInternal(allocator: std.mem.Allocator, value: anytype, options: Encode
             if (u.tag_type) |_| {
                 const tag_name = @tagName(value);
                 var members = try allocator.alloc(Member, 1);
+                errdefer allocator.free(members);
                 members[0].k = try allocator.dupe(u8, tag_name);
+                errdefer allocator.free(members[0].k);
 
                 inline for (u.fields) |field| {
                     if (std.mem.eql(u8, field.name, tag_name)) {
@@ -1320,8 +1322,14 @@ fn toValueInternal(allocator: std.mem.Allocator, value: anytype, options: Encode
 
             if (s.is_tuple) {
                 var arr = try allocator.alloc(Value, s.fields.len);
+                var built: usize = 0;
+                errdefer {
+                    for (arr[0..built]) |item| freeValue(allocator, item);
+                    allocator.free(arr);
+                }
                 inline for (s.fields, 0..) |field, i| {
                     arr[i] = try toValueInternal(allocator, @field(value, field.name), options, depth + 1);
+                    built += 1;
                 }
                 return .{ .arr = arr };
             } else {
@@ -1356,6 +1364,13 @@ fn toValueInternal(allocator: std.mem.Allocator, value: anytype, options: Encode
 
                 var members = try allocator.alloc(Member, count);
                 var idx: usize = 0;
+                errdefer {
+                    for (members[0..idx]) |member| {
+                        allocator.free(member.k);
+                        freeValue(allocator, member.v);
+                    }
+                    allocator.free(members);
+                }
                 inline for (s.fields) |field| {
                     if (field.name.len > 0 and field.name[0] == '_') continue;
                     const field_cfg = comptime getFieldConfig(T, field.name);
@@ -1387,6 +1402,7 @@ fn toValueInternal(allocator: std.mem.Allocator, value: anytype, options: Encode
                     if (present) {
                         const json_name = field_cfg.name orelse field.name;
                         members[idx].k = try allocator.dupe(u8, json_name);
+                        errdefer allocator.free(members[idx].k);
                         members[idx].v = try toValueInternal(allocator, fv, options, depth + 1);
                         idx += 1;
                     }
@@ -1400,8 +1416,14 @@ fn toValueInternal(allocator: std.mem.Allocator, value: anytype, options: Encode
                 return .{ .str = try allocator.dupe(u8, &value) };
             } else {
                 var vals = try allocator.alloc(Value, arr.len);
+                var built: usize = 0;
+                errdefer {
+                    for (vals[0..built]) |item| freeValue(allocator, item);
+                    allocator.free(vals);
+                }
                 for (&value, 0..) |item, i| {
                     vals[i] = try toValueInternal(allocator, item, options, depth + 1);
+                    built += 1;
                 }
                 return .{ .arr = vals };
             }
@@ -1421,8 +1443,14 @@ fn toValueInternal(allocator: std.mem.Allocator, value: anytype, options: Encode
                         return .{ .str = try allocator.dupe(u8, value) };
                     } else {
                         var vals = try allocator.alloc(Value, value.len);
+                        var built: usize = 0;
+                        errdefer {
+                            for (vals[0..built]) |item| freeValue(allocator, item);
+                            allocator.free(vals);
+                        }
                         for (value, 0..) |item, i| {
                             vals[i] = try toValueInternal(allocator, item, options, depth + 1);
+                            built += 1;
                         }
                         return .{ .arr = vals };
                     }
@@ -1489,6 +1517,12 @@ fn appendStructMembers(
     const T = @TypeOf(value);
     const s = @typeInfo(T).@"struct";
     var idx = start_idx;
+    errdefer {
+        for (members[start_idx..idx]) |member| {
+            allocator.free(member.k);
+            freeValue(allocator, member.v);
+        }
+    }
 
     inline for (s.fields) |field| {
         if (field.name.len > 0 and field.name[0] == '_') continue;
@@ -1518,6 +1552,7 @@ fn appendStructMembers(
         if (present) {
             const json_name = field_cfg.name orelse field.name;
             members[idx].k = try allocator.dupe(u8, json_name);
+            errdefer allocator.free(members[idx].k);
             members[idx].v = try toValueInternal(allocator, fv, options, depth + 1);
             idx += 1;
         }
@@ -3525,4 +3560,15 @@ test "encode respects custom max_depth" {
     const result = try encode(a, v, .{ .max_depth = 64 });
     defer a.free(result);
     try std.testing.expect(result.len > 0);
+}
+
+test "SONNY-2449: partial toValue trees release all built members" {
+    const Case = struct {
+        fn run(a: std.mem.Allocator) !void {
+            const T = struct { name: []const u8, items: []const []const u8, pair: [2]u32 };
+            const v = try toValue(a, T{ .name = "name", .items = &.{ "a", "b" }, .pair = .{ 1, 2 } }, .{});
+            defer freeValue(a, v);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }

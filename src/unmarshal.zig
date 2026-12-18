@@ -57,6 +57,7 @@ pub const UnmarshalErrorKind = enum {
     integer_overflow,
     duplicate_field,
     json_parse,
+    out_of_memory,
 };
 
 /// Detailed unmarshal error with JSON Pointer path and context
@@ -121,7 +122,7 @@ pub const UnmarshalOptions = struct {
 /// Parse JSON string and unmarshal to type T
 pub fn unmarshal(comptime T: type, allocator: std.mem.Allocator, input: []const u8) UnmarshalError!T {
     var err = json.ParseError.init();
-    var doc = json.parse(allocator, input, .{}, &err) catch return error.JsonParse;
+    var doc = json.parse(allocator, input, .{}, &err) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.JsonParse;
     defer doc.deinit();
 
     return fromValue(T, allocator, doc.root);
@@ -140,7 +141,8 @@ pub fn fromValueWithOptions(comptime T: type, allocator: std.mem.Allocator, valu
 /// Parse JSON and unmarshal with detailed error information
 pub fn unmarshalWithInfo(comptime T: type, allocator: std.mem.Allocator, input: []const u8) UnmarshalResult(T) {
     var err = json.ParseError.init();
-    var doc = json.parse(allocator, input, .{}, &err) catch {
+    var doc = json.parse(allocator, input, .{}, &err) catch |e| {
+        if (e == error.OutOfMemory) return .{ .err = .{ .path = "", .kind = .out_of_memory, .message = "Out of memory" } };
         return .{ .err = .{
             .path = "",
             .kind = .json_parse,
@@ -173,7 +175,7 @@ fn fromValueInternal(comptime T: type, allocator: std.mem.Allocator, value: Valu
 
     // Check for custom unmarshaler first
     if (comptime encode_mod.hasJsonUnmarshal(T)) {
-        return T.jsonUnmarshal(allocator, value) catch return error.InvalidFormat;
+        return T.jsonUnmarshal(allocator, value) catch |err| return if (@as(anyerror, err) == error.OutOfMemory) error.OutOfMemory else error.InvalidFormat;
     }
 
     switch (info) {
@@ -207,7 +209,7 @@ fn fromValueInternal(comptime T: type, allocator: std.mem.Allocator, value: Valu
                     if (ptr.child == u8) {
                         // String type - decode based on binary format
                         if (value != .str) return error.TypeMismatch;
-                        return decodeBinary(allocator, value.str, opts.default_binary_format) catch return error.InvalidFormat;
+                        return decodeBinary(allocator, value.str, opts.default_binary_format) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.InvalidFormat;
                     } else {
                         // Array of other type
                         if (value != .arr) return error.TypeMismatch;
@@ -311,7 +313,8 @@ fn fromValueInternalWithPath(comptime T: type, allocator: std.mem.Allocator, val
 
     // Check for custom unmarshaler first
     if (comptime encode_mod.hasJsonUnmarshal(T)) {
-        const result = T.jsonUnmarshal(allocator, value) catch {
+        const result = T.jsonUnmarshal(allocator, value) catch |err| {
+            if (@as(anyerror, err) == error.OutOfMemory) return .{ .err = makePathError(allocator, path, .out_of_memory, "Out of memory", null, null) };
             return .{ .err = makePathError(allocator, path, .invalid_format, "Custom unmarshaler failed", @typeName(T), valueTypeName(value)) };
         };
         return .{ .ok = result };
@@ -366,7 +369,8 @@ fn fromValueInternalWithPath(comptime T: type, allocator: std.mem.Allocator, val
                         if (value != .str) {
                             return .{ .err = makePathError(allocator, path, .type_mismatch, "Type mismatch", "string", valueTypeName(value)) };
                         }
-                        const result = decodeBinary(allocator, value.str, opts.default_binary_format) catch {
+                        const result = decodeBinary(allocator, value.str, opts.default_binary_format) catch |e| {
+                            if (e == error.OutOfMemory) return .{ .err = makePathError(allocator, path, .out_of_memory, "Out of memory", null, null) };
                             return .{ .err = makePathError(allocator, path, .invalid_format, "Binary decode failed", null, null) };
                         };
                         return .{ .ok = result };
@@ -375,7 +379,7 @@ fn fromValueInternalWithPath(comptime T: type, allocator: std.mem.Allocator, val
                             return .{ .err = makePathError(allocator, path, .type_mismatch, "Type mismatch", "array", valueTypeName(value)) };
                         }
                         var result = allocator.alloc(ptr.child, value.arr.len) catch {
-                            return .{ .err = makePathError(allocator, path, .type_mismatch, "Out of memory", null, null) };
+                            return .{ .err = makePathError(allocator, path, .out_of_memory, "Out of memory", null, null) };
                         };
                         // This function returns a result union (not an error union),
                         // so errdefer does not fire on `.err` returns. Free the
@@ -386,7 +390,7 @@ fn fromValueInternalWithPath(comptime T: type, allocator: std.mem.Allocator, val
                             const item_path = pointer.appendIndex(path, i, allocator) catch {
                                 for (result[0..built]) |*el| freeInternal(ptr.child, allocator, el);
                                 allocator.free(result);
-                                return .{ .err = makePathError(allocator, path, .type_mismatch, "Out of memory building path", null, null) };
+                                return .{ .err = makePathError(allocator, path, .out_of_memory, "Out of memory building path", null, null) };
                             };
                             defer allocator.free(item_path);
 
@@ -408,7 +412,7 @@ fn fromValueInternalWithPath(comptime T: type, allocator: std.mem.Allocator, val
                 },
                 .one => {
                     const ptr_val = allocator.create(ptr.child) catch {
-                        return .{ .err = makePathError(allocator, path, .type_mismatch, "Out of memory", null, null) };
+                        return .{ .err = makePathError(allocator, path, .out_of_memory, "Out of memory", null, null) };
                     };
                     errdefer allocator.destroy(ptr_val);
                     const child_result = fromValueInternalWithPath(ptr.child, allocator, value, opts, path);
@@ -457,7 +461,7 @@ fn fromValueInternalWithPath(comptime T: type, allocator: std.mem.Allocator, val
                 for (value.arr, 0..) |item, i| {
                     const item_path = pointer.appendIndex(path, i, allocator) catch {
                         for (result[0..built]) |*el| freeInternal(arr.child, allocator, el);
-                        return .{ .err = makePathError(allocator, path, .type_mismatch, "Out of memory building path", null, null) };
+                        return .{ .err = makePathError(allocator, path, .out_of_memory, "Out of memory building path", null, null) };
                     };
                     defer allocator.free(item_path);
 
@@ -1080,7 +1084,7 @@ fn unmarshalStructWithPath(
             } else if (matchFieldName(member.k, json_name, opts.match_case_insensitive)) {
                 const field_path = pointer.append(path, json_name, allocator) catch {
                     freePopulatedFields(T, s, allocator, &result, fields_owned);
-                    return .{ .err = makePathError(allocator, path, .type_mismatch, "Out of memory building path", null, null) };
+                    return .{ .err = makePathError(allocator, path, .out_of_memory, "Out of memory building path", null, null) };
                 };
                 defer allocator.free(field_path);
 
@@ -1188,7 +1192,7 @@ fn tryUnmarshalInlineStructMemberWithPath(
             }
         } else if (matchFieldName(member.k, json_name, opts.match_case_insensitive)) {
             const field_path = pointer.append(path, json_name, allocator) catch {
-                return .{ .err = makePathError(allocator, path, .type_mismatch, "Out of memory building path", null, null) };
+                return .{ .err = makePathError(allocator, path, .out_of_memory, "Out of memory building path", null, null) };
             };
             defer allocator.free(field_path);
 
@@ -1230,7 +1234,7 @@ fn unmarshalTaggedUnionWithPath(
                 return .{ .ok = @unionInit(T, field.name, {}) };
             } else {
                 const field_path = pointer.append(path, field.name, allocator) catch {
-                    return .{ .err = makePathError(allocator, path, .type_mismatch, "Out of memory building path", null, null) };
+                    return .{ .err = makePathError(allocator, path, .out_of_memory, "Out of memory building path", null, null) };
                 };
                 defer allocator.free(field_path);
 
@@ -1385,6 +1389,40 @@ fn matchFieldName(json_key: []const u8, comptime field_name: []const u8, case_in
 // Memory freeing
 // ============================================================================
 
+// Missing fields borrow their compile-time defaults. Compare addresses,
+// never contents: an explicitly supplied equal string is still owned.
+fn usesOnlyDefaultStorage(comptime T: type, current: T, default: T) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => |ptr| switch (ptr.size) {
+            .slice => current.ptr == default.ptr,
+            .one => current == default,
+            else => false,
+        },
+        .optional => |opt| if (current) |v| if (default) |d| usesOnlyDefaultStorage(opt.child, v, d) else false else true,
+        .@"struct" => |s| {
+            inline for (s.fields) |field| {
+                if (!usesOnlyDefaultStorage(field.type, @field(current, field.name), @field(default, field.name))) return false;
+            }
+            return true;
+        },
+        .array => |arr| {
+            for (current, default) |value, original| {
+                if (!usesOnlyDefaultStorage(arr.child, value, original)) return false;
+            }
+            return true;
+        },
+        .@"union" => |u| {
+            if (u.tag_type == null) return false;
+            if (std.meta.activeTag(current) != std.meta.activeTag(default)) return false;
+            switch (current) {
+                inline else => |payload, tag| return usesOnlyDefaultStorage(@TypeOf(payload), payload, @field(default, @tagName(tag))),
+            }
+        },
+        // Scalars have no allocations to release.
+        else => true,
+    };
+}
+
 fn freeInternal(comptime T: type, allocator: std.mem.Allocator, value: *T) void {
     const info = @typeInfo(T);
 
@@ -1397,14 +1435,6 @@ fn freeInternal(comptime T: type, allocator: std.mem.Allocator, value: *T) void 
             // such a field could be unmarshaled at all: json.free and the
             // ASR-011 cleanup instantiate this for every field.
             //
-            // Not every field json.free reaches was allocated by unmarshal,
-            // though. A field absent from the input keeps its struct default,
-            // which is static memory, and freeing it panics with "Invalid free":
-            // for example `[]const []const u8 = &.{ "a", "b" }`, the same
-            // pre-existing defect as a `[]const u8 = "dflt"` default. (The
-            // ASR-011 cleanup frees only the fields unmarshal populated, so it
-            // is unaffected.) Until that is fixed, decode such structs into an
-            // arena, or give their pointer fields only empty or null defaults.
             switch (ptr.size) {
                 .slice => {
                     if (ptr.child != u8) {
@@ -1425,7 +1455,10 @@ fn freeInternal(comptime T: type, allocator: std.mem.Allocator, value: *T) void 
 
         .@"struct" => |s| {
             inline for (s.fields) |field| {
-                freeInternal(field.type, allocator, &@field(value.*, field.name));
+                if (comptime field.default_value_ptr) |default_ptr| {
+                    const default_val: *const field.type = @ptrCast(@alignCast(default_ptr));
+                    if (!usesOnlyDefaultStorage(field.type, @field(value.*, field.name), default_val.*)) freeInternal(field.type, allocator, &@field(value.*, field.name));
+                } else freeInternal(field.type, allocator, &@field(value.*, field.name));
             }
         },
 
@@ -2472,4 +2505,54 @@ test "SONNY-2443: failures free the []const and *const fields already built (ASR
             },
         }
     }
+}
+
+test "SONNY-2449: static and supplied equal defaults have distinct ownership" {
+    const T = struct { name: []const u8 = "dflt", list: []const []const u8 = &.{ "a", "b" } };
+    for ([_][]const u8{ "{}", "{\"name\":\"dflt\",\"list\":[\"a\",\"b\"]}" }) |input| {
+        var got = try unmarshal(T, std.testing.allocator, input);
+        defer free(T, std.testing.allocator, &got);
+        try std.testing.expectEqualStrings("dflt", got.name);
+        try std.testing.expectEqualStrings("b", got.list[1]);
+    }
+}
+test "SONNY-2449: allocator failures are distinct from invalid input" {
+    var fail = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    const a = fail.allocator();
+    try std.testing.expectError(error.OutOfMemory, unmarshal([]const u8, a, "\"ok\""));
+    try std.testing.expectError(error.OutOfMemory, fromValue([]const u8, a, .{ .str = "ok" }));
+    try std.testing.expectEqual(UnmarshalErrorKind.out_of_memory, unmarshalWithInfo([]const u8, a, "\"ok\"").err.kind);
+}
+
+test "SONNY-2449: nested defaults borrow their pointer fields" {
+    const Nested = struct { label: []const u8, count: u32 };
+    const Choice = union(enum) { text: []const u8, number: u32 };
+    const T = struct {
+        child: ?Nested = .{ .label = "label", .count = 4 },
+        items: [2][]const u8 = .{ "a", "b" },
+        choice: Choice = .{ .text = "tag" },
+        ptr: ?*const u32 = &@as(u32, 7),
+    };
+    for ([_][]const u8{
+        "{}",
+        "{\"child\":{\"label\":\"label\",\"count\":4},\"items\":[\"a\",\"b\"],\"choice\":{\"text\":\"tag\"},\"ptr\":7}",
+    }) |input| {
+        var got = try unmarshal(T, std.testing.allocator, input);
+        defer free(T, std.testing.allocator, &got);
+        try std.testing.expectEqualStrings("label", got.child.?.label);
+        try std.testing.expectEqualStrings("b", got.items[1]);
+        try std.testing.expectEqualStrings("tag", got.choice.text);
+        try std.testing.expectEqual(7, got.ptr.?.*);
+    }
+}
+
+test "SONNY-2449: custom unmarshaler allocation failure keeps its error kind" {
+    const Custom = struct {
+        pub fn jsonUnmarshal(_: std.mem.Allocator, _: Value) error{OutOfMemory}!@This() {
+            return error.OutOfMemory;
+        }
+    };
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.OutOfMemory, unmarshal(Custom, a, "null"));
+    try std.testing.expectEqual(UnmarshalErrorKind.out_of_memory, unmarshalWithInfo(Custom, a, "null").err.kind);
 }

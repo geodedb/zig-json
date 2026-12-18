@@ -327,6 +327,11 @@ switch (result) {
 }
 ```
 
+When allocation fails, check `info.kind == .out_of_memory`. This includes
+failures while decoding a tagged union or constructing the path. The path
+may be empty if allocation failed before the decoder could retain it.
+Include this case in exhaustive switches over `UnmarshalErrorKind`.
+
 ### `fromValue`
 
 Unmarshal from existing Value tree:
@@ -346,6 +351,12 @@ Free memory allocated during unmarshaling:
 ```zig
 pub fn free(comptime T: type, allocator: std.mem.Allocator, value: *T) void
 ```
+
+Call `json.free` once on the original decoded value using the same allocator.
+An omitted field can borrow a static slice or pointer from its declared
+default. Cleanup skips that storage, including optional pointers. A supplied
+value with the same contents still owns its decoded allocation. Preserve
+the original pointers until cleanup.
 
 ### Custom Unmarshaler
 
