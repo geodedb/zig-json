@@ -320,6 +320,12 @@ const Parser = struct {
 
         self.advance();
 
+        // JSON5 permits a null escape only when no decimal digit follows.
+        if (c == '0' and std.ascii.isDigit(self.peek() orelse 0)) {
+            self.setError(.InvalidEscape);
+            return error.JsonParse;
+        }
+
         return switch (c) {
             '"' => "\"",
             '\'' => "'",
@@ -355,9 +361,7 @@ const Parser = struct {
         self.pos += 2;
         self.col += 2;
 
-        const result = try self.alloc().alloc(u8, 1);
-        result[0] = byte;
-        return result;
+        return self.encodeEscapedScalar(byte);
     }
 
     fn parseNull(self: *Parser) !Value {
@@ -587,6 +591,10 @@ const Parser = struct {
             return error.JsonParse;
         }
 
+        return self.encodeEscapedScalar(codepoint);
+    }
+
+    fn encodeEscapedScalar(self: *Parser, codepoint: u21) ![]const u8 {
         var buf: [4]u8 = undefined;
         const len = std.unicode.utf8Encode(codepoint, &buf) catch {
             self.setError(.InvalidSurrogate);
@@ -1631,4 +1639,32 @@ test "SONNY-2780: JSON5 hex escapes work in both quote styles" {
     }
     try expectParseInvalidEscape("\"\\x41\"", .{});
     try expectParseInvalidEscape("\"\\xG1\"", .{ .json5 = true });
+}
+
+test "SONNY-2780: JSON5 hex escapes encode Unicode characters in UTF-8" {
+    const digits = "0123456789abcdef";
+    for ([_]u8{ '\'', '"' }) |quote| {
+        for (0..256) |cp| {
+            const input = [_]u8{ quote, '\\', 'x', digits[cp >> 4], digits[cp & 15], quote };
+            var err = ParseError.init();
+            var doc = try parse(std.testing.allocator, &input, .{ .json5 = true }, &err);
+            defer doc.deinit();
+            try std.testing.expect(std.unicode.utf8ValidateSlice(doc.root.str));
+            try std.testing.expectEqual(@as(u21, @intCast(cp)), try std.unicode.utf8Decode(doc.root.str));
+        }
+    }
+}
+
+test "SONNY-2780: JSON5 null escape cannot precede a decimal digit" {
+    for ([_]u8{ '\'', '"' }) |quote| {
+        for ("0123456789") |digit| {
+            const input = [_]u8{ quote, '\\', '0', digit, quote };
+            try expectParseInvalidEscape(&input, .{ .json5 = true });
+        }
+        const valid = [_]u8{ quote, '\\', '0', 'a', '\\', '0', quote };
+        var err = ParseError.init();
+        var doc = try parse(std.testing.allocator, &valid, .{ .json5 = true }, &err);
+        defer doc.deinit();
+        try std.testing.expectEqualStrings("\x00a\x00", doc.root.str);
+    }
 }
