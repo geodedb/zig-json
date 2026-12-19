@@ -7,7 +7,7 @@
         ci install-deps help
 
 # Default target
-all: build test-unit test-vectors test-conformance
+all: build test-all
 
 # ============================================================
 # Build Targets
@@ -26,12 +26,14 @@ test-unit:
 	zig build test --summary all
 
 test-vectors:
-	zig build test-vectors --summary all
+	zig build test-data --summary all
 
 test-conformance:
-	zig build test-conformance --summary all
+	zig build test-accept --summary all
+	zig build test-schema --summary all
 
-test-all: test-unit test-vectors test-conformance
+test-all:
+	zig build test-all --summary all
 
 # ============================================================
 # Optimization Variant Testing
@@ -134,8 +136,8 @@ help:
 	@echo "Testing:"
 	@echo "  test                   - Run unit tests and test vectors"
 	@echo "  test-unit              - Run unit tests only"
-	@echo "  test-vectors           - Run RFC/spec test vectors"
-	@echo "  test-conformance       - Run conformance tests"
+	@echo "  test-vectors           - Run edge-case test vectors"
+	@echo "  test-conformance       - Run acceptance and JSON Schema tests"
 	@echo "  test-all               - Run all test suites"
 	@echo ""
 	@echo "Optimization Testing:"
