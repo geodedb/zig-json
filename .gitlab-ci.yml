@@ -246,9 +246,10 @@ hook-env-regression:
   image: python:3.15-slim-bookworm
   tags: [company, linux, x86]
   before_script:
-    - apt-get -o Acquire::Retries=5 update -qq && { apt-get -o Acquire::Retries=5 install -y --no-install-recommends git || { apt-get -o Acquire::Retries=5 update -qq && apt-get -o Acquire::Retries=5 install -y --no-install-recommends --fix-missing git; }; }
+    - apt-get -o Acquire::Retries=5 update -qq && { apt-get -o Acquire::Retries=5 install -y --no-install-recommends git make || { apt-get -o Acquire::Retries=5 update -qq && apt-get -o Acquire::Retries=5 install -y --no-install-recommends --fix-missing git; }; }
   script:
     - python3 scripts/test_hook_env.py
+    - python3 scripts/test_make_tests.py
 
 # Exercise the archive consumers receive after Zig applies manifest .paths.
 test-source-package:
