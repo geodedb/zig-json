@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- JSON and JSON5 number parsing now propagates allocation failures while
+  building the digit buffer. Typed callers receive `OutOfMemory` or the
+  detailed `out_of_memory` result (SONNY-2449).
+
 ## [0.1.22] - 2026-12-18
 
 ### Fixed

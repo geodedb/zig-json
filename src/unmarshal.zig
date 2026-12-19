@@ -2556,3 +2556,24 @@ test "SONNY-2449: custom unmarshaler allocation failure keeps its error kind" {
     try std.testing.expectError(error.OutOfMemory, unmarshal(Custom, a, "null"));
     try std.testing.expectEqual(UnmarshalErrorKind.out_of_memory, unmarshalWithInfo(Custom, a, "null").err.kind);
 }
+
+test "SONNY-2449: numeric decoding preserves every parser allocation failure" {
+    const Case = struct {
+        fn run(allocator: std.mem.Allocator, detailed: bool) !void {
+            const input = "0." ++ "123456789" ** 32;
+            if (!detailed) {
+                _ = try unmarshal(f64, allocator, input);
+                return;
+            }
+            switch (unmarshalWithInfo(f64, allocator, input)) {
+                .ok => {},
+                .err => |err| {
+                    try std.testing.expectEqual(UnmarshalErrorKind.out_of_memory, err.kind);
+                    return error.OutOfMemory;
+                },
+            }
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{false});
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{true});
+}

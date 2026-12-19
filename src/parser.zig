@@ -674,10 +674,7 @@ const Parser = struct {
                     self.setError(.InvalidNumber);
                     return error.JsonParse;
                 };
-                const num = number_mod.parseNumber(try self.alloc().dupe(u8, decimal_str), self.alloc()) catch {
-                    self.setError(.InvalidNumber);
-                    return error.JsonParse;
-                };
+                const num = try number_mod.parseNumber(try self.alloc().dupe(u8, decimal_str), self.alloc());
                 return .{ .num = .{ .lexeme = lexeme_copy, .sign = num.sign, .digits = num.digits, .exp10 = num.exp10 } };
             }
         }
@@ -704,10 +701,7 @@ const Parser = struct {
             }
             const lexeme = self.input[start..self.pos];
             const lexeme_copy = try self.alloc().dupe(u8, lexeme);
-            const num = number_mod.parseNumber(lexeme_copy, self.alloc()) catch {
-                self.setError(.InvalidNumber);
-                return error.JsonParse;
-            };
+            const num = try number_mod.parseNumber(lexeme_copy, self.alloc());
             return .{ .num = num };
         }
 
@@ -764,10 +758,7 @@ const Parser = struct {
         const lexeme = self.input[start..self.pos];
         const lexeme_copy = try self.alloc().dupe(u8, lexeme);
 
-        const num = number_mod.parseNumber(lexeme_copy, self.alloc()) catch {
-            self.setError(.InvalidNumber);
-            return error.JsonParse;
-        };
+        const num = try number_mod.parseNumber(lexeme_copy, self.alloc());
 
         return .{ .num = num };
     }
@@ -1666,5 +1657,28 @@ test "SONNY-2780: JSON5 null escape cannot precede a decimal digit" {
         var doc = try parse(std.testing.allocator, &valid, .{ .json5 = true }, &err);
         defer doc.deinit();
         try std.testing.expectEqualStrings("\x00a\x00", doc.root.str);
+    }
+}
+
+test "SONNY-2449: digit allocation failures never become syntax errors" {
+    const Case = struct {
+        fn run(allocator: std.mem.Allocator, input: []const u8, json5: bool) !void {
+            var err = ParseError.init();
+            var doc = try parse(allocator, input, .{ .json5 = json5 }, &err);
+            defer doc.deinit();
+            try std.testing.expect(doc.root == .num);
+        }
+    };
+    const digits = "123456789" ** 32;
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{ "0." ++ digits, false });
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{ "." ++ digits, true });
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{ "0x123456789abcdef", true });
+}
+
+test "SONNY-2449: malformed numbers still report syntax errors" {
+    for ([_][]const u8{ "1e+", "0x", ".e2" }) |input| {
+        var err = ParseError.init();
+        try std.testing.expectError(error.JsonParse, parse(std.testing.allocator, input, .{ .json5 = true }, &err));
+        try std.testing.expectEqual(.InvalidNumber, err.code);
     }
 }
