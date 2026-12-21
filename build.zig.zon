@@ -1,16 +1,16 @@
 .{
     .name = .json,
-    .version = "0.1.22",
+    .version = "0.1.23",
     .minimum_zig_version = "0.16.0",
     .fingerprint = 0x6b072545e19eebb4,
     .dependencies = .{
         .uri = .{
-            .url = "git+https://gitlab.com/devnw/zig/uri.git?ref=v0.1.17#5dcd7d203ad3b81de01a31c28e8c396f45c6b50e",
-            .hash = "uri-0.1.17-zVvOseOkAgC_LhhYsTrPtJvjRDPzhvL4hJLoEDA2XwdW",
+            .url = "git+https://gitlab.devnw.com/zig/uri.git?ref=v0.1.18#92483b588e394326f2d29e72dd357b906b71eacd",
+            .hash = "uri-0.1.18-zVvOseOkAgA8gA9iSAe4bSV1b7KYV5jF4seTe35Gu5LJ",
         },
         .thread_pool = .{
-            .url = "git+https://gitlab.com/devnw/zig/thread-pool.git?ref=v0.2.11#666b7ac0cc8b92d5773df5e79ea4fd421bd77e99",
-            .hash = "thread_pool-0.2.11-11B1Bk2GegC5mn18xNrkmF0lMrgrWqijO7PXmftrkuSe",
+            .url = "git+https://gitlab.devnw.com/zig/thread-pool.git?ref=v0.2.12#b748ea2d92f93a5a6d3d06a09ab68d826843dc4c",
+            .hash = "thread_pool-0.2.12-11B1BhuZegCe49NH3tHneX-Q3yo4aXD4jaUJi5c654Jt",
         },
     },
     .paths = .{

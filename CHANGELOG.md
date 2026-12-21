@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.23] - 2026-12-21
+
+### Changed
+
+- Align uri v0.1.18, thread-pool v0.2.12 for Geode (SONNY-6477).
+
 ### Fixed
 
 - JSON and JSON5 number parsing now propagates allocation failures while
