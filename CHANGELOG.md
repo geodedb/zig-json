@@ -32,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   have, does as well (SONNY-8483).
 - A remote JSON-LD context is the `@context` of its document. A document
   without one fails with `InvalidRemoteContext` (SONNY-8483).
+- JSON-LD contexts with scoped contexts or `@propagate` fail with
+  `ScopedContextNotSupported` (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

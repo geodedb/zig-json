@@ -124,6 +124,10 @@ pub const Error = error{
     /// the one an `@import` refers to has another value in it than an object.
     /// JSON-LD 1.1 calls it "invalid remote context".
     InvalidRemoteContext,
+    /// A term has a context of its own (`@context` in its definition), or a
+    /// context does not apply to nested nodes (`"@propagate": false`). Neither
+    /// is implemented, and ignoring them would give terms another meaning.
+    ScopedContextNotSupported,
     /// N-Quads output needs an IRI that contains a character N-Quads does not
     /// allow in one (a control character, a space or any of <>"{}|^`\).
     InvalidIri,
@@ -1090,7 +1094,7 @@ pub const Processor = struct {
     ///
     /// A term that is protected in `active_context` can only be defined again
     /// with the same definition. Property-scoped contexts, which JSON-LD 1.1
-    /// exempts from this, are not implemented, so there is no exception.
+    /// exempts from this, are not supported, so there is no exception.
     fn processContextPart(
         self: *Self,
         active_context: *Context,
@@ -1240,6 +1244,9 @@ pub const Processor = struct {
                     } else if (std.mem.eql(u8, member.k, Keywords.import_kw)) {
                         // Already handled above.
                         continue;
+                    } else if (std.mem.eql(u8, member.k, Keywords.propagate)) {
+                        // True is the default.
+                        if (member.v != .bool or !member.v.bool) return Error.ScopedContextNotSupported;
                     } else if (std.mem.eql(u8, member.k, Keywords.base)) {
                         // Handle @base
                         if (member.v == .str and !part.remote) {
@@ -1368,6 +1375,7 @@ pub const Processor = struct {
                 term_def.protected = try protectedMember(obj) orelse protected_default;
                 for (obj) |member| {
                     try self.spend(1, if (member.v == .str) member.v.str.len else 0);
+                    if (std.mem.eql(u8, member.k, Keywords.context)) return Error.ScopedContextNotSupported;
                     if (std.mem.eql(u8, member.k, Keywords.id)) {
                         if (member.v == .str) {
                             try self.setText(&term_def.iri, member.v.str);
@@ -3711,4 +3719,31 @@ test "SONNY-8483: a remote context is the @context of its document" {
         try std.testing.expectEqualStrings("http://a.example/a", expanded.obj[0].k);
         try std.testing.expectEqualStrings("b", expanded.obj[1].k);
     }
+}
+
+test "SONNY-8483: scoped contexts are an error" {
+    const allocator = std.testing.allocator;
+    const documents = [_][]const u8{
+        // Property-scoped, type-scoped, and one that only removes terms
+        \\{"@context":{"p":{"@id":"http://a.example/p","@context":{"q":"http://a.example/q"}}},"p":{"q":"x"}}
+        ,
+        \\{"@context":{"T":{"@id":"http://a.example/T","@context":{"q":"http://a.example/q"}}},"@type":"T","q":"x"}
+        ,
+        \\{"@context":{"p":{"@id":"http://a.example/p","@context":null}}}
+        ,
+        \\{"@context":{"@propagate":false,"q":"http://a.example/q"},"q":"x"}
+        ,
+    };
+    for (documents) |text| {
+        errdefer std.debug.print("document: {s}\n", .{text});
+        var err = json.ParseError.init();
+        var doc = try json.parse(allocator, text, .{}, &err);
+        defer doc.deinit();
+        try std.testing.expectError(Error.ScopedContextNotSupported, expand(allocator, doc.root, .{}));
+        try std.testing.expectError(Error.ScopedContextNotSupported, toNQuads(allocator, doc.root, .{}));
+    }
+    var err = json.ParseError.init();
+    var doc = try json.parse(allocator, "{\"@context\":{\"@propagate\":true},\"@id\":\"http://a.example/\"}", .{}, &err);
+    defer doc.deinit();
+    freeValue(allocator, try expand(allocator, doc.root, .{}));
 }
