@@ -124,6 +124,8 @@ pub const Error = error{
     InvalidIri,
     /// N-Quads output needs a blank node label that is not one by its grammar.
     InvalidBlankNodeLabel,
+    /// Processing one document needed more than `Options.max_operations`.
+    ProcessingLimitExceeded,
 };
 
 /// JSON-LD processing options
@@ -143,6 +145,17 @@ pub const Options = struct {
     /// deeply nested document returns `error.MaxDepthExceeded` instead of
     /// overflowing the stack. The default matches the core parser's nesting cap.
     max_depth: u32 = 256,
+    /// Work allowed for one call to `expand`, `compact`, `flatten`, `frame` or
+    /// `toNQuads`, including the contexts it loads. Bounds inputs whose cost is
+    /// not proportional to their size: every nested `@context` copies all terms
+    /// in force, and remote contexts can refer to each other exponentially
+    /// often. More work fails with `error.ProcessingLimitExceeded`.
+    ///
+    /// Roughly, a value, a copied term and a new term cost 1 each, copied text 1
+    /// per 32 bytes, and loading a remote context 1000. The default allows a
+    /// document of a million values, or about a thousand nested contexts on top
+    /// of a vocabulary with several thousand terms.
+    max_operations: u64 = 10_000_000,
     /// Processing mode (1.0 or 1.1)
     processing_mode: ProcessingMode = .@"1.1",
     /// Produce generalized RDF
@@ -438,6 +451,18 @@ pub const Context = struct {
         return new_ctx;
     }
 
+    /// Bytes of text that `clone` copies.
+    fn textLen(self: *const Context) usize {
+        var total = optionalLen(self.base) + optionalLen(self.vocab) + optionalLen(self.language);
+        var iter = self.terms.iterator();
+        while (iter.next()) |entry| {
+            const def = entry.value_ptr;
+            total += entry.key_ptr.len + optionalLen(def.iri) + optionalLen(def.type_mapping) +
+                optionalLen(def.language) + optionalLen(def.nest) + optionalLen(def.index);
+        }
+        return total;
+    }
+
     /// Get term definition
     pub fn getTerm(self: *const Context, term: []const u8) ?TermDefinition {
         return self.terms.get(term);
@@ -494,6 +519,10 @@ pub const Context = struct {
         return null;
     }
 };
+
+fn optionalLen(text: ?[]const u8) usize {
+    return if (text) |t| t.len else 0;
+}
 
 /// Term definition in active context
 pub const TermDefinition = struct {
@@ -590,8 +619,13 @@ pub const Processor = struct {
     /// Blank node labels of the document being processed, borrowed from it.
     /// `generateBlankNodeId` does not mint any of these. Empty between calls.
     reserved_labels: std.StringHashMap(void),
+    /// What is left of `Options.max_operations` for the current call.
+    operations_left: u64,
 
     const Self = @This();
+
+    /// Cost of asking the document loader for a context.
+    const remote_context_cost = 1000;
 
     pub fn init(allocator: std.mem.Allocator, options: Options) Self {
         return .{
@@ -601,6 +635,7 @@ pub const Processor = struct {
             .blank_node_counter = 0,
             .resolving_contexts = std.StringHashMap(void).init(allocator),
             .reserved_labels = std.StringHashMap(void).init(allocator),
+            .operations_left = options.max_operations,
         };
     }
 
@@ -610,12 +645,52 @@ pub const Processor = struct {
         self.reserved_labels.deinit();
     }
 
+    /// Start the budget for one public call.
+    fn resetBudget(self: *Self) void {
+        self.operations_left = self.options.max_operations;
+    }
+
+    /// Charge `operations`, and `text_len` bytes of copied text, to the budget.
+    fn spend(self: *Self, operations: usize, text_len: usize) Error!void {
+        const cost = @as(u64, operations) + text_len / 32;
+        if (cost > self.operations_left) {
+            self.operations_left = 0;
+            return Error.ProcessingLimitExceeded;
+        }
+        self.operations_left -= cost;
+    }
+
+    /// Charge what copying `value` costs.
+    fn spendCopy(self: *Self, value: json.Value) Error!void {
+        switch (value) {
+            .null, .bool, .num => try self.spend(1, 0),
+            .str => |s| try self.spend(1, s.len),
+            .arr => |arr| {
+                try self.spend(1, 0);
+                for (arr) |item| try self.spendCopy(item);
+            },
+            .obj => |obj| {
+                try self.spend(1, 0);
+                for (obj) |member| {
+                    try self.spend(0, member.k.len);
+                    try self.spendCopy(member.v);
+                }
+            },
+        }
+    }
+
     // =========================================================================
     // Expansion Algorithm (Section 5.1)
     // =========================================================================
 
     /// Expand a JSON-LD document
     pub fn expand(self: *Self, document: json.Value) !json.Value {
+        self.resetBudget();
+        return self.expandDocument(document);
+    }
+
+    /// `expand` within the budget of the current call.
+    fn expandDocument(self: *Self, document: json.Value) !json.Value {
         return self.expandInternal(document, &self.active_context, null, 0);
     }
 
@@ -629,6 +704,7 @@ pub const Processor = struct {
         _ = active_property;
 
         if (depth > self.options.max_depth) return Error.MaxDepthExceeded;
+        try self.spend(1, 0);
 
         switch (element) {
             .null => return .null,
@@ -639,9 +715,12 @@ pub const Processor = struct {
                 if (self.active_context.vocab != null) {
                     // Expand using vocabulary
                     if (try active_context.expandIri(s, true, false)) |expanded| {
+                        errdefer self.allocator.free(expanded);
+                        try self.spend(0, expanded.len);
                         return .{ .str = expanded };
                     }
                 }
+                try self.spend(0, s.len);
                 return .{ .str = try self.allocator.dupe(u8, s) };
             },
             .arr => |arr| {
@@ -707,6 +786,7 @@ pub const Processor = struct {
                     // `result`). Cleared once ownership transfers.
                     var key_owned = expanded_key != null;
                     errdefer if (key_owned) self.allocator.free(expanded_key.?);
+                    try self.spend(0, optionalLen(expanded_key));
 
                     // Expand value
                     const expanded_value = try self.expandInternal(member.v, local_context, member.k, depth + 1);
@@ -768,6 +848,10 @@ pub const Processor = struct {
     fn processContext(self: *Self, active_context: *Context, local_context: json.Value, depth: u32) (Error || std.mem.Allocator.Error)!*Context {
         if (depth > self.options.max_depth) return Error.MaxDepthExceeded;
 
+        // Charged before the copy, first by number and then by size, because
+        // finding the size reads every term.
+        try self.spend(1 + active_context.terms.count(), 0);
+        try self.spend(0, active_context.textLen());
         const result = try active_context.clone();
         // NEW-004: `result` is a disposable clone of `active_context` that this
         // function owns until it is either returned or superseded. The `.arr`
@@ -802,6 +886,7 @@ pub const Processor = struct {
 
                 const loader = self.options.document_loader orelse
                     return Error.ContextNotLoaded;
+                try self.spend(remote_context_cost, 0);
                 const loaded = loader(s) orelse return Error.ContextNotLoaded;
 
                 const url_key = try self.allocator.dupe(u8, s);
@@ -853,6 +938,7 @@ pub const Processor = struct {
 
                         const loader = self.options.document_loader orelse
                             return Error.ContextImportFailed;
+                        try self.spend(remote_context_cost, 0);
                         const imported = loader(import_url) orelse
                             return Error.ContextImportFailed;
 
@@ -879,6 +965,9 @@ pub const Processor = struct {
 
                 // Process context definition
                 for (obj) |member| {
+                    // Every member may copy its text into the context.
+                    try self.spend(1, member.k.len);
+                    if (member.v == .str) try self.spend(0, member.v.str.len);
                     if (std.mem.eql(u8, member.k, Keywords.version)) {
                         // Handle @version
                         continue;
@@ -985,6 +1074,7 @@ pub const Processor = struct {
             .obj => |obj| {
                 // Full term definition
                 for (obj) |member| {
+                    try self.spend(1, if (member.v == .str) member.v.str.len else 0);
                     if (std.mem.eql(u8, member.k, Keywords.id)) {
                         if (member.v == .str) {
                             try self.setText(&term_def.iri, member.v.str);
@@ -1051,8 +1141,14 @@ pub const Processor = struct {
 
     /// Compact an expanded JSON-LD document
     pub fn compact(self: *Self, document: json.Value, context: json.Value) !json.Value {
+        self.resetBudget();
+        return self.compactDocument(document, context);
+    }
+
+    /// `compact` within the budget of the current call.
+    fn compactDocument(self: *Self, document: json.Value, context: json.Value) !json.Value {
         // First, expand the document
-        const expanded = try self.expand(document);
+        const expanded = try self.expandDocument(document);
         defer freeValue(self.allocator, expanded);
 
         // Process the compaction context
@@ -1142,6 +1238,9 @@ pub const Processor = struct {
     }
 
     fn compactIri(self: *Self, context: *Context, iri: []const u8) ![]const u8 {
+        // Compares with every term, which is far cheaper than copying them.
+        try self.spend(1 + context.terms.count() / 64, iri.len);
+
         // Check if IRI matches a term definition
         var iter = context.terms.iterator();
         while (iter.next()) |entry| {
@@ -1181,8 +1280,9 @@ pub const Processor = struct {
 
     /// Flatten a JSON-LD document
     pub fn flatten(self: *Self, document: json.Value, context: ?json.Value) !json.Value {
+        self.resetBudget();
         // First, expand the document
-        const expanded = try self.expand(document);
+        const expanded = try self.expandDocument(document);
         defer freeValue(self.allocator, expanded);
 
         // Generate node map
@@ -1228,7 +1328,7 @@ pub const Processor = struct {
         // Compact if context provided
         if (context) |ctx| {
             defer freeValue(self.allocator, result);
-            return self.compact(result, ctx);
+            return self.compactDocument(result, ctx);
         }
 
         return result;
@@ -1260,6 +1360,8 @@ pub const Processor = struct {
                 }
             },
             .obj => |obj| {
+                // A nested node is copied once for each node around it.
+                try self.spendCopy(element);
                 const label = try self.nodeLabel(obj);
                 const slot = node_map.getOrPut(label) catch |err| {
                     self.allocator.free(label);
@@ -1322,6 +1424,7 @@ pub const Processor = struct {
             items[0] = values.*;
             values.* = .{ .arr = items };
         }
+        try self.spend(values.arr.len / 64, 0);
         for (values.arr) |item| if (item.eql(value)) return;
 
         const copy = try cloneValueDepth(self.allocator, value, depth, self.options.max_depth);
@@ -1365,12 +1468,13 @@ pub const Processor = struct {
 
     /// Frame a JSON-LD document
     pub fn frame(self: *Self, document: json.Value, frame_val: json.Value) !json.Value {
+        self.resetBudget();
         // First, expand the document
-        const expanded = try self.expand(document);
+        const expanded = try self.expandDocument(document);
         defer freeValue(self.allocator, expanded);
 
         // Expand the frame
-        const expanded_frame = try self.expand(frame_val);
+        const expanded_frame = try self.expandDocument(frame_val);
         defer freeValue(self.allocator, expanded_frame);
 
         // Frame the document
@@ -1508,7 +1612,8 @@ pub const Processor = struct {
     /// `Error.InvalidBlankNodeLabel` if an identifier cannot be written, rather
     /// than output in which it would read as something else.
     pub fn toNQuads(self: *Self, document: json.Value) ![]const u8 {
-        const expanded = try self.expand(document);
+        self.resetBudget();
+        const expanded = try self.expandDocument(document);
         defer freeValue(self.allocator, expanded);
 
         defer self.reserved_labels.clearRetainingCapacity();
@@ -1615,11 +1720,13 @@ pub const Processor = struct {
     fn writeNodeTerm(self: *Self, output: *std.ArrayList(u8), id: []const u8) SerializeError!void {
         if (!std.mem.startsWith(u8, id, "_:")) return self.writeIri(output, id);
         if (!isBlankNodeLabel(id)) return Error.InvalidBlankNodeLabel;
+        try self.spend(0, id.len);
         try output.appendSlice(self.allocator, id);
     }
 
     fn writeIri(self: *Self, output: *std.ArrayList(u8), iri: []const u8) SerializeError!void {
         if (!isIriText(iri)) return Error.InvalidIri;
+        try self.spend(0, iri.len);
         try output.append(self.allocator, '<');
         try output.appendSlice(self.allocator, iri);
         try output.append(self.allocator, '>');
@@ -2967,4 +3074,92 @@ test "SONNY-8483: JSON-LD processing is leak-clean under OOM" {
         runEveryOperation,
         .{ json.Value{ .obj = &members }, context.root },
     );
+}
+
+// =============================================================================
+// SONNY-8483: processing budget
+// =============================================================================
+
+/// `{"@context":{"t0":"http://t/0",...},"list":[{"@context":{}},...]}`
+fn nestedContextDocument(a: std.mem.Allocator, terms: usize, nested: usize) !json.Value {
+    const context = try a.alloc(json.Member, terms);
+    for (context, 0..) |*member, i| member.* = .{
+        .k = try std.fmt.allocPrint(a, "t{d}", .{i}),
+        .v = .{ .str = try std.fmt.allocPrint(a, "http://t/{d}", .{i}) },
+    };
+    const inner = try a.alloc(json.Member, 1);
+    inner[0] = .{ .k = "@context", .v = .{ .obj = &.{} } };
+    const list = try a.alloc(json.Value, nested);
+    @memset(list, .{ .obj = inner });
+    const members = try a.alloc(json.Member, 2);
+    members[0] = .{ .k = "@context", .v = .{ .obj = context } };
+    members[1] = .{ .k = "list", .v = .{ .arr = list } };
+    return .{ .obj = members };
+}
+
+test "SONNY-8483: nested contexts share one processing budget" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    // 200 contexts that each copy 100 terms: more than 20 000 operations.
+    const document = try nestedContextDocument(arena.allocator(), 100, 200);
+    try std.testing.expectError(
+        Error.ProcessingLimitExceeded,
+        expand(allocator, document, .{ .max_operations = 20_000 }),
+    );
+
+    // The budget is per call: a processor can handle the document repeatedly.
+    var processor = Processor.init(allocator, .{ .max_operations = 100_000 });
+    defer processor.deinit();
+    for (0..5) |_| freeValue(allocator, try processor.expand(document));
+
+    try std.testing.expectEqual(@as(u64, 10_000_000), (Options{}).max_operations);
+}
+
+var doubling_loads: usize = 0;
+var doubling_names: [40][16]u8 = undefined;
+var doubling_arrays: [40][2]json.Value = undefined;
+
+/// `n:<i>` is an array that names `n:<i+1>` twice; `n:39` is an empty object.
+fn doublingLoader(url: []const u8) ?json.Value {
+    doubling_loads += 1;
+    const i = std.fmt.parseInt(usize, url["n:".len..], 10) catch return null;
+    if (i + 1 >= doubling_arrays.len) return .{ .obj = &.{} };
+    const name = std.fmt.bufPrint(&doubling_names[i], "n:{d}", .{i + 1}) catch return null;
+    doubling_arrays[i] = .{ .{ .str = name }, .{ .str = name } };
+    return .{ .arr = &doubling_arrays[i] };
+}
+
+test "SONNY-8483: remote contexts count towards the processing budget" {
+    doubling_loads = 0;
+    var members = [_]json.Member{.{ .k = "@context", .v = .{ .str = "n:0" } }};
+    // 2^39 loads without a budget; no context is entered recursively.
+    try std.testing.expectError(
+        Error.ProcessingLimitExceeded,
+        expand(std.testing.allocator, .{ .obj = &members }, .{
+            .document_loader = doublingLoader,
+            .max_operations = 1_000_000,
+        }),
+    );
+    try std.testing.expect(doubling_loads <= 1000);
+}
+
+test "SONNY-8483: repeated long text counts towards the processing budget" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Every key would be expanded to the 1 MiB vocabulary plus itself.
+    const vocab = try a.alloc(u8, 1024 * 1024);
+    @memset(vocab, 'v');
+    var context = [_]json.Member{.{ .k = "@vocab", .v = .{ .str = vocab } }};
+    const members = try a.alloc(json.Member, 1001);
+    for (members[1..], 0..) |*member, i| member.* = .{
+        .k = try std.fmt.allocPrint(a, "k{d}", .{i}),
+        .v = .{ .bool = true },
+    };
+    members[0] = .{ .k = "@context", .v = .{ .obj = &context } };
+    try std.testing.expectError(Error.ProcessingLimitExceeded, expand(allocator, .{ .obj = members }, .{ .max_operations = 1_000_000 }));
 }
