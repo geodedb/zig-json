@@ -81,6 +81,8 @@ const space_ranges = [_]Range{
 const Instruction = struct {
     op: OpCode,
     c: u21 = 0,
+    /// Borrowed from `CompiledRegex.classes`, so that the copies a bounded
+    /// quantifier makes share one class.
     ranges: ?[]const Range = null,
     x: u32 = 0,
     y: u32 = 0,
@@ -88,12 +90,13 @@ const Instruction = struct {
 
 const CompiledRegex = struct {
     instructions: []Instruction,
+    /// The ranges of every character class in the pattern.
+    classes: []const []const Range,
 
     pub fn deinit(self: *CompiledRegex, a: std.mem.Allocator) void {
-        for (self.instructions) |inst| {
-            if (inst.ranges) |r| a.free(r);
-        }
         a.free(self.instructions);
+        for (self.classes) |ranges| a.free(ranges);
+        a.free(self.classes);
     }
 };
 
@@ -119,6 +122,13 @@ const max_repeat: usize = 1000;
 /// vector cheap to reject.
 const max_program_insts: usize = 100_000;
 
+/// Upper bound on the instructions copied while compiling one pattern. Each
+/// nesting level copies its content once more, and `(...){0}` discards what it
+/// copied, so a program can stay under `max_program_insts` and still cost far
+/// more than that to build. Generous for real patterns: a program of the
+/// maximum size may be copied 64 times.
+const max_compile_work: usize = 64 * max_program_insts;
+
 /// Maximum recursion depth of the recursive-descent parser, counted in nested
 /// groups (SEC-0027). `parseAtom` recurses into `parseAlternation` for each
 /// `(`; without a bound a pattern such as `"(" ** 100000` overflows the native
@@ -136,9 +146,6 @@ const Frag = struct {
     items: std.ArrayList(Instruction) = .empty,
 
     fn deinit(self: *Frag, a: std.mem.Allocator) void {
-        for (self.items.items) |inst| {
-            if (inst.ranges) |r| a.free(r);
-        }
         self.items.deinit(a);
     }
 
@@ -151,36 +158,27 @@ const Frag = struct {
         return std.math.cast(u32, self.items.items.len) orelse error.InvalidPattern;
     }
 
-    /// Append a copy of `inst`. Caller retains ownership of any `ranges` — this
-    /// is only used for jump/split/anchor/match instructions which never own
-    /// allocations.
     fn append(self: *Frag, a: std.mem.Allocator, inst: Instruction) !void {
         try self.items.append(a, inst);
     }
 
     /// Append `other`'s instructions, rebasing its internal jump targets by the
-    /// current length of `self`. `other` is consumed (its backing storage is
-    /// freed) but the per-instruction `ranges` allocations are transferred, not
-    /// freed, so ownership moves into `self`.
-    ///
-    /// Exception-safety (QUAL-0035): the `ranges` pointer of each instruction is
-    /// nulled in `other` as soon as ownership is handed to `self`, and an
-    /// `errdefer` reclaims whatever remains in `other` on any failure — so a
-    /// mid-append OOM neither leaks the untransferred fragment nor double-frees
-    /// the transferred `ranges`. `other` is always left empty once consumed.
+    /// current length of `self`. `other` is consumed: it is left empty whether
+    /// this succeeds or fails (QUAL-0035), so an `errdefer other.deinit()` in
+    /// the caller stays harmless.
     ///
     /// SEC-0025: every fragment merge funnels through here, so this is also the
     /// choke point where the global program-size ceiling is enforced — caught
     /// after each merge before nested bounded quantifiers can multiply away.
     fn concat(self: *Frag, a: std.mem.Allocator, other: *Frag) ParseError!void {
-        errdefer {
+        defer {
             other.deinit(a);
             other.* = .{};
         }
         const base: u32 = try self.len();
-        var i: usize = 0;
-        while (i < other.items.items.len) : (i += 1) {
-            var copy = other.items.items[i];
+        try self.items.ensureUnusedCapacity(a, other.items.items.len);
+        for (other.items.items) |inst| {
+            var copy = inst;
             switch (copy.op) {
                 .split => {
                     copy.x += base;
@@ -189,13 +187,8 @@ const Frag = struct {
                 .jump => copy.x += base,
                 else => {},
             }
-            try self.items.append(a, copy);
-            // Ownership of any `ranges` now belongs to `self`; clear it in
-            // `other` so the errdefer cannot double-free it.
-            other.items.items[i].ranges = null;
+            self.items.appendAssumeCapacity(copy);
         }
-        other.items.deinit(a);
-        other.* = .{};
         if (self.items.items.len > max_program_insts) return error.InvalidPattern;
     }
 };
@@ -212,6 +205,22 @@ const Parser = struct {
     /// Current group-nesting recursion depth (SEC-0027). Incremented for each
     /// `(` entered in `parseAtom`; bounded by `max_parse_depth`.
     depth: usize = 0,
+    /// Instructions copied so far; bounded by `max_compile_work`.
+    work: usize = 0,
+    /// Owns the ranges that instructions refer to until compilation is done.
+    classes: std.ArrayList([]const Range) = .empty,
+
+    fn deinit(self: *Parser) void {
+        for (self.classes.items) |ranges| self.a.free(ranges);
+        self.classes.deinit(self.a);
+    }
+
+    /// Append `other` to `dest`, consuming it, within the compile budget.
+    fn concat(self: *Parser, dest: *Frag, other: *Frag) ParseError!void {
+        self.work += other.items.items.len;
+        if (self.work > max_compile_work) return error.InvalidPattern;
+        try dest.concat(self.a, other);
+    }
 
     fn peek(self: *const Parser) ?u8 {
         if (self.pos >= self.pattern.len) return null;
@@ -220,78 +229,42 @@ const Parser = struct {
 
     /// alternation := concat ( '|' concat )*
     ///
-    /// `a|b` compiles to:
-    ///   split(L_a, L_b)
-    ///   L_a: <a>; jump(End)
-    ///   L_b: <b>
-    ///   End:
     fn parseAlternation(self: *Parser) ParseError!Frag {
         var first = try self.parseConcat();
         errdefer first.deinit(self.a);
 
         if (self.peek() != '|') return first;
 
-        // Collect all branches left-to-right.
-        var branches: std.ArrayList(Frag) = .empty;
-        errdefer {
-            for (branches.items) |*b| b.deinit(self.a);
-            branches.deinit(self.a);
-        }
-        try branches.append(self.a, first);
-        first = .{}; // ownership moved into branches
+        // Assemble left to right, in time linear in the pattern:
+        //   split(+1, next)          ; try this branch, else the next one
+        //   <branch>
+        //   jump(End)
+        //   ...
+        //   <last branch>            ; needs no split/jump
+        //   End:
+        var out: Frag = .{};
+        errdefer out.deinit(self.a);
+        var jumps: std.ArrayList(u32) = .empty;
+        defer jumps.deinit(self.a);
 
+        var branch = first;
+        first = .{}; // ownership moved into `branch`
+        errdefer branch.deinit(self.a);
         while (self.peek() == '|') {
             self.pos += 1; // consume '|'
-            var branch = try self.parseConcat();
-            errdefer branch.deinit(self.a);
-            try branches.append(self.a, branch);
+            const start = try out.len();
+            const next = start + 1 + try branch.len() + 1;
+            try out.append(self.a, .{ .op = .split, .x = start + 1, .y = next });
+            try self.concat(&out, &branch);
+            try jumps.append(self.a, try out.len());
+            try out.append(self.a, .{ .op = .jump }); // patched below
+            branch = try self.parseConcat();
         }
+        try self.concat(&out, &branch);
 
-        // Build right-to-left so the "End" target of each branch's jump is
-        // known (it is one past the end of the fragment being assembled).
-        //
-        // Final layout for branches b0..b(N-1):
-        //   split(1, acc_start)      ; try b0, else fall through to b1..
-        //   b0 ...
-        //   jump(End)
-        //   <acc>                    ; recursively-built split chain for b1..
-        //   ...
-        //   b(N-1) ...               ; last branch needs no split/jump
-        //   End:
-        var acc: Frag = branches.items[branches.items.len - 1];
-        branches.items[branches.items.len - 1] = .{};
-        // QUAL-0035: `acc` is moved out of `branches` (its slot zeroed), so the
-        // `branches` errdefer no longer covers it; guard it explicitly. Once a
-        // `concat` consumes `acc` it is left empty, making this a safe no-op.
-        errdefer acc.deinit(self.a);
-
-        var idx: usize = branches.items.len - 1;
-        while (idx > 0) {
-            idx -= 1;
-            var branch = branches.items[idx];
-            branches.items[idx] = .{};
-            // QUAL-0035: same reasoning as `acc` — `branch` is moved out and
-            // must be reclaimed if any `combined` append/concat below OOMs.
-            errdefer branch.deinit(self.a);
-
-            var combined: Frag = .{};
-            errdefer combined.deinit(self.a);
-
-            const branch_len = try branch.len();
-            // After split(1) + branch(branch_len) + jump(1) comes `acc`.
-            const acc_start: u32 = 1 + branch_len + 1;
-            try combined.append(self.a, .{ .op = .split, .x = 1, .y = acc_start });
-            try combined.concat(self.a, &branch);
-            const jump_idx = try combined.len();
-            try combined.append(self.a, .{ .op = .jump, .x = 0 }); // patched below
-            try combined.concat(self.a, &acc);
-            // End == one past the end of the fully assembled fragment.
-            combined.items.items[jump_idx].x = try combined.len();
-            acc = combined;
-        }
-
-        branches.deinit(self.a);
-        return acc;
+        const end = try out.len();
+        for (jumps.items) |idx| out.items.items[idx].x = end;
+        return out;
     }
 
     /// concat := ( quantified )*
@@ -303,7 +276,7 @@ const Parser = struct {
             if (c == '|' or c == ')') break;
             var atom = try self.parseQuantified();
             errdefer atom.deinit(self.a);
-            try frag.concat(self.a, &atom);
+            try self.concat(&frag, &atom);
         }
         return frag;
     }
@@ -348,7 +321,7 @@ const Parser = struct {
         errdefer out.deinit(self.a);
         const atom_len = try atom.len();
         try out.append(self.a, .{ .op = .split, .x = 1, .y = 1 + atom_len + 1 });
-        try out.concat(self.a, atom);
+        try self.concat(&out, atom);
         try out.append(self.a, .{ .op = .jump, .x = 0 });
         return out;
     }
@@ -357,7 +330,7 @@ const Parser = struct {
     fn applyPlus(self: *Parser, atom: *Frag) !Frag {
         var out: Frag = .{};
         errdefer out.deinit(self.a);
-        try out.concat(self.a, atom);
+        try self.concat(&out, atom);
         const split_idx = try out.len();
         try out.append(self.a, .{ .op = .split, .x = 0, .y = split_idx + 1 });
         return out;
@@ -369,7 +342,7 @@ const Parser = struct {
         errdefer out.deinit(self.a);
         const atom_len = try atom.len();
         try out.append(self.a, .{ .op = .split, .x = 1, .y = 1 + atom_len });
-        try out.concat(self.a, atom);
+        try self.concat(&out, atom);
         return out;
     }
 
@@ -424,7 +397,7 @@ const Parser = struct {
         for (0..min) |_| {
             var copy = try self.cloneFrag(atom);
             errdefer copy.deinit(self.a);
-            try out.concat(self.a, &copy);
+            try self.concat(&out, &copy);
         }
 
         // `max - min` optional copies: each is split(1, end); <atom>.
@@ -434,7 +407,7 @@ const Parser = struct {
             errdefer copy.deinit(self.a);
             var opt = try self.applyOptional(&copy);
             errdefer opt.deinit(self.a);
-            try out.concat(self.a, &opt);
+            try self.concat(&out, &opt);
         }
 
         // `{n,}`: any number of further copies.
@@ -443,25 +416,15 @@ const Parser = struct {
             errdefer copy.deinit(self.a);
             var star = try self.applyStar(&copy);
             errdefer star.deinit(self.a);
-            try out.concat(self.a, &star);
+            try self.concat(&out, &star);
         }
 
         atom.deinit(self.a);
         return out;
     }
 
-    /// Deep-copy a fragment, duplicating any owned `ranges` slices so each copy
-    /// can be freed independently.
     fn cloneFrag(self: *Parser, src: *const Frag) !Frag {
-        var out: Frag = .{};
-        errdefer out.deinit(self.a);
-        for (src.items.items) |inst| {
-            var copy = inst;
-            if (inst.ranges) |r| copy.ranges = try self.a.dupe(Range, r);
-            errdefer if (copy.ranges) |r| self.a.free(r);
-            try out.items.append(self.a, copy);
-        }
-        return out;
+        return .{ .items = try src.items.clone(self.a) };
     }
 
     /// atom := '(' alternation ')' | '[' class ']' | '\' escape | '.' | '^'
@@ -517,7 +480,7 @@ const Parser = struct {
         }
     }
 
-    /// A fragment of one instruction that owns no `ranges`.
+    /// A fragment of one instruction.
     fn single(self: *Parser, inst: Instruction) ParseError!Frag {
         var f: Frag = .{};
         try f.append(self.a, inst);
@@ -525,10 +488,11 @@ const Parser = struct {
     }
 
     /// A fragment that matches one symbol in (or, if `negated`, not in) a copy
-    /// of `ranges`.
+    /// of `ranges`, which must be sorted and disjoint.
     fn classFrag(self: *Parser, negated: bool, ranges: []const Range) ParseError!Frag {
+        try self.classes.ensureUnusedCapacity(self.a, 1);
         const owned = try self.a.dupe(Range, ranges);
-        errdefer self.a.free(owned);
+        self.classes.appendAssumeCapacity(owned);
         return self.single(.{
             .op = if (negated) .neg_char_class else .char_class,
             .ranges = owned,
@@ -582,7 +546,7 @@ const Parser = struct {
             }
         }
 
-        return self.classFrag(negated, ranges.items);
+        return self.classFrag(negated, normalizeRanges(ranges.items));
     }
 
     /// Parse one class member. Returns its code point; a set escape is added to
@@ -738,6 +702,7 @@ fn isWordBoundary(input: []const u8, sp: usize) bool {
 
 fn compilePattern(pattern: []const u8, a: std.mem.Allocator) !CompiledRegex {
     var parser: Parser = .{ .pattern = pattern, .a = a };
+    defer parser.deinit();
     var frag = try parser.parseAlternation();
     errdefer frag.deinit(a);
 
@@ -751,7 +716,9 @@ fn compilePattern(pattern: []const u8, a: std.mem.Allocator) !CompiledRegex {
 
     try frag.items.append(a, .{ .op = .match_end });
 
-    return .{ .instructions = try frag.items.toOwnedSlice(a) };
+    const instructions = try frag.items.toOwnedSlice(a);
+    errdefer a.free(instructions);
+    return .{ .instructions = instructions, .classes = try parser.classes.toOwnedSlice(a) };
 }
 
 /// Size of the on-stack scratch buffer `executeMatch` uses for its NFA work
@@ -761,12 +728,12 @@ fn compilePattern(pattern: []const u8, a: std.mem.Allocator) !CompiledRegex {
 /// `match()` call. Larger programs transparently fall back to `page_allocator`.
 const scratch_stack_bytes: usize = 16 * 1024;
 
-/// Worst-case scratch bytes for a program of `n_insts` instructions: two
-/// `bool` reachability maps (`n` each) plus three `u32` work lists capped at
-/// `2n+2`, `n+1`, `n+1`. Includes slack for `FixedBufferAllocator` alignment
+/// Worst-case scratch bytes for a program of `n_insts` instructions: one `u32`
+/// mark per instruction plus three `u32` work lists capped at `2n+2`, `n+1`,
+/// `n+1`. Includes slack for `FixedBufferAllocator` alignment
 /// padding so the "fits on stack" decision never under-counts.
 fn scratchBytes(n_insts: usize) usize {
-    return (2 * n_insts) + ((2 * n_insts + 2) + (n_insts + 1) + (n_insts + 1)) * @sizeOf(u32) + 64;
+    return (n_insts + (2 * n_insts + 2) + (n_insts + 1) + (n_insts + 1)) * @sizeOf(u32) + 64;
 }
 
 /// Single-pass Thompson/Pike NFA matcher (SEC-0008).
@@ -801,10 +768,13 @@ fn executeMatch(compiled: *const CompiledRegex, input: []const u8, max_steps: u3
     defer work.deinit(a);
     try work.ensureTotalCapacityPrecise(a, 2 * n_insts + 2);
 
-    var in_current = try a.alloc(bool, n_insts);
-    defer a.free(in_current);
-    var in_next = try a.alloc(bool, n_insts);
-    defer a.free(in_next);
+    // marks[pc] == generation: `pc` is already in the list being built. Each
+    // input position is a new generation, so nothing has to be cleared; that
+    // cost was proportional to the program and not covered by the budget.
+    const marks = try a.alloc(u32, n_insts);
+    defer a.free(marks);
+    @memset(marks, 0);
+    var generation: u32 = 1;
 
     var current: std.ArrayList(u32) = .empty;
     defer current.deinit(a);
@@ -820,9 +790,8 @@ fn executeMatch(compiled: *const CompiledRegex, input: []const u8, max_steps: u3
     // One global budget, shared across every start position.
     var budget = Budget{ .remaining = max_steps };
 
-    @memset(in_current, false);
     // Seed the start thread at position 0.
-    try addState(compiled, a, &current, in_current, &work, 0, 0, input, &budget);
+    try addState(compiled, a, &current, marks, generation, &work, 0, 0, input, &budget);
 
     var sp: usize = 0;
     while (true) {
@@ -832,9 +801,12 @@ fn executeMatch(compiled: *const CompiledRegex, input: []const u8, max_steps: u3
         }
 
         if (sp >= input.len) return false;
+        // No thread left, and an anchored program starts no new one.
+        if (anchored and current.items.len == 0) return false;
 
         next.clearRetainingCapacity();
-        @memset(in_next, false);
+        // Every position costs at least one step, so `max_steps` runs out first.
+        generation = std.math.add(u32, generation, 1) catch return error.RegexLimit;
 
         const sym = decodeSymbol(input, sp);
         const c = sym.value;
@@ -844,22 +816,22 @@ fn executeMatch(compiled: *const CompiledRegex, input: []const u8, max_steps: u3
             switch (inst.op) {
                 .literal => {
                     if (c == inst.c) {
-                        try addState(compiled, a, &next, in_next, &work, pc + 1, sp + sym.len, input, &budget);
+                        try addState(compiled, a, &next, marks, generation, &work, pc + 1, sp + sym.len, input, &budget);
                     }
                 },
                 .any_char => {
                     if (!isLineTerminator(c)) {
-                        try addState(compiled, a, &next, in_next, &work, pc + 1, sp + sym.len, input, &budget);
+                        try addState(compiled, a, &next, marks, generation, &work, pc + 1, sp + sym.len, input, &budget);
                     }
                 },
                 .char_class => {
                     if (matchCharClass(c, inst.ranges.?)) {
-                        try addState(compiled, a, &next, in_next, &work, pc + 1, sp + sym.len, input, &budget);
+                        try addState(compiled, a, &next, marks, generation, &work, pc + 1, sp + sym.len, input, &budget);
                     }
                 },
                 .neg_char_class => {
                     if (!matchCharClass(c, inst.ranges.?)) {
-                        try addState(compiled, a, &next, in_next, &work, pc + 1, sp + sym.len, input, &budget);
+                        try addState(compiled, a, &next, marks, generation, &work, pc + 1, sp + sym.len, input, &budget);
                     }
                 },
                 else => {},
@@ -870,15 +842,12 @@ fn executeMatch(compiled: *const CompiledRegex, input: []const u8, max_steps: u3
         // pattern can begin matching at any offset. For `^`-anchored programs
         // this thread always dies at the `anchor_start` guard, so skip it.
         if (!anchored) {
-            try addState(compiled, a, &next, in_next, &work, 0, sp + sym.len, input, &budget);
+            try addState(compiled, a, &next, marks, generation, &work, 0, sp + sym.len, input, &budget);
         }
 
         const tmp_list = current;
         current = next;
         next = tmp_list;
-        const tmp_set = in_current;
-        in_current = in_next;
-        in_next = tmp_set;
 
         sp += sym.len;
     }
@@ -898,7 +867,8 @@ fn addState(
     compiled: *const CompiledRegex,
     a: std.mem.Allocator,
     list: *std.ArrayList(u32),
-    in_list: []bool,
+    marks: []u32,
+    generation: u32,
     work: *std.ArrayList(u32),
     pc: u32,
     sp: usize,
@@ -916,8 +886,8 @@ fn addState(
         const cur_pc = work.items[work.items.len - 1];
         work.items.len -= 1;
         if (cur_pc >= compiled.instructions.len) continue;
-        if (in_list[cur_pc]) continue;
-        in_list[cur_pc] = true;
+        if (marks[cur_pc] == generation) continue;
+        marks[cur_pc] = generation;
 
         const inst = compiled.instructions[cur_pc];
         switch (inst.op) {
@@ -950,9 +920,40 @@ fn addState(
     }
 }
 
+/// Sort `ranges` and join those that overlap or touch, in place.
+fn normalizeRanges(ranges: []Range) []Range {
+    if (ranges.len == 0) return ranges;
+    std.mem.sort(Range, ranges, {}, struct {
+        fn lessThan(_: void, lhs: Range, rhs: Range) bool {
+            return lhs[0] < rhs[0];
+        }
+    }.lessThan);
+    var last: usize = 0;
+    for (ranges[1..]) |r| {
+        if (r[0] <= ranges[last][1] + 1) {
+            ranges[last][1] = @max(ranges[last][1], r[1]);
+        } else {
+            last += 1;
+            ranges[last] = r;
+        }
+    }
+    return ranges[0 .. last + 1];
+}
+
+/// Binary search in sorted, disjoint `ranges`: one matcher step must not cost
+/// more because the class is long.
 fn matchCharClass(c: u21, ranges: []const Range) bool {
-    for (ranges) |range| {
-        if (c >= range[0] and c <= range[1]) return true;
+    var lo: usize = 0;
+    var hi: usize = ranges.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (c < ranges[mid][0]) {
+            hi = mid;
+        } else if (c > ranges[mid][1]) {
+            lo = mid + 1;
+        } else {
+            return true;
+        }
     }
     return false;
 }
@@ -1494,4 +1495,53 @@ test "SONNY-8483: compiling classes is leak-clean under OOM" {
         compileAndMatch,
         .{@as([]const u8, "([\\D\\x41-z]{2,}|\\bx\\S){2,3}")},
     );
+}
+
+test "SONNY-8483: many alternatives compile in linear time and match" {
+    const a = std.testing.allocator;
+    var pattern: std.ArrayList(u8) = .empty;
+    defer pattern.deinit(a);
+    try pattern.appendSlice(a, "^(?:");
+    try pattern.appendNTimes(a, '|', 30_000);
+    try pattern.appendSlice(a, "xyz)$");
+    var re = try Regex.compile(pattern.items, a);
+    defer re.deinit(a);
+    try std.testing.expect(try re.match("xyz", 1_000_000));
+    try std.testing.expect(!try re.match("xy", 1_000_000));
+}
+
+test "SONNY-8483: repeating a class does not copy it" {
+    const a = std.testing.allocator;
+    var pattern: std.ArrayList(u8) = .empty;
+    defer pattern.deinit(a);
+    // Every second code point, in descending order, so no two ranges join.
+    try pattern.append(a, '[');
+    var cp: u21 = 0x9000;
+    while (cp > 0x4000) : (cp -= 2) {
+        var buf: [4]u8 = undefined;
+        try pattern.appendSlice(a, buf[0..try unicode.encodeUtf8(cp, &buf)]);
+    }
+    try pattern.appendSlice(a, "]{2}");
+    {
+        var re = try Regex.compile(pattern.items, a);
+        defer re.deinit(a);
+        try std.testing.expect(try re.match("\u{4002}\u{9000}", 1_000_000));
+        try std.testing.expect(!try re.match("\u{4002}\u{4003}", 1_000_000));
+    }
+    pattern.items.len -= "{2}".len;
+    try pattern.appendSlice(a, "{1000}");
+
+    // One class of 80 kB; a copy per repetition would take 80 MB.
+    const buffer = try a.alloc(u8, 8 * 1024 * 1024);
+    defer a.free(buffer);
+    var fixed = std.heap.FixedBufferAllocator.init(buffer);
+    var re = try Regex.compile(pattern.items, fixed.allocator());
+    defer re.deinit(fixed.allocator());
+    try std.testing.expect(!try re.match("aaa", 1_000_000));
+}
+
+test "SONNY-8483: discarded repetitions count towards the compile budget" {
+    const a = std.testing.allocator;
+    const pattern = "((a{1000}){90}){0}" ** 100;
+    try std.testing.expectError(error.InvalidPattern, Regex.compile(pattern, a));
 }
