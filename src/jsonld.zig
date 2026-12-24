@@ -17,6 +17,8 @@
 
 const std = @import("std");
 const json = @import("json.zig");
+const number_mod = @import("number.zig");
+const uri_mod = @import("uri");
 const value_compare = @import("value_compare.zig");
 
 /// JSON-LD keywords
@@ -128,6 +130,11 @@ pub const Error = error{
     /// context does not apply to nested nodes (`"@propagate": false`). Neither
     /// is implemented, and ignoring them would give terms another meaning.
     ScopedContextNotSupported,
+    /// The IRI of a term depends on the term itself.
+    CyclicIriMapping,
+    /// `toNQuads` does not support a feature that the document uses, or the
+    /// document uses it in a way JSON-LD does not allow.
+    NQuadsUnsupported,
     /// N-Quads output needs an IRI that contains a character N-Quads does not
     /// allow in one (a control character, a space or any of <>"{}|^`\).
     InvalidIri,
@@ -588,6 +595,8 @@ pub const TermDefinition = struct {
     protected: bool,
     /// Reverse property
     reverse: bool,
+    /// The definition has something that is not in the other fields.
+    unsupported: bool = false,
 
     pub const ContainerType = enum {
         none,
@@ -635,7 +644,8 @@ pub const TermDefinition = struct {
             optionalEql(self.nest, other.nest) and
             optionalEql(self.index, other.index) and
             self.local_context == null and other.local_context == null and
-            self.reverse == other.reverse;
+            self.reverse == other.reverse and
+            self.unsupported == other.unsupported;
     }
 
     pub fn clone(self: *const TermDefinition, allocator: std.mem.Allocator) !TermDefinition {
@@ -1233,7 +1243,16 @@ pub const Processor = struct {
                     }
                 }
 
-                // Process context definition
+                // Process context definition. The terms come after everything
+                // that their IRIs may depend on.
+                var pending: PendingTerms = .{
+                    .previous = active_context,
+                    .protected = protected orelse false,
+                    .definitions = std.StringHashMap(json.Value).init(self.allocator),
+                    .defined = std.StringHashMap(bool).init(self.allocator),
+                };
+                defer pending.definitions.deinit();
+                defer pending.defined.deinit();
                 for (obj) |member| {
                     // Every member may copy its text into the context.
                     try self.spend(1, member.k.len);
@@ -1249,18 +1268,30 @@ pub const Processor = struct {
                         if (member.v != .bool or !member.v.bool) return Error.ScopedContextNotSupported;
                     } else if (std.mem.eql(u8, member.k, Keywords.base)) {
                         // Handle @base
-                        if (member.v == .str and !part.remote) {
-                            try self.setText(&result.base, member.v.str);
+                        if (part.remote) continue;
+                        if (member.v == .str) {
+                            const base = try resolveIri(self.allocator, result.base orelse self.options.base, member.v.str);
+                            defer if (base) |b| self.allocator.free(b);
+                            try self.setText(&result.base, base orelse member.v.str);
+                        } else if (member.v == .null) {
+                            // No base, not even that of the options
+                            try self.setText(&result.base, "");
                         }
                     } else if (std.mem.eql(u8, member.k, Keywords.vocab)) {
                         // Handle @vocab
                         if (member.v == .str) {
-                            try self.setText(&result.vocab, member.v.str);
+                            const vocab = try self.expandMapping(result, member.v.str, null, null, depth);
+                            defer self.allocator.free(vocab);
+                            try self.setText(&result.vocab, vocab);
+                        } else if (member.v == .null) {
+                            clearText(self.allocator, &result.vocab);
                         }
                     } else if (std.mem.eql(u8, member.k, Keywords.language)) {
                         // Handle @language
                         if (member.v == .str) {
                             try self.setText(&result.language, member.v.str);
+                        } else if (member.v == .null) {
+                            clearText(self.allocator, &result.language);
                         }
                     } else if (std.mem.eql(u8, member.k, Keywords.direction)) {
                         // Handle @direction
@@ -1273,11 +1304,11 @@ pub const Processor = struct {
                                 null;
                         }
                     } else if (!Keywords.isKeyword(member.k)) {
-                        // Create term definition. Compared with the active
-                        // context, not with `result`: a context may override
-                        // the terms it imports.
-                        try self.createTermDefinition(result, active_context, member.k, member.v, protected orelse false);
+                        try pending.definitions.put(member.k, member.v);
                     }
+                }
+                for (obj) |member| {
+                    if (!Keywords.isKeyword(member.k)) try self.defineTerm(result, &pending, member.k, depth);
                 }
             },
             .arr => |arr| {
@@ -1312,6 +1343,75 @@ pub const Processor = struct {
         return result;
     }
 
+    /// The terms of one context while they are defined.
+    const PendingTerms = struct {
+        /// The active context, whose protected terms must keep their
+        /// definitions. Not the one the terms are added to: a context may
+        /// override the terms it imports.
+        previous: *const Context,
+        /// The `@protected` of the context
+        protected: bool,
+        definitions: std.StringHashMap(json.Value),
+        /// False while the definition of a term is being processed
+        defined: std.StringHashMap(bool),
+    };
+
+    /// Define `term` in `context`, if `pending` has a definition for it.
+    fn defineTerm(self: *Self, context: *Context, pending: *PendingTerms, term: []const u8, depth: u32) (Error || std.mem.Allocator.Error)!void {
+        const definition = pending.definitions.get(term) orelse return;
+        if (pending.defined.get(term)) |done| return if (done) {} else Error.CyclicIriMapping;
+        // Terms can depend on each other in a long chain.
+        if (depth > self.options.max_depth) return Error.MaxDepthExceeded;
+        try pending.defined.put(term, false);
+        try self.createTermDefinition(context, pending.previous, term, definition, pending.protected, pending, depth + 1);
+        try pending.defined.put(term, true);
+    }
+
+    /// Expand `value`, an IRI in a context, by the terms and the vocabulary of
+    /// `context`, first defining those terms in `pending` that it depends on.
+    /// `term` is the one that `value` defines, if any. Owned by the caller.
+    fn expandMapping(
+        self: *Self,
+        context: *Context,
+        value: []const u8,
+        term: ?[]const u8,
+        pending: ?*PendingTerms,
+        depth: u32,
+    ) (Error || std.mem.Allocator.Error)![]const u8 {
+        const a = self.allocator;
+        try self.spend(1, value.len);
+        if (Keywords.isKeyword(value)) return a.dupe(u8, value);
+
+        if (term == null or !std.mem.eql(u8, term.?, value)) {
+            if (pending) |p| try self.defineTerm(context, p, value, depth);
+            if (context.terms.get(value)) |def| {
+                if (def.iri) |iri| {
+                    try self.spend(0, iri.len);
+                    return a.dupe(u8, iri);
+                }
+            }
+        }
+        if (splitCompactIri(value)) |parts| {
+            if (pending) |p| try self.defineTerm(context, p, parts.prefix, depth);
+            if (context.terms.get(parts.prefix)) |def| {
+                if (def.prefix and def.iri != null) {
+                    try self.spend(0, def.iri.?.len);
+                    return std.mem.concat(a, u8, &.{ def.iri.?, parts.suffix });
+                }
+            }
+            return a.dupe(u8, value);
+        }
+        const vocab = context.vocab orelse return a.dupe(u8, value);
+        if (std.mem.indexOfScalar(u8, value, ':') != null) return a.dupe(u8, value);
+        try self.spend(0, vocab.len);
+        return std.mem.concat(a, u8, &.{ vocab, value });
+    }
+
+    fn clearText(a: std.mem.Allocator, field: *?[]const u8) void {
+        if (field.*) |old| a.free(old);
+        field.* = null;
+    }
+
     /// Replace the text in `field` by a copy of `text`. On failure `field` keeps
     /// what it has, so its owner can still free it.
     fn setText(self: *Self, field: *?[]const u8, text: []const u8) std.mem.Allocator.Error!void {
@@ -1338,7 +1438,9 @@ pub const Processor = struct {
         term: []const u8,
         definition: json.Value,
         protected_default: bool,
-    ) !void {
+        pending: ?*PendingTerms,
+        depth: u32,
+    ) (Error || std.mem.Allocator.Error)!void {
         const protected_previous: ?TermDefinition = if (previous_context.getTerm(term)) |previous|
             (if (previous.protected) previous else null)
         else
@@ -1357,52 +1459,71 @@ pub const Processor = struct {
 
         switch (definition) {
             .null => {
-                // Null removes the term
+                // Null removes the term. What is left is a definition without
+                // an IRI, so that `@vocab` does not apply to the term.
                 if (protected_previous != null) return Error.ProtectedTermRedefinition;
-                if (context.terms.fetchRemove(term)) |entry| {
-                    self.allocator.free(entry.key);
-                    var val = entry.value;
-                    val.deinit(self.allocator);
-                }
-                return;
             },
             .str => |s| {
-                // Simple term definition - just an IRI mapping
-                term_def.iri = try self.allocator.dupe(u8, s);
+                // Simple term definition - just an IRI mapping. The term is a
+                // prefix if the IRI ends in a delimiter.
+                const iri = try self.expandMapping(context, s, term, pending, depth);
+                term_def.iri = iri;
+                term_def.prefix = iri.len > 0 and std.mem.indexOfScalar(u8, ":/?#[]@", iri[iri.len - 1]) != null and
+                    std.mem.indexOfAny(u8, term, ":/") == null;
             },
             .obj => |obj| {
                 // Full term definition
                 term_def.protected = try protectedMember(obj) orelse protected_default;
+                var has_id = false;
                 for (obj) |member| {
                     try self.spend(1, if (member.v == .str) member.v.str.len else 0);
                     if (std.mem.eql(u8, member.k, Keywords.context)) return Error.ScopedContextNotSupported;
                     if (std.mem.eql(u8, member.k, Keywords.id)) {
+                        has_id = true;
                         if (member.v == .str) {
-                            try self.setText(&term_def.iri, member.v.str);
+                            const iri = try self.expandMapping(context, member.v.str, term, pending, depth);
+                            defer self.allocator.free(iri);
+                            try self.setText(&term_def.iri, iri);
+                        } else if (member.v == .null) {
+                            clearText(self.allocator, &term_def.iri);
                         }
                     } else if (std.mem.eql(u8, member.k, Keywords.type_kw)) {
                         if (member.v == .str) {
-                            try self.setText(&term_def.type_mapping, member.v.str);
+                            const datatype = try self.expandMapping(context, member.v.str, term, pending, depth);
+                            defer self.allocator.free(datatype);
+                            try self.setText(&term_def.type_mapping, datatype);
                         }
                     } else if (std.mem.eql(u8, member.k, Keywords.language)) {
                         if (member.v == .str) {
                             try self.setText(&term_def.language, member.v.str);
+                        } else if (member.v == .null) {
+                            // No language, whatever the default is
+                            try self.setText(&term_def.language, "");
                         }
                     } else if (std.mem.eql(u8, member.k, Keywords.container)) {
-                        if (member.v == .str) {
-                            term_def.container = self.parseContainerType(member.v.str);
+                        const containers = if (member.v == .arr) member.v.arr else &[_]json.Value{member.v};
+                        for (containers) |name| {
+                            const container = if (name == .str) self.parseContainerType(name.str) else .none;
+                            if (container == .none and name != .null) term_def.unsupported = true;
+                            // `@set` can stand next to another container.
+                            if (term_def.container == .none or term_def.container == .set) {
+                                term_def.container = container;
+                            } else if (container != .set) {
+                                term_def.unsupported = true;
+                            }
                         }
                     } else if (std.mem.eql(u8, member.k, Keywords.reverse)) {
                         term_def.reverse = member.v == .bool and member.v.bool;
+                        if (member.v != .bool) term_def.unsupported = true;
+                    } else if (std.mem.eql(u8, member.k, Keywords.nest) or std.mem.eql(u8, member.k, Keywords.index)) {
+                        term_def.unsupported = true;
                     } else if (std.mem.eql(u8, member.k, Keywords.prefix)) {
                         term_def.prefix = member.v == .bool and member.v.bool;
                     }
                 }
 
                 // If no @id, use term as IRI
-                if (term_def.iri == null) {
-                    term_def.iri = try self.allocator.dupe(u8, term);
-                }
+                if (!has_id) term_def.iri = try self.expandMapping(context, term, term, pending, depth);
             },
             else => return,
         }
@@ -1603,7 +1724,7 @@ pub const Processor = struct {
         }
 
         defer self.reserved_labels.clearRetainingCapacity();
-        try self.reserveBlankLabels(expanded);
+        try self.reserveBlankLabels(expanded, 0);
         try self.generateNodeMap(expanded, &node_map, null, 0);
 
         // Create flattened output.
@@ -1705,13 +1826,15 @@ pub const Processor = struct {
     }
 
     /// Reserve every blank node label that occurs in `value`.
-    fn reserveBlankLabels(self: *Self, value: json.Value) std.mem.Allocator.Error!void {
+    fn reserveBlankLabels(self: *Self, value: json.Value, depth: u32) SerializeError!void {
+        if (depth > self.options.max_depth) return Error.MaxDepthExceeded;
+        try self.spend(1, 0);
         switch (value) {
             .str => |s| if (getIriType(s) == .blank) try self.reserved_labels.put(s, {}),
-            .arr => |arr| for (arr) |item| try self.reserveBlankLabels(item),
+            .arr => |arr| for (arr) |item| try self.reserveBlankLabels(item, depth + 1),
             .obj => |obj| for (obj) |member| {
                 if (getIriType(member.k) == .blank) try self.reserved_labels.put(member.k, {});
-                try self.reserveBlankLabels(member.v);
+                try self.reserveBlankLabels(member.v, depth + 1);
             },
             else => {},
         }
@@ -1872,35 +1995,30 @@ pub const Processor = struct {
     /// different from the labels in the document. Returns `Error.InvalidIri` or
     /// `Error.InvalidBlankNodeLabel` if an identifier cannot be written, rather
     /// than output in which it would read as something else.
+    ///
+    /// Supported are node objects, `@type`, `@graph`, value objects, `@list` and
+    /// `@set`, and terms with a type, a language or the containers `@list` and
+    /// `@set`. A base direction and an `@index` have no RDF form and are left
+    /// out, as are properties that do not expand to an IRI. Everything else
+    /// (`@reverse`, `@included`, `@nest`, `@json`, other containers) fails with
+    /// `Error.NQuadsUnsupported`.
     pub fn toNQuads(self: *Self, document: json.Value) ![]const u8 {
         self.resetBudget();
-        const expanded = try self.expandDocument(document);
-        defer freeValue(self.allocator, expanded);
-
         defer self.reserved_labels.clearRetainingCapacity();
-        try self.reserveBlankLabels(expanded);
+        try self.reserveBlankLabels(document, 0);
 
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
         var result: std.ArrayList(u8) = .empty;
         errdefer result.deinit(self.allocator);
 
-        try self.serializeNQuads(&result, expanded);
+        const writer: QuadWriter = .{ .p = self, .a = arena.allocator(), .output = &result };
+        try writer.writeValue(document, &self.active_context, .{}, 0);
 
         return result.toOwnedSlice(self.allocator);
     }
 
     const SerializeError = Error || std.mem.Allocator.Error;
-
-    fn serializeNQuads(self: *Self, output: *std.ArrayList(u8), element: json.Value) SerializeError!void {
-        switch (element) {
-            .arr => |arr| for (arr) |item| try self.serializeNQuads(output, item),
-            .obj => |obj| {
-                const subject = try self.nodeLabel(obj);
-                defer self.allocator.free(subject);
-                try self.serializeNode(output, subject, obj);
-            },
-            else => {},
-        }
-    }
 
     /// The `@id` of a node object, or a new blank node label. Owned by the caller.
     fn nodeLabel(self: *Self, node: []const json.Member) std.mem.Allocator.Error![]const u8 {
@@ -1910,64 +2028,6 @@ pub const Processor = struct {
             }
         }
         return self.generateBlankNodeId();
-    }
-
-    /// Write the quads for every property of `node`.
-    fn serializeNode(self: *Self, output: *std.ArrayList(u8), subject: []const u8, node: []const json.Member) SerializeError!void {
-        for (node) |member| {
-            if (std.mem.eql(u8, member.k, Keywords.id)) continue;
-            if (std.mem.eql(u8, member.k, Keywords.context)) continue;
-            try self.serializeQuad(output, subject, member.k, member.v);
-        }
-    }
-
-    /// Write one quad per value in `object`, each followed by the quads of the
-    /// node it refers to, if any.
-    fn serializeQuad(self: *Self, output: *std.ArrayList(u8), subject: []const u8, predicate: []const u8, object: json.Value) SerializeError!void {
-        const boolean = "^^<http://www.w3.org/2001/XMLSchema#boolean>";
-        const double = "^^<http://www.w3.org/2001/XMLSchema#double>";
-        const integer = "^^<http://www.w3.org/2001/XMLSchema#integer>";
-
-        switch (object) {
-            .null => {},
-            .str => |s| try self.writeLiteralQuad(output, subject, predicate, s, ""),
-            .bool => |b| try self.writeLiteralQuad(output, subject, predicate, if (b) "true" else "false", boolean),
-            .num => |n| {
-                const is_double = std.mem.indexOfScalar(u8, n.lexeme, '.') != null;
-                try self.writeLiteralQuad(output, subject, predicate, n.lexeme, if (is_double) double else integer);
-            },
-            .arr => |arr| for (arr) |item| try self.serializeQuad(output, subject, predicate, item),
-            .obj => |obj| {
-                for (obj) |member| {
-                    if (std.mem.eql(u8, member.k, Keywords.value)) {
-                        return self.serializeQuad(output, subject, predicate, member.v);
-                    }
-                }
-                const label = try self.nodeLabel(obj);
-                defer self.allocator.free(label);
-                try self.writeSubjectAndPredicate(output, subject, predicate);
-                try self.writeNodeTerm(output, label);
-                try output.appendSlice(self.allocator, " .\n");
-                try self.serializeNode(output, label, obj);
-            },
-        }
-    }
-
-    /// `datatype` is `^^<...>` or empty.
-    fn writeLiteralQuad(
-        self: *Self,
-        output: *std.ArrayList(u8),
-        subject: []const u8,
-        predicate: []const u8,
-        value: []const u8,
-        datatype: []const u8,
-    ) SerializeError!void {
-        try self.writeSubjectAndPredicate(output, subject, predicate);
-        try output.append(self.allocator, '"');
-        try self.escapeNQuadsString(output, value);
-        try output.append(self.allocator, '"');
-        try output.appendSlice(self.allocator, datatype);
-        try output.appendSlice(self.allocator, " .\n");
     }
 
     fn writeSubjectAndPredicate(self: *Self, output: *std.ArrayList(u8), subject: []const u8, predicate: []const u8) SerializeError!void {
@@ -2015,9 +2075,434 @@ pub const Processor = struct {
     }
 };
 
+/// Writes the quads of a document. Reads the document itself and not its
+/// expanded form, which has neither types nor languages of terms.
+const QuadWriter = struct {
+    p: *Processor,
+    /// An arena, for IRIs and labels
+    a: std.mem.Allocator,
+    output: *std.ArrayList(u8),
+
+    const WriteError = Processor.SerializeError;
+    const xsd = "http://www.w3.org/2001/XMLSchema#";
+    const rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+
+    /// What a value belongs to.
+    const Place = struct {
+        link: union(enum) {
+            /// Nothing: the value is at the top level or in a graph.
+            none,
+            /// It is the object of this statement.
+            property: struct { subject: []const u8, predicate: []const u8 },
+            list: *List,
+        } = .none,
+        graph: ?[]const u8 = null,
+        /// The definition of the term it is a value of
+        def: ?TermDefinition = null,
+    };
+
+    /// An RDF list as far as it is written.
+    const List = struct {
+        head: []const u8 = rdf ++ "nil",
+        last: ?[]const u8 = null,
+    };
+
+    const Object = union(enum) {
+        node: []const u8,
+        literal: struct { value: []const u8, datatype: ?[]const u8 = null, language: ?[]const u8 = null },
+    };
+
+    /// What a member of an object is: a keyword, or a property.
+    const Key = struct { iri: []const u8, def: ?TermDefinition = null };
+
+    fn writeValue(self: QuadWriter, v: json.Value, ctx: *Context, place: Place, depth: u32) WriteError!void {
+        if (depth > self.p.options.max_depth) return Error.MaxDepthExceeded;
+        try self.p.spend(1, 0);
+        switch (v) {
+            .null => {},
+            // An array in a list is a list as well.
+            .arr => |items| if (place.link == .list)
+                try self.writeList(items, ctx, place, depth)
+            else for (items) |item| {
+                try self.writeValue(item, ctx, place, depth + 1);
+            },
+            .obj => |obj| try self.writeObject(obj, ctx, place, depth),
+            .bool, .num, .str => try self.writeScalar(v, ctx, place),
+        }
+    }
+
+    fn writeObject(self: QuadWriter, obj: []const json.Member, parent: *Context, place: Place, depth: u32) WriteError!void {
+        var ctx = parent;
+        defer if (ctx != parent) {
+            ctx.deinit();
+            self.p.allocator.destroy(ctx);
+        };
+        for (obj) |member| {
+            if (!std.mem.eql(u8, member.k, Keywords.context)) continue;
+            ctx = try self.p.processContext(parent, member.v, depth + 1);
+            break;
+        }
+
+        const keys = try self.a.alloc(?Key, obj.len);
+        for (keys, obj) |*key, member| key.* = try self.expandKey(member.k, ctx);
+
+        if (try find(obj, keys, Keywords.value)) |v| return self.writeValueObject(v, obj, keys, ctx, place);
+        if (try find(obj, keys, Keywords.list)) |v| {
+            try allowOnly(keys, &.{ Keywords.list, Keywords.index, Keywords.context });
+            return self.writeList(if (v == .arr) v.arr else &.{v}, ctx, place, depth);
+        }
+        if (try find(obj, keys, Keywords.set)) |v| {
+            try allowOnly(keys, &.{ Keywords.set, Keywords.index, Keywords.context });
+            const items = if (v == .arr) v.arr else &[_]json.Value{v};
+            for (items) |item| try self.writeValue(item, ctx, place, depth + 1);
+            return;
+        }
+        try self.writeNode(obj, keys, ctx, place, depth);
+    }
+
+    fn writeNode(self: QuadWriter, obj: []const json.Member, keys: []const ?Key, ctx: *Context, place: Place, depth: u32) WriteError!void {
+        const subject = if (try find(obj, keys, Keywords.id)) |id|
+            (if (id == .str) try self.expandIri(id.str, ctx, false) else return Error.InvalidIri)
+        else
+            try self.newLabel();
+
+        // An object with nothing but @graph around a document is no node.
+        const is_wrapper = place.link == .none and place.graph == null and for (keys) |key| {
+            if (key != null and !isOneOf(key.?.iri, &.{ Keywords.graph, Keywords.context, Keywords.index })) break false;
+        } else true;
+        if (!is_wrapper) try self.add(place, .{ .node = subject });
+
+        for (obj, keys) |member, maybe_key| {
+            const key = maybe_key orelse continue;
+            if (isOneOf(key.iri, &.{ Keywords.id, Keywords.context, Keywords.index })) continue;
+            if (std.mem.eql(u8, key.iri, Keywords.graph)) {
+                try self.writeValue(member.v, ctx, .{ .graph = if (is_wrapper) null else subject }, depth + 1);
+                continue;
+            }
+            if (std.mem.eql(u8, key.iri, Keywords.type_kw)) {
+                const types = if (member.v == .arr) member.v.arr else &[_]json.Value{member.v};
+                for (types) |name| {
+                    if (name != .str) return Error.NQuadsUnsupported;
+                    try self.writeQuad(subject, rdf ++ "type", .{ .node = try self.expandIri(name.str, ctx, true) }, place.graph);
+                }
+                continue;
+            }
+            if (Keywords.isKeyword(key.iri)) return Error.NQuadsUnsupported;
+            // Only generalized RDF has blank nodes as predicates.
+            if (std.mem.startsWith(u8, key.iri, "_:")) {
+                if (self.p.options.produce_generalized_rdf) return Error.NQuadsUnsupported;
+                continue;
+            }
+            if (!hasScheme(key.iri)) return Error.InvalidIri;
+
+            const inner: Place = .{
+                .link = .{ .property = .{ .subject = subject, .predicate = key.iri } },
+                .graph = place.graph,
+                .def = key.def,
+            };
+            const container = if (key.def) |def| def.container else .none;
+            switch (container) {
+                .none, .set => try self.writeValue(member.v, ctx, inner, depth + 1),
+                .list => if (member.v == .null or try self.isListObject(member.v, ctx))
+                    try self.writeValue(member.v, ctx, inner, depth + 1)
+                else
+                    try self.writeList(if (member.v == .arr) member.v.arr else &.{member.v}, ctx, inner, depth + 1),
+                else => return Error.NQuadsUnsupported,
+            }
+        }
+    }
+
+    /// Whether `v` is an object with an `@list`.
+    fn isListObject(self: QuadWriter, v: json.Value, ctx: *Context) WriteError!bool {
+        if (v != .obj) return false;
+        for (v.obj) |member| {
+            const key = try self.expandKey(member.k, ctx) orelse continue;
+            if (std.mem.eql(u8, key.iri, Keywords.list)) return true;
+        }
+        return false;
+    }
+
+    fn writeList(self: QuadWriter, items: []const json.Value, ctx: *Context, place: Place, depth: u32) WriteError!void {
+        // Not a value of anything
+        if (place.link == .none) return;
+        var written: List = .{};
+        for (items) |item| {
+            try self.writeValue(item, ctx, .{ .link = .{ .list = &written }, .graph = place.graph, .def = place.def }, depth + 1);
+        }
+        if (written.last) |last| try self.writeQuad(last, rdf ++ "rest", .{ .node = rdf ++ "nil" }, place.graph);
+        try self.add(place, .{ .node = written.head });
+    }
+
+    fn writeValueObject(self: QuadWriter, v: json.Value, obj: []const json.Member, keys: []const ?Key, ctx: *Context, place: Place) WriteError!void {
+        try allowOnly(keys, &.{ Keywords.value, Keywords.type_kw, Keywords.language, Keywords.direction, Keywords.index, Keywords.context });
+        const datatype = try self.optionalString(try find(obj, keys, Keywords.type_kw));
+        const language = try self.optionalString(try find(obj, keys, Keywords.language));
+        if (v == .null) return;
+        if (language != null and (datatype != null or v != .str)) return Error.NQuadsUnsupported;
+        const datatype_iri = if (datatype) |name| try self.expandIri(name, ctx, true) else null;
+        try self.addLiteral(place, v, datatype_iri, language);
+    }
+
+    /// A value that a term may give a type or a language.
+    fn writeScalar(self: QuadWriter, v: json.Value, ctx: *Context, place: Place) WriteError!void {
+        if (place.link == .none) return;
+        var language = ctx.language;
+        if (place.def) |def| {
+            if (def.type_mapping) |mapping| {
+                const vocab = std.mem.eql(u8, mapping, Keywords.vocab);
+                if (vocab or std.mem.eql(u8, mapping, Keywords.id)) {
+                    if (v == .str) return self.add(place, .{ .node = try self.expandIri(v.str, ctx, vocab) });
+                } else if (!std.mem.eql(u8, mapping, Keywords.none)) {
+                    return self.addLiteral(place, v, mapping, null);
+                }
+            }
+            if (def.language) |own| language = if (own.len > 0) own else null;
+        }
+        try self.addLiteral(place, v, null, if (v == .str) language else null);
+    }
+
+    fn addLiteral(self: QuadWriter, place: Place, v: json.Value, datatype: ?[]const u8, language: ?[]const u8) WriteError!void {
+        if (datatype) |iri| if (!hasScheme(iri)) return if (Keywords.isKeyword(iri)) Error.NQuadsUnsupported else Error.InvalidIri;
+        if (language) |tag| if (!isLanguageTag(tag)) return Error.NQuadsUnsupported;
+        try self.add(place, .{
+            .literal = switch (v) {
+                .str => |s| .{ .value = s, .datatype = datatype, .language = language },
+                .bool => |b| .{ .value = if (b) "true" else "false", .datatype = datatype orelse xsd ++ "boolean" },
+                .num => |n| blk: {
+                    for (n.digits) |c| if (!std.ascii.isDigit(c)) return Error.NQuadsUnsupported;
+                    const is_double = if (datatype) |iri| std.mem.eql(u8, iri, xsd ++ "double") else false;
+                    // Integers have at most 21 digits.
+                    if (!is_double and number_mod.isInteger(n) and @as(i64, @intCast(n.digits.len)) + n.exp10 <= 21) {
+                        break :blk .{ .value = try self.formatInteger(n), .datatype = datatype orelse xsd ++ "integer" };
+                    }
+                    break :blk .{ .value = try self.formatDouble(n), .datatype = datatype orelse xsd ++ "double" };
+                },
+                .null, .arr, .obj => return Error.NQuadsUnsupported,
+            },
+        });
+    }
+
+    fn formatInteger(self: QuadWriter, n: json.Number) WriteError![]const u8 {
+        const end = if (n.exp10 < 0) n.digits.len - @as(usize, @intCast(-n.exp10)) else n.digits.len;
+        const digits = n.digits[0..end];
+        if (std.mem.indexOfNone(u8, digits, "0") == null) return "0";
+        const zeros = "0" ** 21;
+        return std.mem.concat(self.a, u8, &.{
+            if (n.sign < 0) "-" else "",
+            digits,
+            zeros[0..if (n.exp10 > 0) @intCast(n.exp10) else 0],
+        });
+    }
+
+    /// The canonical form of an xsd:double, such as 2.5E0.
+    fn formatDouble(self: QuadWriter, n: json.Number) WriteError![]const u8 {
+        try self.p.spend(1, n.digits.len);
+        const text = try std.fmt.allocPrint(self.a, "{s}{s}e{d}", .{ if (n.sign < 0) "-" else "", n.digits, n.exp10 });
+        const value = std.fmt.parseFloat(f64, text) catch return Error.NQuadsUnsupported;
+        if (!std.math.isFinite(value)) return Error.NQuadsUnsupported;
+        const long = try std.fmt.allocPrint(self.a, "{e:.15}", .{value});
+        const e = std.mem.indexOfScalar(u8, long, 'e').?;
+        var mantissa = std.mem.trimEnd(u8, long[0..e], "0");
+        // One digit after the point stays.
+        if (mantissa[mantissa.len - 1] == '.') mantissa = long[0 .. mantissa.len + 1];
+        return std.mem.concat(self.a, u8, &.{ mantissa, "E", long[e + 1 ..] });
+    }
+
+    /// Write what links `object` to its place.
+    fn add(self: QuadWriter, place: Place, object: Object) WriteError!void {
+        switch (place.link) {
+            .none => {},
+            .property => |property| try self.writeQuad(property.subject, property.predicate, object, place.graph),
+            .list => |list| {
+                const cell = try self.newLabel();
+                if (list.last) |last| {
+                    try self.writeQuad(last, rdf ++ "rest", .{ .node = cell }, place.graph);
+                } else {
+                    list.head = cell;
+                }
+                list.last = cell;
+                try self.writeQuad(cell, rdf ++ "first", object, place.graph);
+            },
+        }
+    }
+
+    fn writeQuad(self: QuadWriter, subject: []const u8, predicate: []const u8, object: Object, graph: ?[]const u8) WriteError!void {
+        const p = self.p;
+        try p.spend(1, 0);
+        try p.writeSubjectAndPredicate(self.output, subject, predicate);
+        switch (object) {
+            .node => |id| try p.writeNodeTerm(self.output, id),
+            .literal => |literal| {
+                try p.spend(0, literal.value.len);
+                try self.output.append(p.allocator, '"');
+                try p.escapeNQuadsString(self.output, literal.value);
+                try self.output.append(p.allocator, '"');
+                if (literal.language) |tag| {
+                    try self.output.append(p.allocator, '@');
+                    try self.output.appendSlice(p.allocator, tag);
+                } else if (literal.datatype) |iri| {
+                    // This one goes without saying.
+                    if (!std.mem.eql(u8, iri, xsd ++ "string")) {
+                        try self.output.appendSlice(p.allocator, "^^");
+                        try p.writeIri(self.output, iri);
+                    }
+                }
+            },
+        }
+        if (graph) |name| {
+            try self.output.append(p.allocator, ' ');
+            try p.writeNodeTerm(self.output, name);
+        }
+        try self.output.appendSlice(p.allocator, " .\n");
+    }
+
+    fn newLabel(self: QuadWriter) WriteError![]const u8 {
+        const label = try self.p.generateBlankNodeId();
+        defer self.p.allocator.free(label);
+        return self.a.dupe(u8, label);
+    }
+
+    /// What `name` stands for as the key of a member. Null if the member has no
+    /// meaning: a term without an IRI, or a relative one without a vocabulary.
+    fn expandKey(self: QuadWriter, name: []const u8, ctx: *const Context) WriteError!?Key {
+        try self.p.spend(1, name.len);
+        if (ctx.terms.get(name)) |def| {
+            if (def.unsupported or def.reverse) return Error.NQuadsUnsupported;
+            const iri = def.iri orelse return null;
+            if (Keywords.isKeyword(iri) and !Keywords.isValidKeyword(iri)) return Error.NQuadsUnsupported;
+            return .{ .iri = iri, .def = def };
+        }
+        if (Keywords.isKeyword(name)) {
+            return if (Keywords.isValidKeyword(name)) .{ .iri = name } else Error.NQuadsUnsupported;
+        }
+        if (try self.expandCompact(name, ctx)) |iri| return .{ .iri = iri };
+        const vocab = ctx.vocab orelse return null;
+        try self.p.spend(0, vocab.len);
+        return .{ .iri = try std.mem.concat(self.a, u8, &.{ vocab, name }) };
+    }
+
+    /// Expand the identifier of a node or, with `vocab`, of a type.
+    fn expandIri(self: QuadWriter, name: []const u8, ctx: *const Context, vocab: bool) WriteError![]const u8 {
+        try self.p.spend(1, name.len);
+        if (vocab) {
+            if (ctx.terms.get(name)) |def| {
+                const iri = def.iri orelse return Error.InvalidIri;
+                if (Keywords.isKeyword(iri)) return Error.NQuadsUnsupported;
+                return if (std.mem.startsWith(u8, iri, "_:") or hasScheme(iri)) iri else Error.InvalidIri;
+            }
+        }
+        if (Keywords.isKeyword(name)) return Error.NQuadsUnsupported;
+        if (try self.expandCompact(name, ctx)) |iri| {
+            return if (std.mem.startsWith(u8, iri, "_:") or hasScheme(iri)) iri else Error.InvalidIri;
+        }
+        if (vocab) if (ctx.vocab) |prefix| {
+            try self.p.spend(0, prefix.len);
+            const iri = try std.mem.concat(self.a, u8, &.{ prefix, name });
+            return if (hasScheme(iri)) iri else Error.InvalidIri;
+        };
+        const base = ctx.base orelse self.p.options.base;
+        try self.p.spend(1, optionalLen(base));
+        return try resolveIri(self.a, base, name) orelse Error.InvalidIri;
+    }
+
+    /// Expand `name` if it has a prefix or is an IRI or a blank node label.
+    fn expandCompact(self: QuadWriter, name: []const u8, ctx: *const Context) WriteError!?[]const u8 {
+        if (std.mem.startsWith(u8, name, "_:")) return name;
+        if (splitCompactIri(name)) |parts| {
+            if (ctx.terms.get(parts.prefix)) |def| {
+                if (def.prefix and def.iri != null) {
+                    try self.p.spend(0, def.iri.?.len);
+                    return try std.mem.concat(self.a, u8, &.{ def.iri.?, parts.suffix });
+                }
+            }
+        }
+        return if (hasScheme(name)) name else null;
+    }
+
+    fn optionalString(_: QuadWriter, v: ?json.Value) Error!?[]const u8 {
+        return switch (v orelse return null) {
+            .null => null,
+            .str => |s| s,
+            else => Error.NQuadsUnsupported,
+        };
+    }
+
+    /// The value of the keyword `name`. Two of them are an error.
+    fn find(obj: []const json.Member, keys: []const ?Key, name: []const u8) Error!?json.Value {
+        var found: ?json.Value = null;
+        for (obj, keys) |member, key| {
+            if (key == null or !std.mem.eql(u8, key.?.iri, name)) continue;
+            if (found != null) return Error.NQuadsUnsupported;
+            found = member.v;
+        }
+        return found;
+    }
+
+    fn allowOnly(keys: []const ?Key, names: []const []const u8) Error!void {
+        for (keys) |key| if (key != null and !isOneOf(key.?.iri, names)) return Error.NQuadsUnsupported;
+    }
+
+    fn isOneOf(iri: []const u8, names: []const []const u8) bool {
+        for (names) |name| if (std.mem.eql(u8, iri, name)) return true;
+        return false;
+    }
+};
+
 // =============================================================================
 // Helper Functions
 // =============================================================================
+
+/// The two parts of `value` if it may be a compact IRI: neither `_:label` nor
+/// `scheme://...`.
+fn splitCompactIri(value: []const u8) ?struct { prefix: []const u8, suffix: []const u8 } {
+    const colon = std.mem.indexOfScalar(u8, value, ':') orelse return null;
+    const prefix = value[0..colon];
+    const suffix = value[colon + 1 ..];
+    if (colon == 0 or std.mem.eql(u8, prefix, "_") or std.mem.startsWith(u8, suffix, "//")) return null;
+    return .{ .prefix = prefix, .suffix = suffix };
+}
+
+/// Whether `iri` starts with a scheme.
+fn hasScheme(iri: []const u8) bool {
+    for (iri, 0..) |c, i| switch (c) {
+        'a'...'z', 'A'...'Z' => {},
+        '0'...'9', '+', '-', '.' => if (i == 0) return false,
+        ':' => return i > 0,
+        else => return false,
+    };
+    return false;
+}
+
+/// `reference` resolved against `base`, or null if that gives no IRI with a
+/// scheme. Owned by the caller.
+fn resolveIri(a: std.mem.Allocator, base: ?[]const u8, reference: []const u8) std.mem.Allocator.Error!?[]const u8 {
+    if (hasScheme(reference)) return try a.dupe(u8, reference);
+    const parsed_base = uri_mod.parse(base orelse return null) catch return null;
+    const parsed = uri_mod.parse(reference) catch return null;
+    var resolved = uri_mod.resolve(a, parsed_base, parsed) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer resolved.deinit(a);
+    var aw: std.Io.Writer.Allocating = .init(a);
+    defer aw.deinit();
+    // An allocating writer only fails when it is out of memory.
+    resolved.format(&aw.writer) catch return error.OutOfMemory;
+    if (!hasScheme(aw.written())) return null;
+    return try aw.toOwnedSlice();
+}
+
+/// Whether `tag` is an N-Quads language tag without its `@`:
+/// [a-zA-Z]+ ('-' [a-zA-Z0-9]+)*
+fn isLanguageTag(tag: []const u8) bool {
+    var parts = std.mem.splitScalar(u8, tag, '-');
+    var first = true;
+    while (parts.next()) |part| : (first = false) {
+        if (part.len == 0) return false;
+        for (part) |c| if (!(if (first) std.ascii.isAlphabetic(c) else std.ascii.isAlphanumeric(c))) return false;
+    }
+    return true;
+}
 
 /// Whether `iri` can stand between `<` and `>` in N-Quads (production IRIREF).
 fn isIriText(iri: []const u8) bool {
@@ -2997,7 +3482,7 @@ test "NASR/OOM: createTermDefinition frees partial work on allocation failure (n
             .{ .k = Keywords.language, .v = .{ .str = "en" } },
         };
 
-        const res = processor.createTermDefinition(&context, &context, "myTerm", .{ .obj = &def_members }, false);
+        const res = processor.createTermDefinition(&context, &context, "myTerm", .{ .obj = &def_members }, false, null, 0);
         if (res) |_| {
             // Build completed before the fail index: term owned by `context`,
             // freed by context.deinit(). Nothing else to do.
@@ -3223,9 +3708,11 @@ test "SONNY-8483: N-Quads literals are escaped" {
     const got = try toNQuads(allocator, .{ .obj = &members }, .{});
     defer allocator.free(got);
     try std.testing.expectEqualStrings(
-        \\<http://a> <http://p> "1\" .\n"^^<http://www.w3.org/2001/XMLSchema#double> .
+        \\<http://a> <http://p> "1"^^<http://www.w3.org/2001/XMLSchema#integer> .
         \\
     , got);
+    members[1].v.num.digits = "1\" .\n";
+    try std.testing.expectError(Error.NQuadsUnsupported, toNQuads(allocator, .{ .obj = &members }, .{}));
 }
 
 test "SONNY-8483: distinct nodes get distinct blank node labels" {
@@ -3249,7 +3736,7 @@ test "SONNY-8483: arrays and nested nodes give well-formed quads" {
         \\<http://a> <http://p> _:b0 .
         \\_:b0 <http://q> "2"^^<http://www.w3.org/2001/XMLSchema#integer> .
         \\<http://a> <http://p> <http://b> .
-        \\<http://b> <http://q> "2.5"^^<http://www.w3.org/2001/XMLSchema#double> .
+        \\<http://b> <http://q> "2.5E0"^^<http://www.w3.org/2001/XMLSchema#double> .
         \\
     );
 }
@@ -3746,4 +4233,64 @@ test "SONNY-8483: scoped contexts are an error" {
     var doc = try json.parse(allocator, "{\"@context\":{\"@propagate\":true},\"@id\":\"http://a.example/\"}", .{}, &err);
     defer doc.deinit();
     freeValue(allocator, try expand(allocator, doc.root, .{}));
+}
+
+test "SONNY-8483: N-Quads have types, languages and lists" {
+    const xsd = "http://www.w3.org/2001/XMLSchema#";
+    const rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+    const cases = [_]struct { document: []const u8, want: []const u8 }{
+        // Value objects
+        .{ .document = "{\"@id\":\"http://a\",\"http://p\":[{\"@value\":\"x\",\"@language\":\"en-GB\"},{\"@value\":\"y\",\"@type\":\"http://t\"},{\"@value\":null}]}", .want = "<http://a> <http://p> \"x\"@en-GB .\n<http://a> <http://p> \"y\"^^<http://t> .\n" },
+        // Types of nodes, by term, prefix and vocabulary
+        .{ .document = "{\"@context\":{\"@vocab\":\"http://v/\",\"ex\":\"http://e/\",\"T\":\"ex:t\",\"id\":\"@id\",\"type\":\"@type\"},\"id\":\"ex:a\",\"type\":[\"T\",\"ex:u\",\"V\"],\"p\":\"x\"}", .want = "<http://e/a> <" ++ rdf ++ "type> <http://e/t> .\n<http://e/a> <" ++ rdf ++ "type> <http://e/u> .\n<http://e/a> <" ++ rdf ++ "type> <http://v/V> .\n<http://e/a> <http://v/p> \"x\" .\n" },
+        // Types and languages of terms
+        .{ .document = "{\"@context\":{\"@base\":\"http://b/c/\",\"@language\":\"de\",\"xsd\":\"" ++ xsd ++ "\",\"i\":{\"@id\":\"http://i\",\"@type\":\"@id\"},\"d\":{\"@id\":\"http://d\",\"@type\":\"xsd:date\"},\"e\":{\"@id\":\"http://e\",\"@language\":\"en\"},\"n\":{\"@id\":\"http://n\",\"@language\":null},\"g\":\"http://g\"},\"@id\":\"a\",\"i\":\"../x\",\"d\":\"2020-01-01\",\"e\":\"x\",\"n\":\"x\",\"g\":\"x\"}", .want = "<http://b/c/a> <http://i> <http://b/x> .\n<http://b/c/a> <http://d> \"2020-01-01\"^^<" ++ xsd ++ "date> .\n<http://b/c/a> <http://e> \"x\"@en .\n<http://b/c/a> <http://n> \"x\" .\n<http://b/c/a> <http://g> \"x\"@de .\n" },
+        // Native values
+        .{ .document = "{\"@id\":\"http://a\",\"http://p\":[1,-20,1.0,1e3,0,true,2.5,-1.5e-7,1e21,1e30]}", .want = "<http://a> <http://p> \"1\"^^<" ++ xsd ++ "integer> .\n<http://a> <http://p> \"-20\"^^<" ++ xsd ++ "integer> .\n<http://a> <http://p> \"1\"^^<" ++ xsd ++ "integer> .\n<http://a> <http://p> \"1000\"^^<" ++ xsd ++ "integer> .\n<http://a> <http://p> \"0\"^^<" ++ xsd ++ "integer> .\n<http://a> <http://p> \"true\"^^<" ++ xsd ++ "boolean> .\n<http://a> <http://p> \"2.5E0\"^^<" ++ xsd ++ "double> .\n<http://a> <http://p> \"-1.5E-7\"^^<" ++ xsd ++ "double> .\n<http://a> <http://p> \"1.0E21\"^^<" ++ xsd ++ "double> .\n<http://a> <http://p> \"1.0E30\"^^<" ++ xsd ++ "double> .\n" },
+        .{ .document = "{\"@id\":\"http://a\",\"http://p\":{\"@value\":1,\"@type\":\"" ++ xsd ++ "double\"}}", .want = "<http://a> <http://p> \"1.0E0\"^^<" ++ xsd ++ "double> .\n" },
+        // Lists, by keyword and by container
+        .{ .document = "{\"@id\":\"http://a\",\"http://p\":{\"@list\":[\"x\",null,\"y\"]}}", .want = "_:b0 <" ++ rdf ++ "first> \"x\" .\n_:b0 <" ++ rdf ++ "rest> _:b1 .\n_:b1 <" ++ rdf ++ "first> \"y\" .\n_:b1 <" ++ rdf ++ "rest> <" ++ rdf ++ "nil> .\n<http://a> <http://p> _:b0 .\n" },
+        .{ .document = "{\"@context\":{\"p\":{\"@id\":\"http://p\",\"@container\":\"@list\"}},\"@id\":\"http://a\",\"p\":[]}", .want = "<http://a> <http://p> <" ++ rdf ++ "nil> .\n" },
+        .{ .document = "{\"@context\":{\"p\":{\"@id\":\"http://p\",\"@container\":\"@list\"}},\"@id\":\"http://a\",\"p\":[[\"x\"]]}", .want = "_:b0 <" ++ rdf ++ "first> \"x\" .\n_:b0 <" ++ rdf ++ "rest> <" ++ rdf ++ "nil> .\n_:b1 <" ++ rdf ++ "first> _:b0 .\n_:b1 <" ++ rdf ++ "rest> <" ++ rdf ++ "nil> .\n<http://a> <http://p> _:b1 .\n" },
+        .{ .document = "{\"@id\":\"http://a\",\"http://p\":{\"@set\":[\"x\",[\"y\"]]}}", .want = "<http://a> <http://p> \"x\" .\n<http://a> <http://p> \"y\" .\n" },
+        // Graphs
+        .{ .document = "{\"@context\":{\"p\":\"http://p\"},\"@graph\":[{\"@id\":\"http://a\",\"p\":\"x\"}]}", .want = "<http://a> <http://p> \"x\" .\n" },
+        .{ .document = "{\"@id\":\"http://g\",\"@graph\":[{\"@id\":\"http://a\",\"http://p\":\"x\"}]}", .want = "<http://a> <http://p> \"x\" <http://g> .\n" },
+        // A prefix keeps its meaning in a term when it gets another one.
+        .{ .document = "{\"@context\":[{\"ex\":\"http://e/\",\"p\":\"ex:p\"},{\"ex\":\"http://f/\"}],\"@id\":\"ex:a\",\"p\":\"x\"}", .want = "<http://f/a> <http://e/p> \"x\" .\n" },
+        // Without a meaning
+        .{ .document = "{\"@context\":{\"@vocab\":\"http://v/\",\"p\":null},\"@id\":\"http://a\",\"p\":\"x\"}", .want = "" },
+        .{ .document = "{\"@id\":\"http://a\",\"p\":\"x\"}", .want = "" },
+        .{ .document = "[\"x\",{\"@value\":\"x\"},{\"@list\":[\"x\"]}]", .want = "" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("document: {s}\n", .{case.document});
+        try expectNQuads(case.document, case.want);
+    }
+}
+
+test "SONNY-8483: what N-Quads output does not support is an error" {
+    const unsupported = Error.NQuadsUnsupported;
+    const cases = [_]struct { document: []const u8, want: anyerror }{
+        .{ .document = "{\"@id\":\"http://a\",\"@reverse\":{\"http://p\":{\"@id\":\"http://b\"}}}", .want = unsupported },
+        .{ .document = "{\"@id\":\"http://a\",\"@included\":[{\"@id\":\"http://b\"}]}", .want = unsupported },
+        .{ .document = "{\"@id\":\"http://a\",\"@nest\":{\"http://p\":\"x\"}}", .want = unsupported },
+        .{ .document = "{\"@id\":\"http://a\",\"@unknown\":\"x\"}", .want = unsupported },
+        .{ .document = "{\"http://p\":{\"@value\":{\"a\":1},\"@type\":\"@json\"}}", .want = unsupported },
+        .{ .document = "{\"http://p\":{\"@value\":\"x\",\"@type\":\"http://t\",\"@language\":\"en\"}}", .want = unsupported },
+        .{ .document = "{\"http://p\":{\"@value\":\"x\",\"@language\":\"en> .\"}}", .want = unsupported },
+        .{ .document = "{\"http://p\":{\"@value\":\"x\",\"@id\":\"http://b\"}}", .want = unsupported },
+        .{ .document = "{\"http://p\":{\"@value\":\"x\",\"@type\":\"t\"}}", .want = Error.InvalidIri },
+        .{ .document = "{\"http://p\":1e999}", .want = unsupported },
+        .{ .document = "{\"@context\":{\"p\":{\"@id\":\"http://p\",\"@container\":\"@language\"}},\"p\":{\"en\":\"x\"}}", .want = unsupported },
+        .{ .document = "{\"@context\":{\"p\":{\"@id\":\"http://p\",\"@container\":[\"@graph\",\"@id\"]}},\"p\":{}}", .want = unsupported },
+        .{ .document = "{\"@context\":{\"p\":{\"@reverse\":\"http://p\"}},\"p\":{\"@id\":\"http://b\"}}", .want = unsupported },
+        .{ .document = "{\"@id\":\"relative\",\"http://p\":\"x\"}", .want = Error.InvalidIri },
+        .{ .document = "{\"@context\":{\"p\":{\"@id\":\"http://p\",\"@type\":\"@id\"}},\"p\":\"relative\"}", .want = Error.InvalidIri },
+        .{ .document = "{\"@context\":{\"a\":\"b:x\",\"b\":\"a:x\"}}", .want = Error.CyclicIriMapping },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("document: {s}\n", .{case.document});
+        try std.testing.expectError(case.want, expectNQuads(case.document, null));
+    }
 }
