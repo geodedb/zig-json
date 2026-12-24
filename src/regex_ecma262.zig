@@ -1605,8 +1605,11 @@ test "SONNY-8483: many alternatives compile in linear time and match" {
     try pattern.appendSlice(a, "^(?:");
     try pattern.appendNTimes(a, '|', 30_000);
     try pattern.appendSlice(a, "xyz)$");
-    var re = try Regex.compile(pattern.items, a);
+    // Copying the program for each alternative would take gigabytes.
+    var counting = std.testing.FailingAllocator.init(a, .{});
+    var re = try Regex.compile(pattern.items, counting.allocator());
     defer re.deinit(a);
+    try std.testing.expect(counting.allocated_bytes < 64 * 1024 * 1024);
     try std.testing.expect(try re.match("xyz", 1_000_000));
     try std.testing.expect(!try re.match("xy", 1_000_000));
 }
@@ -1775,6 +1778,51 @@ test "SONNY-8483: random patterns match like the definition of their operators" 
             const all = @as(u32, 1) << @intCast(len);
             try std.testing.expectEqual(reference.ends(input, 1) & all != 0, try whole.match(input, 1_000_000));
             try std.testing.expectEqual(reference.ends(input, 2 * all - 1) != 0, try part.match(input, 1_000_000));
+        }
+    }
+}
+
+test "SONNY-8483: a match does not depend on the matches before it" {
+    const a = std.testing.allocator;
+    const patterns = [_][]const u8{ "^a*b$", "(a|b){2,4}c", "", "^(a?b?){0,3}$", "a{5}|b" };
+    const inputs = [_][]const u8{ "", "aab", "babc", "aaaaa", "ababab", "ababcab" };
+    var scratch: Scratch = .{ .a = a };
+    defer scratch.deinit();
+    for (0..6) |old| {
+        for (patterns) |pattern| {
+            var re = try Regex.compile(pattern, a);
+            defer re.deinit(a);
+            for (inputs) |input| {
+                errdefer std.debug.print("pattern: {s}, input: {s}\n", .{ pattern, input });
+                if (old > 0) {
+                    // The generations start again, and all marks are from one
+                    // of the first.
+                    @memset(scratch.marks.items, @intCast(old));
+                    scratch.generation = std.math.maxInt(u32);
+                }
+                var budget: Budget = .{ .remaining = 1000 };
+                const expected = try re.match(input, 1000);
+                try std.testing.expectEqual(expected, try re.matchWithin(input, &budget, &scratch));
+            }
+        }
+    }
+}
+
+test "SONNY-8483: class members are found by binary search" {
+    var prng = std.Random.DefaultPrng.init(8483);
+    const r = prng.random();
+    for (0..200) |_| {
+        var buf: [12]Range = undefined;
+        const ranges = buf[0..r.uintAtMost(usize, buf.len)];
+        for (ranges) |*range| {
+            const lo = r.uintLessThan(u21, 60);
+            range.* = .{ lo, lo + r.uintLessThan(u21, 5) };
+        }
+        var expected: [70]bool = @splat(false);
+        for (ranges) |range| @memset(expected[range[0] .. range[1] + 1], true);
+        const normalized = normalizeRanges(ranges);
+        for (expected, 0..) |member, c| {
+            try std.testing.expectEqual(member, matchCharClass(@intCast(c), normalized));
         }
     }
 }
