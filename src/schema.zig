@@ -695,6 +695,8 @@ const ValidationContext = struct {
     /// What is left of `max_validation_steps`. Shared with nested contexts:
     /// their number is what can grow out of proportion.
     steps: *u64,
+    /// Memory for matching patterns. Shared with nested contexts.
+    scratch: *regex_mod.Scratch,
     opts: SchemaOptions,
     schema: *const CompiledSchema,
     evaluated_props: std.StringHashMap(void),
@@ -736,13 +738,14 @@ const ValidationContext = struct {
         }
     };
 
-    fn init(a: std.mem.Allocator, sch: *const CompiledSchema, opts: SchemaOptions, limit: *?ValidationError, steps: *u64) ValidationContext {
+    fn init(a: std.mem.Allocator, sch: *const CompiledSchema, opts: SchemaOptions, limit: *?ValidationError, steps: *u64, scratch: *regex_mod.Scratch) ValidationContext {
         return .{
             .allocator = a,
             .errors = .empty,
             .failed = false,
             .limit = limit,
             .steps = steps,
+            .scratch = scratch,
             .opts = opts,
             .schema = sch,
             .evaluated_props = std.StringHashMap(void).init(a),
@@ -753,8 +756,9 @@ const ValidationContext = struct {
     }
 
     /// A context for a subschema whose failures do not fail `self`.
-    fn nested(self: *const ValidationContext) ValidationContext {
-        return init(self.allocator, self.schema, self.opts, self.limit, self.steps);
+    fn nested(self: *ValidationContext) error{ValidationLimit}!ValidationContext {
+        try self.spend(2 * node_steps);
+        return init(self.allocator, self.schema, self.opts, self.limit, self.steps, self.scratch);
     }
 
     fn deinit(self: *ValidationContext) void {
@@ -790,11 +794,10 @@ const ValidationContext = struct {
 
     /// Match `str` against `pattern` within both step limits.
     fn matches(self: *ValidationContext, pattern: *const regex_mod.Regex, str: []const u8) ValidateError!bool {
-        try self.spend(pattern.setupSteps());
         const max = @min(self.opts.regex_max_steps, self.steps.*);
         var budget: regex_mod.Budget = .{ .remaining = @intCast(max) };
         defer self.steps.* -= max - budget.remaining;
-        return pattern.matchWithin(str, &budget) catch |e| switch (e) {
+        return pattern.matchWithin(str, &budget, self.scratch) catch |e| switch (e) {
             error.RegexLimit => if (max < self.opts.regex_max_steps) error.ValidationLimit else error.RegexLimit,
             error.OutOfMemory => error.OutOfMemory,
         };
@@ -1008,7 +1011,9 @@ pub fn validate(a: std.mem.Allocator, sch: *const CompiledSchema, inst: Value, o
     var limit: ?ValidationError = null;
     defer if (limit) |err| freeError(a, err);
     var steps = opts.max_validation_steps;
-    var ctx = ValidationContext.init(a, sch, opts, &limit, &steps);
+    var scratch: regex_mod.Scratch = .{ .a = a };
+    defer scratch.deinit();
+    var ctx = ValidationContext.init(a, sch, opts, &limit, &steps, &scratch);
     errdefer ctx.deinit();
 
     validateNode(&ctx, inst, sch.root, "", 0, 0) catch |e| switch (e) {
@@ -1569,7 +1574,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
         if (node.contains) |contains_schema| {
             var count: u64 = 0;
             for (arr, 0..) |item, i| {
-                var sub_ctx = ctx.nested();
+                var sub_ctx = try ctx.nested();
                 defer sub_ctx.deinit();
                 try validateNode(&sub_ctx, item, contains_schema, "", depth, sdepth + 1);
                 if (!sub_ctx.failed) {
@@ -1715,7 +1720,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
     if (node.any_of) |schemas| {
         var valid = false;
         for (schemas) |schema| {
-            var sub_ctx = ctx.nested();
+            var sub_ctx = try ctx.nested();
             defer sub_ctx.deinit();
             try validateNode(&sub_ctx, inst, schema, inst_ptr, depth, sdepth + 1);
             if (!sub_ctx.failed) {
@@ -1746,7 +1751,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
         defer matching_items.deinit();
 
         for (schemas) |schema| {
-            var sub_ctx = ctx.nested();
+            var sub_ctx = try ctx.nested();
             defer sub_ctx.deinit();
             try validateNode(&sub_ctx, inst, schema, inst_ptr, depth, sdepth + 1);
             if (!sub_ctx.failed) {
@@ -1782,7 +1787,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
 
     // not
     if (node.not) |not_schema| {
-        var sub_ctx = ctx.nested();
+        var sub_ctx = try ctx.nested();
         defer sub_ctx.deinit();
         try validateNode(&sub_ctx, inst, not_schema, inst_ptr, depth, sdepth + 1);
         if (!sub_ctx.failed) {
@@ -1792,7 +1797,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
 
     // if/then/else - must collect annotations from if and the executed branch
     if (node.if_schema) |if_sch| {
-        var sub_ctx = ctx.nested();
+        var sub_ctx = try ctx.nested();
         defer sub_ctx.deinit();
         try validateNode(&sub_ctx, inst, if_sch, inst_ptr, depth, sdepth + 1);
 
@@ -2790,15 +2795,31 @@ test "SONNY-8483: nested contexts and references share one step budget" {
     }
 }
 
-test "SONNY-8483: the step budget covers the preparation of a match" {
-    var strings = [_]Value{.{ .str = "" }} ** 1000;
+test "SONNY-8483: a large pattern costs no more than its steps on each string" {
+    const a = std.testing.allocator;
+    var strings = [_]Value{.{ .str = "" }} ** 10_000;
+    const inst: Value = .{ .arr = &strings };
+    // Memory for matching is allocated once, not for each string.
+    var counting = std.testing.FailingAllocator.init(a, .{});
+    var err = json.ParseError.init();
+    var schema_doc = try json.parse(a, "{\"items\":{\"pattern\":\"^(a{1000}){50}$\",\"type\":\"string\"}}", .{}, &err);
+    defer schema_doc.deinit();
+    var compiled = try compile(a, &schema_doc, .{}, null, &err);
+    defer compiled.deinit();
+    var report = try validate(counting.allocator(), &compiled, inst, .{ .max_validation_steps = 1_000_000 });
+    defer report.deinit(a);
+    try std.testing.expect(!report.ok);
+    try std.testing.expect(counting.allocated_bytes < 10 * 1024 * 1024);
+}
+
+test "SONNY-8483: matches share the step budget, and each has its own" {
+    var strings = [_]Value{.{ .str = "a" ** 100 }} ** 1000;
     const schema_json =
-        \\{"items":{"pattern":"(a{1000}){50}"}}
+        \\{"items":{"pattern":"a+b"}}
     ;
-    const limited = verdict(schema_json, .{ .arr = &strings }, .{ .max_validation_steps = 1_000_000 });
+    const limited = verdict(schema_json, .{ .arr = &strings }, .{ .max_validation_steps = 100_000 });
     try std.testing.expectError(error.ValidationLimit, limited);
-    // The limit of a single match is still reported as such.
-    try std.testing.expectError(error.RegexLimit, verdict("{\"pattern\":\"a{50}\"}", .{ .str = "a" ** 40 }, .{ .regex_max_steps = 100 }));
+    try std.testing.expectError(error.RegexLimit, verdict(schema_json, .{ .arr = strings[0..1] }, .{ .regex_max_steps = 100 }));
 }
 
 test "SONNY-8483: the step budget covers comparisons" {

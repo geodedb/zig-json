@@ -37,19 +37,24 @@ pub const Regex = struct {
     }
 
     pub fn match(self: *const Regex, input: []const u8, max_steps: u32) !bool {
+        // Prefer an on-stack arena; fall back to the heap only for large programs.
+        const n_insts = self.compiled.instructions.len;
+        var stack_buf: [scratch_stack_bytes]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+        var scratch: Scratch = .{ .a = if (scratchBytes(n_insts) <= scratch_stack_bytes)
+            fba.allocator()
+        else
+            std.heap.page_allocator };
+        defer scratch.deinit();
         var budget: Budget = .{ .remaining = max_steps };
-        return self.matchWithin(input, &budget);
+        return self.matchWithin(input, &budget, &scratch);
     }
 
-    /// Like `match`, but leaves what is left of the steps in `budget`.
-    pub fn matchWithin(self: *const Regex, input: []const u8, budget: *Budget) !bool {
-        return try executeMatch(&self.compiled, input, budget);
-    }
-
-    /// What preparing one match costs, in steps: the matcher clears one mark per
-    /// instruction. Not part of the budget of `match`.
-    pub fn setupSteps(self: *const Regex) u64 {
-        return self.compiled.instructions.len / 16;
+    /// Like `match`, but leaves what is left of the steps in `budget`, and the
+    /// memory it needs in `scratch` for the next match, of any pattern.
+    pub fn matchWithin(self: *const Regex, input: []const u8, budget: *Budget, scratch: *Scratch) !bool {
+        try scratch.reserve(self.compiled.instructions.len);
+        return try executeMatch(&self.compiled, input, budget, scratch);
     }
 
     pub fn deinit(self: *Regex, a: std.mem.Allocator) void {
@@ -774,42 +779,22 @@ fn scratchBytes(n_insts: usize) usize {
 /// skipped — for a `^…`-anchored pattern that re-seeded thread always dies at
 /// the `anchor_start` guard (`sp != 0`), so skipping it is behavior-preserving
 /// while eliminating O(n) dead-thread epsilon closures.
-fn executeMatch(compiled: *const CompiledRegex, input: []const u8, budget: *Budget) !bool {
+fn executeMatch(compiled: *const CompiledRegex, input: []const u8, budget: *Budget, scratch: *Scratch) !bool {
     const n_insts = compiled.instructions.len;
-
-    // Prefer an on-stack arena; fall back to the heap only for large programs.
-    var stack_buf: [scratch_stack_bytes]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
-    const a: std.mem.Allocator = if (scratchBytes(n_insts) <= scratch_stack_bytes)
-        fba.allocator()
-    else
-        std.heap.page_allocator;
-
-    var work: std.ArrayList(u32) = .empty;
-    defer work.deinit(a);
-    try work.ensureTotalCapacityPrecise(a, 2 * n_insts + 2);
-
-    // marks[pc] == generation: `pc` is already in the list being built. Each
-    // input position is a new generation, so nothing has to be cleared; that
-    // cost was proportional to the program and not covered by the budget.
-    const marks = try a.alloc(u32, n_insts);
-    defer a.free(marks);
-    @memset(marks, 0);
-    var generation: u32 = 1;
-
-    var current: std.ArrayList(u32) = .empty;
-    defer current.deinit(a);
-    try current.ensureTotalCapacityPrecise(a, n_insts + 1);
-    var next: std.ArrayList(u32) = .empty;
-    defer next.deinit(a);
-    try next.ensureTotalCapacityPrecise(a, n_insts + 1);
+    const a = scratch.a;
+    const marks = scratch.marks.items;
+    const work = &scratch.work;
+    const current = &scratch.current;
+    const next = &scratch.next;
+    current.clearRetainingCapacity();
+    var generation = scratch.nextGeneration();
 
     // A `^`-anchored program can only start a thread at position 0, so the
     // per-byte start re-seed is dead work and is skipped (PERF-0010).
     const anchored = n_insts > 0 and compiled.instructions[0].op == .anchor_start;
 
     // Seed the start thread at position 0.
-    try addState(compiled, a, &current, marks, generation, &work, 0, 0, input, budget);
+    try addState(compiled, a, current, marks, generation, work, 0, 0, input, budget);
 
     var sp: usize = 0;
     while (true) {
@@ -823,8 +808,7 @@ fn executeMatch(compiled: *const CompiledRegex, input: []const u8, budget: *Budg
         if (anchored and current.items.len == 0) return false;
 
         next.clearRetainingCapacity();
-        // Every position costs at least one step, so the budget runs out first.
-        generation = std.math.add(u32, generation, 1) catch return error.RegexLimit;
+        generation = scratch.nextGeneration();
 
         const sym = decodeSymbol(input, sp);
         const c = sym.value;
@@ -834,22 +818,22 @@ fn executeMatch(compiled: *const CompiledRegex, input: []const u8, budget: *Budg
             switch (inst.op) {
                 .literal => {
                     if (c == inst.c) {
-                        try addState(compiled, a, &next, marks, generation, &work, pc + 1, sp + sym.len, input, budget);
+                        try addState(compiled, a, next, marks, generation, work, pc + 1, sp + sym.len, input, budget);
                     }
                 },
                 .any_char => {
                     if (!isLineTerminator(c)) {
-                        try addState(compiled, a, &next, marks, generation, &work, pc + 1, sp + sym.len, input, budget);
+                        try addState(compiled, a, next, marks, generation, work, pc + 1, sp + sym.len, input, budget);
                     }
                 },
                 .char_class => {
                     if (matchCharClass(c, inst.ranges.?)) {
-                        try addState(compiled, a, &next, marks, generation, &work, pc + 1, sp + sym.len, input, budget);
+                        try addState(compiled, a, next, marks, generation, work, pc + 1, sp + sym.len, input, budget);
                     }
                 },
                 .neg_char_class => {
                     if (!matchCharClass(c, inst.ranges.?)) {
-                        try addState(compiled, a, &next, marks, generation, &work, pc + 1, sp + sym.len, input, budget);
+                        try addState(compiled, a, next, marks, generation, work, pc + 1, sp + sym.len, input, budget);
                     }
                 },
                 else => {},
@@ -860,16 +844,55 @@ fn executeMatch(compiled: *const CompiledRegex, input: []const u8, budget: *Budg
         // pattern can begin matching at any offset. For `^`-anchored programs
         // this thread always dies at the `anchor_start` guard, so skip it.
         if (!anchored) {
-            try addState(compiled, a, &next, marks, generation, &work, 0, sp + sym.len, input, budget);
+            try addState(compiled, a, next, marks, generation, work, 0, sp + sym.len, input, budget);
         }
 
-        const tmp_list = current;
-        current = next;
-        next = tmp_list;
+        std.mem.swap(std.ArrayList(u32), current, next);
 
         sp += sym.len;
     }
 }
+
+/// Memory for matching, kept from one match to the next so that a match costs no
+/// more than its steps, however large the program is.
+pub const Scratch = struct {
+    a: std.mem.Allocator,
+    /// marks[pc] == generation: `pc` is already in the list being built. Each
+    /// input position is a new generation, so nothing has to be cleared; that
+    /// cost was proportional to the program and not covered by the budget.
+    marks: std.ArrayList(u32) = .empty,
+    generation: u32 = 0,
+    work: std.ArrayList(u32) = .empty,
+    current: std.ArrayList(u32) = .empty,
+    next: std.ArrayList(u32) = .empty,
+
+    pub fn deinit(self: *Scratch) void {
+        self.next.deinit(self.a);
+        self.current.deinit(self.a);
+        self.work.deinit(self.a);
+        self.marks.deinit(self.a);
+    }
+
+    /// Make room for a program of `n_insts` instructions.
+    fn reserve(self: *Scratch, n_insts: usize) !void {
+        if (n_insts <= self.marks.items.len) return;
+        // The new marks are below any generation to come.
+        try self.marks.ensureTotalCapacityPrecise(self.a, n_insts);
+        try self.work.ensureTotalCapacityPrecise(self.a, 2 * n_insts + 2);
+        try self.current.ensureTotalCapacityPrecise(self.a, n_insts + 1);
+        try self.next.ensureTotalCapacityPrecise(self.a, n_insts + 1);
+        self.marks.appendNTimesAssumeCapacity(0, n_insts - self.marks.items.len);
+    }
+
+    fn nextGeneration(self: *Scratch) u32 {
+        if (self.generation == std.math.maxInt(u32)) {
+            @memset(self.marks.items, 0);
+            self.generation = 0;
+        }
+        self.generation += 1;
+        return self.generation;
+    }
+};
 
 /// Shared, mutable step budget for a single `match()` call, across every start
 /// position.
