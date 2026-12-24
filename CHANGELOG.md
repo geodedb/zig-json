@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- JSON Schema patterns, validation limits, and JSON-LD contexts, flattening
+  and N-Quads output follow their specifications more closely (SONNY-8483).
+  `validate` can return `RegexLimit`. JSON-LD has the new errors `InvalidIri`,
+  `InvalidBlankNodeLabel`, `ProcessingLimitExceeded`,
+  `ProtectedTermRedefinition`, `InvalidContextNullification` and
+  `InvalidProtectedValue`, the option `max_operations`, and
+  `RemoteContextLoader.releaseEvicted`.
+
 ## [0.1.23] - 2026-12-21
 
 ### Changed
