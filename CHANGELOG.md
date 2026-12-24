@@ -19,8 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `InvalidProtectedValue`, the option `max_operations`, and
   `RemoteContextLoader.releaseEvicted`.
 - `compileSchema` applies `max_schema_bytes` and the new option
-  `max_schema_work` to a schema with its external schemas. A schema above a
-  limit fails with `ErrorCode.SchemaLimit` (SONNY-8483).
+  `max_schema_work` to a schema with its external schemas, whose number the
+  new option `max_external_schemas` limits. A schema above a limit fails with
+  `ErrorCode.SchemaLimit` (SONNY-8483).
 - `RemoteContextLoader` has the new field `max_retained_bytes`;
   `preloadContext` can return `CacheLimitExceeded` (SONNY-8483).
 - A pattern with a quantifier that follows nothing, such as `{2}`, is invalid

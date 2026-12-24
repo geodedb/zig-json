@@ -1048,6 +1048,7 @@ pub const SchemaOptions = struct {
     draft: Draft = .draft2020_12,
     max_schema_bytes: usize = 8 * 1024 * 1024,
     max_schema_work: u64 = 32_000_000,
+    max_external_schemas: u32 = 1000,
     max_ref_depth: u16 = 64,
     max_errors: u16 = 8,
     format_assertion: bool = true,
