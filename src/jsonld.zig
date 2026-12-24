@@ -1685,6 +1685,7 @@ pub const Processor = struct {
 
         // Match input against frame pattern
         if (frame_val != .obj) {
+            try self.spendCopy(input);
             return try cloneValueDepth(self.allocator, input, depth, self.options.max_depth);
         }
 
@@ -1711,6 +1712,7 @@ pub const Processor = struct {
         }
 
         if (input != .obj) {
+            try self.spendCopy(input);
             return try cloneValueDepth(self.allocator, input, depth, self.options.max_depth);
         }
 
@@ -1734,7 +1736,9 @@ pub const Processor = struct {
 
         // Include all properties from frame
         for (frame_obj) |frame_member| {
-            // Find matching property in input
+            // Find matching property in input. Several members of the frame can
+            // have the same key, each with a copy of the property.
+            try self.spend(1 + input.obj.len / 4, frame_member.k.len);
             for (input.obj) |input_member| {
                 if (std.mem.eql(u8, frame_member.k, input_member.k)) {
                     const framed_value = try self.frameInternal(input_member.v, frame_member.v, depth + 1);
@@ -1756,16 +1760,17 @@ pub const Processor = struct {
     }
 
     fn matchesFrame(self: *Self, value: json.Value, frame_obj: []const json.Member) !bool {
-        _ = self;
         if (value != .obj) return false;
 
         // Check @type constraint
+        try self.spend(1 + frame_obj.len / 4, 0);
         for (frame_obj) |frame_member| {
             if (std.mem.eql(u8, frame_member.k, Keywords.type_kw)) {
                 var found = false;
+                try self.spend(1 + value.obj.len / 4, 0);
                 for (value.obj) |value_member| {
                     if (std.mem.eql(u8, value_member.k, Keywords.type_kw)) {
-                        if (valuesMatch(frame_member.v, value_member.v)) {
+                        if (try self.valuesMatch(frame_member.v, value_member.v)) {
                             found = true;
                             break;
                         }
@@ -1780,7 +1785,8 @@ pub const Processor = struct {
         return true;
     }
 
-    fn valuesMatch(a: json.Value, b: json.Value) bool {
+    fn valuesMatch(self: *Self, a: json.Value, b: json.Value) Error!bool {
+        try self.spend(1, if (a == .str) a.str.len else 0);
         if (@intFromEnum(a) != @intFromEnum(b)) return false;
 
         switch (a) {
@@ -1791,7 +1797,7 @@ pub const Processor = struct {
             .arr => |aa| {
                 if (aa.len != b.arr.len) return false;
                 for (aa, b.arr) |ai, bi| {
-                    if (!valuesMatch(ai, bi)) return false;
+                    if (!try self.valuesMatch(ai, bi)) return false;
                 }
                 return true;
             },
@@ -3536,4 +3542,31 @@ test "SONNY-8483: comparing merged values is accounted for" {
     var processor = Processor.init(a, .{ .max_operations = 1_000_000 });
     defer processor.deinit();
     try std.testing.expectError(error.ProcessingLimitExceeded, processor.flatten(doc.root, null));
+}
+
+test "SONNY-8483: copies made by a frame are accounted for" {
+    const a = std.testing.allocator;
+    var text: std.Io.Writer.Allocating = .init(a);
+    defer text.deinit();
+    const w = &text.writer;
+    // 1,000 terms of the frame name the same property of 10,000 values.
+    try w.writeAll("{\"frame\":{\"@context\":{\"p\":\"http://a.example/p\"");
+    for (0..1000) |i| try w.print(",\"p{d}\":\"http://a.example/p\"", .{i});
+    try w.writeAll("},\"p\":true");
+    for (0..1000) |i| try w.print(",\"p{d}\":true", .{i});
+    try w.writeAll("},\"document\":{\"http://a.example/p\":[0");
+    for (1..10_000) |i| try w.print(",{d}", .{i});
+    try w.writeAll("]}}");
+    var err = json.ParseError.init();
+    var doc = try json.parse(a, text.written(), .{}, &err);
+    defer doc.deinit();
+    const input = doc.root.obj[1].v;
+
+    var processor = Processor.init(a, .{ .max_operations = 1_000_000 });
+    defer processor.deinit();
+    try std.testing.expectError(error.ProcessingLimitExceeded, processor.frame(input, doc.root.obj[0].v));
+    // One copy is fine.
+    const single = try processor.frame(input, .{ .obj = @constCast(&[_]json.Member{.{ .k = "http://a.example/p", .v = .{ .bool = true } }}) });
+    defer freeValue(a, single);
+    try std.testing.expectEqual(10_000, single.obj[0].v.arr.len);
 }
