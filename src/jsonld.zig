@@ -418,7 +418,9 @@ pub const Context = struct {
     /// Clone the context
     pub fn clone(self: *Context) !*Context {
         const new_ctx = try self.allocator.create(Context);
+        errdefer self.allocator.destroy(new_ctx);
         new_ctx.* = Context.init(self.allocator);
+        errdefer new_ctx.deinit();
         new_ctx.base = if (self.base) |b| try self.allocator.dupe(u8, b) else null;
         new_ctx.vocab = if (self.vocab) |v| try self.allocator.dupe(u8, v) else null;
         new_ctx.language = if (self.language) |l| try self.allocator.dupe(u8, l) else null;
@@ -426,8 +428,11 @@ pub const Context = struct {
 
         var iter = self.terms.iterator();
         while (iter.next()) |entry| {
+            var term_def = try entry.value_ptr.clone(self.allocator);
+            errdefer term_def.deinit(self.allocator);
             const key = try self.allocator.dupe(u8, entry.key_ptr.*);
-            try new_ctx.terms.put(key, try entry.value_ptr.clone(self.allocator));
+            errdefer self.allocator.free(key);
+            try new_ctx.terms.put(key, term_def);
         }
 
         return new_ctx;
@@ -551,19 +556,19 @@ pub const TermDefinition = struct {
     }
 
     pub fn clone(self: *const TermDefinition, allocator: std.mem.Allocator) !TermDefinition {
-        return .{
-            .iri = if (self.iri) |i| try allocator.dupe(u8, i) else null,
-            .prefix = self.prefix,
-            .type_mapping = if (self.type_mapping) |t| try allocator.dupe(u8, t) else null,
-            .language = if (self.language) |l| try allocator.dupe(u8, l) else null,
-            .direction = self.direction,
-            .container = self.container,
-            .nest = if (self.nest) |n| try allocator.dupe(u8, n) else null,
-            .index = if (self.index) |i| try allocator.dupe(u8, i) else null,
-            .local_context = self.local_context,
-            .protected = self.protected,
-            .reverse = self.reverse,
-        };
+        var copy = self.*;
+        copy.iri = null;
+        copy.type_mapping = null;
+        copy.language = null;
+        copy.nest = null;
+        copy.index = null;
+        errdefer copy.deinit(allocator);
+        if (self.iri) |i| copy.iri = try allocator.dupe(u8, i);
+        if (self.type_mapping) |t| copy.type_mapping = try allocator.dupe(u8, t);
+        if (self.language) |l| copy.language = try allocator.dupe(u8, l);
+        if (self.nest) |n| copy.nest = try allocator.dupe(u8, n);
+        if (self.index) |i| copy.index = try allocator.dupe(u8, i);
+        return copy;
     }
 };
 
@@ -652,6 +657,7 @@ pub const Processor = struct {
 
                 for (arr) |item| {
                     const expanded = try self.expandInternal(item, active_context, null, depth + 1);
+                    errdefer freeValue(self.allocator, expanded);
                     if (expanded != .null) {
                         try result.append(self.allocator, expanded);
                     }
@@ -780,10 +786,8 @@ pub const Processor = struct {
         switch (local_context) {
             .null => {
                 // Reset to empty context
-                result.terms.clearAndFree();
-                result.vocab = null;
-                result.base = null;
-                result.language = null;
+                result.deinit();
+                result.* = Context.init(self.allocator);
             },
             .str => |s| {
                 // Context is a URL - load it via the document loader.
@@ -884,20 +888,17 @@ pub const Processor = struct {
                     } else if (std.mem.eql(u8, member.k, Keywords.base)) {
                         // Handle @base
                         if (member.v == .str) {
-                            if (result.base) |b| self.allocator.free(b);
-                            result.base = try self.allocator.dupe(u8, member.v.str);
+                            try self.setText(&result.base, member.v.str);
                         }
                     } else if (std.mem.eql(u8, member.k, Keywords.vocab)) {
                         // Handle @vocab
                         if (member.v == .str) {
-                            if (result.vocab) |v| self.allocator.free(v);
-                            result.vocab = try self.allocator.dupe(u8, member.v.str);
+                            try self.setText(&result.vocab, member.v.str);
                         }
                     } else if (std.mem.eql(u8, member.k, Keywords.language)) {
                         // Handle @language
                         if (member.v == .str) {
-                            if (result.language) |l| self.allocator.free(l);
-                            result.language = try self.allocator.dupe(u8, member.v.str);
+                            try self.setText(&result.language, member.v.str);
                         }
                     } else if (std.mem.eql(u8, member.k, Keywords.direction)) {
                         // Handle @direction
@@ -947,6 +948,14 @@ pub const Processor = struct {
         return result;
     }
 
+    /// Replace the text in `field` by a copy of `text`. On failure `field` keeps
+    /// what it has, so its owner can still free it.
+    fn setText(self: *Self, field: *?[]const u8, text: []const u8) std.mem.Allocator.Error!void {
+        const copy = try self.allocator.dupe(u8, text);
+        if (field.*) |old| self.allocator.free(old);
+        field.* = copy;
+    }
+
     fn createTermDefinition(self: *Self, context: *Context, term: []const u8, definition: json.Value) !void {
         var term_def = TermDefinition.init();
         // Partial-build leak guard (NASR/OOM): the fields below (iri /
@@ -978,15 +987,15 @@ pub const Processor = struct {
                 for (obj) |member| {
                     if (std.mem.eql(u8, member.k, Keywords.id)) {
                         if (member.v == .str) {
-                            term_def.iri = try self.allocator.dupe(u8, member.v.str);
+                            try self.setText(&term_def.iri, member.v.str);
                         }
                     } else if (std.mem.eql(u8, member.k, Keywords.type_kw)) {
                         if (member.v == .str) {
-                            term_def.type_mapping = try self.allocator.dupe(u8, member.v.str);
+                            try self.setText(&term_def.type_mapping, member.v.str);
                         }
                     } else if (std.mem.eql(u8, member.k, Keywords.language)) {
                         if (member.v == .str) {
-                            term_def.language = try self.allocator.dupe(u8, member.v.str);
+                            try self.setText(&term_def.language, member.v.str);
                         }
                     } else if (std.mem.eql(u8, member.k, Keywords.container)) {
                         if (member.v == .str) {
@@ -1007,6 +1016,13 @@ pub const Processor = struct {
                 }
             },
             else => return,
+        }
+
+        // A later definition replaces the earlier one.
+        if (context.terms.getPtr(term)) |existing| {
+            existing.deinit(self.allocator);
+            existing.* = term_def;
+            return;
         }
 
         const key = try self.allocator.dupe(u8, term);
@@ -1192,37 +1208,40 @@ pub const Processor = struct {
         // replace the map slot with `.null` so the map's cleanup defer does not
         // double-free it. The key remains owned by the map (freed by the defer).
         var graph: std.ArrayList(json.Value) = .empty;
-        errdefer graph.deinit(self.allocator);
+        errdefer {
+            for (graph.items) |node| freeValue(self.allocator, node);
+            graph.deinit(self.allocator);
+        }
+        try graph.ensureTotalCapacity(self.allocator, node_map.count());
 
-        var iter = node_map.iterator();
-        while (iter.next()) |entry| {
-            if (entry.value_ptr.* == .obj) {
+        var iter = node_map.valueIterator();
+        while (iter.next()) |node| {
+            if (node.* == .obj) {
                 // Move the node out of the map (ownership transfer, no clone).
-                const moved = entry.value_ptr.*;
-                entry.value_ptr.* = .null;
-                try graph.append(self.allocator, moved);
+                graph.appendAssumeCapacity(node.*);
+                node.* = .null;
             }
         }
 
-        // Create result with @graph
-        var result_members: std.ArrayList(json.Member) = .empty;
-        errdefer result_members.deinit(self.allocator);
-
-        try result_members.append(self.allocator, .{
-            .k = try self.allocator.dupe(u8, Keywords.graph),
-            .v = .{ .arr = try graph.toOwnedSlice(self.allocator) },
-        });
-
-        const result = json.Value{ .obj = try result_members.toOwnedSlice(self.allocator) };
+        const result = try self.wrapGraph(&graph);
 
         // Compact if context provided
         if (context) |ctx| {
-            const compacted = try self.compact(result, ctx);
-            freeValue(self.allocator, result);
-            return compacted;
+            defer freeValue(self.allocator, result);
+            return self.compact(result, ctx);
         }
 
         return result;
+    }
+
+    /// Build `{"@graph": [...]}`, moving the nodes out of `graph` on success.
+    fn wrapGraph(self: *Self, graph: *std.ArrayList(json.Value)) std.mem.Allocator.Error!json.Value {
+        const members = try self.allocator.alloc(json.Member, 1);
+        errdefer self.allocator.free(members);
+        const key = try self.allocator.dupe(u8, Keywords.graph);
+        errdefer self.allocator.free(key);
+        members[0] = .{ .k = key, .v = .{ .arr = try graph.toOwnedSlice(self.allocator) } };
+        return .{ .obj = members };
     }
 
     fn generateNodeMap(
@@ -1241,27 +1260,22 @@ pub const Processor = struct {
                 }
             },
             .obj => |obj| {
-                // Get or generate @id
-                var id: ?[]const u8 = null;
-                for (obj) |member| {
-                    if (std.mem.eql(u8, member.k, Keywords.id)) {
-                        if (member.v == .str) {
-                            id = member.v.str;
-                            break;
-                        }
-                    }
+                const label = try self.nodeLabel(obj);
+                const slot = node_map.getOrPut(label) catch |err| {
+                    self.allocator.free(label);
+                    return err;
+                };
+                if (slot.found_existing) {
+                    // The same node again: it has the properties of both.
+                    self.allocator.free(label);
+                    try self.mergeNode(slot.value_ptr, obj, depth);
+                } else {
+                    // Clone the object into the node map, which owns `label` now
+                    // (depth-bounded so an untrusted deeply nested node cannot
+                    // overflow the stack here either).
+                    slot.value_ptr.* = .null;
+                    slot.value_ptr.* = try cloneValueDepth(self.allocator, element, depth, self.options.max_depth);
                 }
-
-                if (id == null) {
-                    // Generate blank node ID
-                    id = try self.generateBlankNodeId();
-                }
-
-                // Clone the object into node map (depth-bounded so an untrusted
-                // deeply nested node cannot overflow the stack here either).
-                const key = try self.allocator.dupe(u8, id.?);
-                const value = try cloneValueDepth(self.allocator, element, depth, self.options.max_depth);
-                try node_map.put(key, value);
 
                 // Process nested nodes
                 for (obj) |member| {
@@ -1272,6 +1286,49 @@ pub const Processor = struct {
             },
             else => {},
         }
+    }
+
+    /// Add the properties of `members` to `node`, an owned object. A property that
+    /// both have gets the values of both, without duplicates.
+    fn mergeNode(self: *Self, node: *json.Value, members: []const json.Member, depth: u32) (Error || std.mem.Allocator.Error)!void {
+        next_member: for (members) |member| {
+            if (std.mem.eql(u8, member.k, Keywords.id)) continue;
+            for (node.obj) |*existing| {
+                if (std.mem.eql(u8, existing.k, member.k)) {
+                    try self.addValues(&existing.v, member.v, depth);
+                    continue :next_member;
+                }
+            }
+            const key = try self.allocator.dupe(u8, member.k);
+            errdefer self.allocator.free(key);
+            const value = try cloneValueDepth(self.allocator, member.v, depth, self.options.max_depth);
+            errdefer freeValue(self.allocator, value);
+            const len = node.obj.len;
+            node.obj = try self.allocator.realloc(node.obj, len + 1);
+            node.obj[len] = .{ .k = key, .v = value };
+        }
+    }
+
+    /// Add `value`, or each of its items, to `values` unless already there.
+    fn addValues(self: *Self, values: *json.Value, value: json.Value, depth: u32) (Error || std.mem.Allocator.Error)!void {
+        if (depth > self.options.max_depth) return Error.MaxDepthExceeded;
+        if (value == .arr) {
+            for (value.arr) |item| try self.addValues(values, item, depth + 1);
+            return;
+        }
+        if (values.* != .arr) {
+            if (values.eql(value)) return;
+            const items = try self.allocator.alloc(json.Value, 1);
+            items[0] = values.*;
+            values.* = .{ .arr = items };
+        }
+        for (values.arr) |item| if (item.eql(value)) return;
+
+        const copy = try cloneValueDepth(self.allocator, value, depth, self.options.max_depth);
+        errdefer freeValue(self.allocator, copy);
+        const len = values.arr.len;
+        values.arr = try self.allocator.realloc(values.arr, len + 1);
+        values.arr[len] = copy;
     }
 
     /// Mint a blank node label that no other node of this run has. Owned by the
@@ -1342,6 +1399,7 @@ pub const Processor = struct {
             for (input.arr) |item| {
                 if (try self.matchesFrame(item, frame_obj)) {
                     const framed = try self.frameInternal(item, frame_val, depth + 1);
+                    errdefer freeValue(self.allocator, framed);
                     try result.append(self.allocator, framed);
                 }
             }
@@ -1646,32 +1704,6 @@ fn freeValue(allocator: std.mem.Allocator, value: json.Value) void {
     }
 }
 
-fn cloneValue(allocator: std.mem.Allocator, value: json.Value) !json.Value {
-    switch (value) {
-        .null => return .null,
-        .bool => |b| return .{ .bool = b },
-        .num => |n| return .{ .num = n },
-        .str => |s| return .{ .str = try allocator.dupe(u8, s) },
-        .arr => |arr| {
-            var result = try allocator.alloc(json.Value, arr.len);
-            for (arr, 0..) |item, i| {
-                result[i] = try cloneValue(allocator, item);
-            }
-            return .{ .arr = result };
-        },
-        .obj => |obj| {
-            var result = try allocator.alloc(json.Member, obj.len);
-            for (obj, 0..) |m, i| {
-                result[i] = .{
-                    .k = try allocator.dupe(u8, m.k),
-                    .v = try cloneValue(allocator, m.v),
-                };
-            }
-            return .{ .obj = result };
-        },
-    }
-}
-
 /// Deep-copy `value`, including the text of its numbers, into a document of its
 /// own.
 fn copyDocument(allocator: std.mem.Allocator, value: json.Value) (Error || std.mem.Allocator.Error)!json.Document {
@@ -1708,7 +1740,7 @@ fn copyIntoArena(arena: std.mem.Allocator, value: json.Value, depth: u32) (Error
     }
 }
 
-/// Depth-bounded deep clone. Mirrors `cloneValue` but returns
+/// Depth-bounded deep clone: returns
 /// `Error.MaxDepthExceeded` once `depth` exceeds `max_depth`, so cloning an
 /// untrusted, deeply nested `Value` tree cannot overflow the stack. Partial
 /// allocations on the error path are released so no memory leaks.
@@ -2843,5 +2875,96 @@ test "SONNY-8483: arrays and nested nodes give well-formed quads" {
         \\<http://a> <http://p> <http://b> .
         \\<http://b> <http://q> "2.5"^^<http://www.w3.org/2001/XMLSchema#double> .
         \\
+    );
+}
+
+// =============================================================================
+// SONNY-8483: memory of contexts and flattening
+// =============================================================================
+
+test "SONNY-8483: replacing or resetting a context frees the old one" {
+    const allocator = std.testing.allocator;
+    var err = json.ParseError.init();
+    var doc = try json.parse(allocator,
+        \\{"@context":[
+        \\  {"@base":"http://b","@vocab":"http://v/","@language":"en","t":"http://t/1"},
+        \\  {"@base":"http://c","@vocab":"http://w/","@language":"de","t":{"@id":"http://t/2","@type":"@id"}},
+        \\  null,
+        \\  {"t":"http://t/3"}],
+        \\ "t":"x","u":"y"}
+    , .{}, &err);
+    defer doc.deinit();
+    const result = try expand(allocator, doc.root, .{});
+    defer freeValue(allocator, result);
+    try std.testing.expectEqualStrings("http://t/3", result.obj[0].k);
+    try std.testing.expectEqualStrings("u", result.obj[1].k);
+}
+
+/// The node with this `@id` in `flattened`, or the only one without.
+fn findNode(flattened: json.Value, id: ?[]const u8) ?[]const json.Member {
+    for (flattened.obj[0].v.arr) |node| {
+        const found = for (node.obj) |member| {
+            if (std.mem.eql(u8, member.k, Keywords.id)) break member.v.str;
+        } else null;
+        if (id == null and found == null) return node.obj;
+        if (id != null and found != null and std.mem.eql(u8, id.?, found.?)) return node.obj;
+    }
+    return null;
+}
+
+test "SONNY-8483: flatten merges a repeated node and frees generated labels" {
+    const allocator = std.testing.allocator;
+    var err = json.ParseError.init();
+    var doc = try json.parse(allocator,
+        \\[{"@id":"http://a","http://p":"1","http://q":["1","2"]},
+        \\ {"@id":"http://a","http://p":"1","http://q":"3","http://r":true},
+        \\ {"@id":"_:b0","http://p":"named"},
+        \\ {"http://p":"unnamed"}]
+    , .{}, &err);
+    defer doc.deinit();
+    const result = try flatten(allocator, doc.root, null, .{});
+    defer freeValue(allocator, result);
+
+    try std.testing.expectEqual(@as(usize, 3), result.obj[0].v.arr.len);
+    const merged = findNode(result, "http://a").?;
+    try std.testing.expectEqual(@as(usize, 4), merged.len);
+    try std.testing.expectEqualStrings("1", merged[1].v.str);
+    try std.testing.expectEqual(@as(usize, 3), merged[2].v.arr.len);
+    try std.testing.expectEqualStrings("3", merged[2].v.arr[2].str);
+    try std.testing.expectEqual(true, merged[3].v.bool);
+    // The generated label does not collide with the document's `_:b0`.
+    try std.testing.expectEqualStrings("named", findNode(result, "_:b0").?[1].v.str);
+    try std.testing.expectEqualStrings("unnamed", findNode(result, null).?[0].v.str);
+}
+
+fn runEveryOperation(allocator: std.mem.Allocator, document: json.Value, context: json.Value) !void {
+    freeValue(allocator, try expand(allocator, document, .{}));
+    freeValue(allocator, try compact(allocator, document, context, .{}));
+    freeValue(allocator, try flatten(allocator, document, null, .{}));
+    freeValue(allocator, try flatten(allocator, document, context, .{}));
+    freeValue(allocator, try frame(allocator, document, document, .{}));
+    allocator.free(try toNQuads(allocator, document, .{}));
+}
+
+test "SONNY-8483: JSON-LD processing is leak-clean under OOM" {
+    const allocator = std.testing.allocator;
+    var err = json.ParseError.init();
+    var context = try json.parse(allocator,
+        \\[{"@base":"http://b","@vocab":"http://v/","@language":"en","t":{"@id":"http://t/1","@type":"@id","@language":"en"}},
+        \\ {"@base":"http://c","@vocab":"http://w/","@language":"de","t":"http://t/2"}]
+    , .{}, &err);
+    defer context.deinit();
+    var doc = try json.parse(allocator,
+        \\[{"@id":"http://a","http://p":"1","http://q":[{"http://p":"n"},"2"]},
+        \\ {"@id":"http://a","http://q":"3","http://r":true}]
+    , .{}, &err);
+    defer doc.deinit();
+    // Expand with the context as well.
+    var members = [_]json.Member{ .{ .k = "@context", .v = context.root }, .{ .k = "t", .v = doc.root } };
+
+    try std.testing.checkAllAllocationFailures(
+        allocator,
+        runEveryOperation,
+        .{ json.Value{ .obj = &members }, context.root },
     );
 }
