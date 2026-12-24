@@ -412,15 +412,24 @@ const Parser = struct {
             try self.concat(&out, &copy);
         }
 
-        // `max - min` optional copies: each is split(1, end); <atom>.
+        // `max - min` optional copies: each is split(1, end); <atom>. Leaving
+        // one out leaves out the rest, so `end` is that of the whole
+        // repetition. Trying the next copy instead would add nothing but a
+        // thread for each copy at each position.
         const optional = max - min;
+        var splits: std.ArrayList(u32) = .empty;
+        defer splits.deinit(self.a);
+        try splits.ensureTotalCapacityPrecise(self.a, optional);
         for (0..optional) |_| {
             var copy = try self.cloneFrag(atom);
             errdefer copy.deinit(self.a);
-            var opt = try self.applyOptional(&copy);
-            errdefer opt.deinit(self.a);
-            try self.concat(&out, &opt);
+            const split = try out.len();
+            splits.appendAssumeCapacity(split);
+            try out.append(self.a, .{ .op = .split, .x = split + 1 });
+            try self.concat(&out, &copy);
         }
+        const end = try out.len();
+        for (splits.items) |split| out.items.items[split].y = end;
 
         // `{n,}`: any number of further copies.
         if (unbounded) {
@@ -1554,4 +1563,136 @@ test "SONNY-8483: discarded repetitions count towards the compile budget" {
     const a = std.testing.allocator;
     const pattern = "((a{1000}){90}){0}" ** 100;
     try std.testing.expectError(error.InvalidPattern, Regex.compile(pattern, a));
+}
+
+test "SONNY-8483: a bounded repetition takes time linear in the string" {
+    const a = std.testing.allocator;
+    const x = "x" ** 1001;
+    const cases = [_]struct { pattern: []const u8, input: []const u8, matches: bool }{
+        .{ .pattern = "^.{0,1000}$", .input = x[0..300], .matches = true },
+        .{ .pattern = "^.{0,1000}$", .input = x[0..1000], .matches = true },
+        .{ .pattern = "^.{0,1000}$", .input = x, .matches = false },
+        .{ .pattern = "^[a-z]{1,1000}$", .input = x[0..1000], .matches = true },
+        .{ .pattern = "^[a-z]{1,1000}$", .input = x, .matches = false },
+        .{ .pattern = "^(a{0,3}b){0,50}$", .input = "aaab" ** 50, .matches = true },
+        .{ .pattern = "^(a{0,3}b){0,50}$", .input = "aaab" ** 51, .matches = false },
+        .{ .pattern = "^(a{0,3}b){0,50}$", .input = "aaaab" ** 10, .matches = false },
+        .{ .pattern = "^((a{0,3}b){0,5}c){2,10}$", .input = "aaabbcc" ** 5, .matches = true },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("pattern: {s}\n", .{case.pattern});
+        var re = try Regex.compile(case.pattern, a);
+        defer re.deinit(a);
+        try std.testing.expectEqual(case.matches, try re.match(case.input, 20_000));
+    }
+}
+
+/// A pattern as a tree, matched by the definition of its operators.
+const ReferencePattern = union(enum) {
+    char: u8,
+    any,
+    empty,
+    concat: [2]*const ReferencePattern,
+    either: [2]*const ReferencePattern,
+    repeat: struct { sub: *const ReferencePattern, min: u8, max: ?u8 },
+
+    fn random(r: std.Random, arena: std.mem.Allocator, depth: usize) !*const ReferencePattern {
+        const node = try arena.create(ReferencePattern);
+        node.* = if (depth == 0) switch (r.uintLessThan(u8, 8)) {
+            0 => .any,
+            1 => .empty,
+            else => |n| .{ .char = 'a' + n % 2 },
+        } else switch (r.uintLessThan(u8, 5)) {
+            0, 1 => .{ .concat = .{ try random(r, arena, depth - 1), try random(r, arena, depth - 1) } },
+            2 => .{ .either = .{ try random(r, arena, depth - 1), try random(r, arena, depth - 1) } },
+            else => blk: {
+                const min = r.uintLessThan(u8, 3);
+                break :blk .{ .repeat = .{
+                    .sub = try random(r, arena, depth - 1),
+                    .min = min,
+                    .max = if (r.uintLessThan(u8, 4) == 0) null else min + r.uintLessThan(u8, 4),
+                } };
+            },
+        };
+        return node;
+    }
+
+    fn write(self: ReferencePattern, w: *std.Io.Writer) !void {
+        switch (self) {
+            .char => |c| try w.writeByte(c),
+            .any => try w.writeByte('.'),
+            .empty => try w.writeAll("()"),
+            .concat => |subs| for (subs) |sub| try sub.write(w),
+            .either => |subs| {
+                try w.writeByte('(');
+                try subs[0].write(w);
+                try w.writeByte('|');
+                try subs[1].write(w);
+                try w.writeByte(')');
+            },
+            .repeat => |r| {
+                try w.writeByte('(');
+                try r.sub.write(w);
+                if (r.max) |max| try w.print("){{{d},{d}}}", .{ r.min, max }) else try w.print("){{{d},}}", .{r.min});
+            },
+        }
+    }
+
+    /// Where matches that start at one of the positions `starts` can end, as
+    /// sets of positions.
+    fn ends(self: ReferencePattern, input: []const u8, starts: u32) u32 {
+        switch (self) {
+            .empty => return starts,
+            .char, .any => {
+                var result: u32 = 0;
+                for (input, 0..) |c, i| {
+                    const at = @as(u32, 1) << @intCast(i);
+                    if (starts & at != 0 and (self == .any or c == self.char)) result |= at << 1;
+                }
+                return result;
+            },
+            .concat => |subs| return subs[1].ends(input, subs[0].ends(input, starts)),
+            .either => |subs| return subs[0].ends(input, starts) | subs[1].ends(input, starts),
+            .repeat => |r| {
+                var last = starts;
+                for (0..r.min) |_| last = r.sub.ends(input, last);
+                var result = last;
+                // Without an upper bound, nothing new comes after one round
+                // for each position.
+                for (0..r.max orelse r.min + input.len + 1) |i| {
+                    if (i < r.min) continue;
+                    last = r.sub.ends(input, last);
+                    result |= last;
+                }
+                return result;
+            },
+        }
+    }
+};
+
+test "SONNY-8483: random patterns match like the definition of their operators" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var prng = std.Random.DefaultPrng.init(8483);
+    for (0..1500) |_| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        const reference = try ReferencePattern.random(prng.random(), arena, 4);
+        var source: std.Io.Writer.Allocating = .init(arena);
+        try reference.write(&source.writer);
+        const anchored = try std.fmt.allocPrint(arena, "^({s})$", .{source.written()});
+        const whole = try Regex.compile(anchored, arena);
+        const part = try Regex.compile(source.written(), arena);
+        // Every string of up to six letters "a" and "b"
+        for (1..1 << 7) |bits| {
+            const len = std.math.log2_int(usize, bits);
+            var buf: [6]u8 = undefined;
+            for (buf[0..len], 0..) |*c, i| c.* = if (bits >> @intCast(i) & 1 == 0) 'a' else 'b';
+            const input = buf[0..len];
+            errdefer std.debug.print("pattern: {s}, input: {s}\n", .{ source.written(), input });
+            const all = @as(u32, 1) << @intCast(len);
+            try std.testing.expectEqual(reference.ends(input, 1) & all != 0, try whole.match(input, 1_000_000));
+            try std.testing.expectEqual(reference.ends(input, 2 * all - 1) != 0, try part.match(input, 1_000_000));
+        }
+    }
 }
