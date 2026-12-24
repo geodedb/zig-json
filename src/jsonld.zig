@@ -129,7 +129,9 @@ pub const Options = struct {
     compact_arrays: bool = true,
     /// Compact IRIs using prefixes
     compact_iris: bool = true,
-    /// Document loader for remote contexts
+    /// Document loader for remote contexts. The processor borrows the result:
+    /// it must stay valid until the processing call returns, even if the loader
+    /// is called again (values from `RemoteContextLoader.loadContext` do).
     document_loader: ?*const fn ([]const u8) ?json.Value = null,
     /// Maximum nesting depth for recursive processing of caller-built `Value`
     /// trees and `@context` chains. Bounds stack usage on untrusted input so a
@@ -165,6 +167,13 @@ pub const Options = struct {
 /// document itself, for a preloaded one a deep copy. A context is therefore
 /// only ever freed as a whole, by dropping its document, and never value by
 /// value. Values passed in stay the caller's; values handed out are borrowed.
+///
+/// A value from `loadContext` stays valid until `releaseEvicted`, `clearCache`
+/// or `deinit`, no matter how many contexts are loaded after it: evicting or
+/// replacing an entry only takes it out of the cache, and its document is kept
+/// until one of those calls. `max_cache_size` therefore does not bound memory
+/// on its own. The owner of a long-lived loader should call `releaseEvicted`
+/// whenever no value from `loadContext` is in use, such as between documents.
 pub const RemoteContextLoader = struct {
     allocator: std.mem.Allocator,
     /// Cache of loaded contexts
@@ -176,6 +185,8 @@ pub const RemoteContextLoader = struct {
     /// Cache hit/miss statistics
     cache_hits: usize,
     cache_misses: usize,
+    /// Contexts no longer in the cache that a caller may still be using
+    evicted: std.ArrayList(json.Document) = .empty,
 
     const Self = @This();
 
@@ -216,6 +227,7 @@ pub const RemoteContextLoader = struct {
     pub fn deinit(self: *Self) void {
         self.freeEntries();
         self.cache.deinit();
+        self.evicted.deinit(self.allocator);
     }
 
     /// Set the HTTP fetch function for loading remote contexts
@@ -223,8 +235,8 @@ pub const RemoteContextLoader = struct {
         self.fetch_fn = fetch;
     }
 
-    /// Load a context from a URL (with caching). The result is borrowed from the
-    /// cache; see the ownership rule above.
+    /// Load a context from a URL (with caching). The result is borrowed; it is
+    /// valid until `releaseEvicted`, `clearCache` or `deinit`.
     pub fn loadContext(self: *Self, url: []const u8) ?json.Value {
         // Check cache first
         if (self.cache.get(url)) |entry| {
@@ -265,8 +277,10 @@ pub const RemoteContextLoader = struct {
         const key = try self.allocator.dupe(u8, url);
         errdefer self.allocator.free(key);
         try self.cache.ensureUnusedCapacity(1);
+        // Room for the replaced and the evicted entry, so nothing below fails.
+        try self.evicted.ensureUnusedCapacity(self.allocator, 2);
 
-        if (self.cache.fetchRemove(url)) |old| self.freeEntry(old.value);
+        if (self.cache.fetchRemove(url)) |old| self.retire(old.value);
         if (capacity) |max| {
             if (self.cache.count() >= max) {
                 // Simple eviction: remove the first entry. NEW-005: remove it
@@ -274,7 +288,7 @@ pub const RemoteContextLoader = struct {
                 var iter = self.cache.keyIterator();
                 if (iter.next()) |first| {
                     const evicted = self.cache.fetchRemove(first.*).?;
-                    self.freeEntry(evicted.value);
+                    self.retire(evicted.value);
                 }
             }
         }
@@ -283,19 +297,32 @@ pub const RemoteContextLoader = struct {
         return document.root;
     }
 
-    fn freeEntry(self: *Self, entry: CacheEntry) void {
-        var document = entry.document;
-        document.deinit();
+    /// Keep the document of an entry that has left the cache. Needs one unused
+    /// slot in `evicted`.
+    fn retire(self: *Self, entry: CacheEntry) void {
         self.allocator.free(entry.url);
+        self.evicted.appendAssumeCapacity(entry.document);
     }
 
-    /// Free every entry. The map itself still refers to them afterwards.
+    /// Free the contexts that are no longer in the cache. No value returned by
+    /// an earlier `loadContext` may be in use, unless it is still cached.
+    pub fn releaseEvicted(self: *Self) void {
+        for (self.evicted.items) |*document| document.deinit();
+        self.evicted.clearRetainingCapacity();
+    }
+
+    /// Free every context. The map still refers to its entries afterwards.
     fn freeEntries(self: *Self) void {
+        self.releaseEvicted();
         var iter = self.cache.valueIterator();
-        while (iter.next()) |entry| self.freeEntry(entry.*);
+        while (iter.next()) |entry| {
+            entry.document.deinit();
+            self.allocator.free(entry.url);
+        }
     }
 
-    /// Clear the context cache
+    /// Clear the context cache. Ends the validity of every value returned by
+    /// `loadContext`.
     pub fn clearCache(self: *Self) void {
         self.freeEntries();
         self.cache.clearRetainingCapacity();
@@ -2594,4 +2621,65 @@ fn loadAndPreload(allocator: std.mem.Allocator) !void {
 
 test "SONNY-8483: remote context cache is leak-clean under OOM" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, loadAndPreload, .{});
+}
+
+var array_loader: ?*RemoteContextLoader = null;
+
+fn loadFromArrayLoader(url: []const u8) ?json.Value {
+    return array_loader.?.loadContext(url);
+}
+
+/// `https://array` is an array of 120 context URLs; every other URL is a
+/// context with one term.
+fn fetchArrayContext(url: []const u8) RemoteContextLoader.FetchError![]const u8 {
+    if (!std.mem.eql(u8, url, "https://array")) return fetchTermContext(url);
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(fetch_allocator);
+    for (0..120) |i| {
+        text.print(fetch_allocator, "{s}\"https://ctx/{d}\"", .{ if (i == 0) "[" else ",", i }) catch
+            return error.NetworkError;
+    }
+    text.append(fetch_allocator, ']') catch return error.NetworkError;
+    return text.toOwnedSlice(fetch_allocator) catch return error.NetworkError;
+}
+
+test "SONNY-8483: a loaded context outlives its cache entry" {
+    var loader = RemoteContextLoader.init(std.testing.allocator);
+    defer loader.deinit();
+    loader.max_cache_size = 1;
+    loader.setFetchFunction(fetchTermContext);
+
+    const first = loader.loadContext("https://first").?;
+    _ = loader.loadContext("https://second").?;
+    try std.testing.expectEqual(@as(usize, 1), loader.getCacheStats().size);
+    try expectTermContext(first, "https://first");
+
+    // Replacing an entry does not invalidate the old context either.
+    const second = loader.loadContext("https://second").?;
+    try loader.preloadContext("https://second", .null);
+    try expectTermContext(second, "https://second");
+
+    loader.releaseEvicted();
+    try std.testing.expectEqual(@as(usize, 0), loader.evicted.items.len);
+    try std.testing.expect(loader.loadContext("https://second").? == .null);
+}
+
+test "SONNY-8483: a remote array of contexts larger than the cache" {
+    const allocator = std.testing.allocator;
+    var loader = RemoteContextLoader.init(allocator);
+    defer loader.deinit();
+    loader.max_cache_size = 1; // the first element evicts the array
+    loader.setFetchFunction(fetchArrayContext);
+    array_loader = &loader;
+    defer array_loader = null;
+
+    var doc_members = [_]json.Member{
+        .{ .k = "@context", .v = .{ .str = "https://array" } },
+        .{ .k = "other", .v = .{ .str = "x" } },
+    };
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const result = try expand(arena.allocator(), .{ .obj = &doc_members }, .{ .document_loader = loadFromArrayLoader });
+    try std.testing.expectEqual(@as(usize, 1), result.obj.len);
+    try std.testing.expectEqual(@as(usize, 121), loader.getCacheStats().misses);
 }
