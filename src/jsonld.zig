@@ -159,6 +159,12 @@ pub const Options = struct {
 
 /// Remote context loader with caching support
 /// Provides a framework for loading JSON-LD contexts from URLs
+///
+/// Ownership: the loader owns every context it holds, each one inside the arena
+/// of its own `json.Document`. For a fetched context that is the parsed
+/// document itself, for a preloaded one a deep copy. A context is therefore
+/// only ever freed as a whole, by dropping its document, and never value by
+/// value. Values passed in stay the caller's; values handed out are borrowed.
 pub const RemoteContextLoader = struct {
     allocator: std.mem.Allocator,
     /// Cache of loaded contexts
@@ -182,7 +188,9 @@ pub const RemoteContextLoader = struct {
     };
 
     const CacheEntry = struct {
-        context: json.Value,
+        /// Owns the context, which is `document.root`.
+        document: json.Document,
+        /// Owned; also the key of the entry.
         url: []const u8,
     };
 
@@ -206,11 +214,7 @@ pub const RemoteContextLoader = struct {
     }
 
     pub fn deinit(self: *Self) void {
-        var iter = self.cache.iterator();
-        while (iter.next()) |entry| {
-            self.allocator.free(entry.key_ptr.*);
-            freeValue(self.allocator, entry.value_ptr.context);
-        }
+        self.freeEntries();
         self.cache.deinit();
     }
 
@@ -219,12 +223,13 @@ pub const RemoteContextLoader = struct {
         self.fetch_fn = fetch;
     }
 
-    /// Load a context from a URL (with caching)
+    /// Load a context from a URL (with caching). The result is borrowed from the
+    /// cache; see the ownership rule above.
     pub fn loadContext(self: *Self, url: []const u8) ?json.Value {
         // Check cache first
         if (self.cache.get(url)) |entry| {
             self.cache_hits += 1;
-            return entry.context;
+            return entry.document.root;
         }
 
         self.cache_misses += 1;
@@ -236,62 +241,63 @@ pub const RemoteContextLoader = struct {
 
             // Parse the JSON content
             var parse_err: json.ParseError = undefined;
-            const doc = json.parse(self.allocator, content, .{}, &parse_err) catch return null;
-            const parsed = doc.root;
-
-            // Cache the result
-            const url_copy = self.allocator.dupe(u8, url) catch {
-                freeValue(self.allocator, parsed);
+            var document = json.parse(self.allocator, content, .{}, &parse_err) catch return null;
+            return self.store(url, document, self.max_cache_size) catch {
+                document.deinit();
                 return null;
             };
-
-            // Evict oldest entry if cache is full
-            if (self.cache.count() >= self.max_cache_size) {
-                // Simple eviction: remove first entry.
-                //
-                // NEW-005: capture the key, stop using the iterator, then
-                // `fetchRemove` BEFORE freeing anything. The previous code freed
-                // the key and then called `remove(first.key_ptr.*)`, which hashes
-                // and compares the just-freed key pointer -- a use-after-free
-                // read. `fetchRemove` returns the removed entry while the key is
-                // still valid; only then do we free the owned key and value.
-                var iter = self.cache.iterator();
-                if (iter.next()) |first| {
-                    const key = first.key_ptr.*;
-                    if (self.cache.fetchRemove(key)) |kv| {
-                        freeValue(self.allocator, kv.value.context);
-                        self.allocator.free(kv.key);
-                    }
-                }
-            }
-
-            self.cache.put(url_copy, .{ .context = parsed, .url = url_copy }) catch {
-                self.allocator.free(url_copy);
-                freeValue(self.allocator, parsed);
-                return null;
-            };
-
-            return parsed;
         }
 
         return null;
     }
 
-    /// Pre-cache a context for a given URL
+    /// Pre-cache a context for a given URL, replacing any context cached for it.
+    /// `context` is copied and stays the caller's to free.
     pub fn preloadContext(self: *Self, url: []const u8, context: json.Value) !void {
-        const url_copy = try self.allocator.dupe(u8, url);
-        errdefer self.allocator.free(url_copy);
+        var document = try copyDocument(self.allocator, context);
+        errdefer document.deinit();
+        _ = try self.store(url, document, null);
+    }
 
-        try self.cache.put(url_copy, .{ .context = context, .url = url_copy });
+    /// Cache `document` for `url`, first evicting an entry if there are already
+    /// `capacity` others. Takes ownership of `document` on success only.
+    fn store(self: *Self, url: []const u8, document: json.Document, capacity: ?usize) !json.Value {
+        const key = try self.allocator.dupe(u8, url);
+        errdefer self.allocator.free(key);
+        try self.cache.ensureUnusedCapacity(1);
+
+        if (self.cache.fetchRemove(url)) |old| self.freeEntry(old.value);
+        if (capacity) |max| {
+            if (self.cache.count() >= max) {
+                // Simple eviction: remove the first entry. NEW-005: remove it
+                // before freeing it, since the map still reads the key.
+                var iter = self.cache.keyIterator();
+                if (iter.next()) |first| {
+                    const evicted = self.cache.fetchRemove(first.*).?;
+                    self.freeEntry(evicted.value);
+                }
+            }
+        }
+
+        self.cache.putAssumeCapacityNoClobber(key, .{ .document = document, .url = key });
+        return document.root;
+    }
+
+    fn freeEntry(self: *Self, entry: CacheEntry) void {
+        var document = entry.document;
+        document.deinit();
+        self.allocator.free(entry.url);
+    }
+
+    /// Free every entry. The map itself still refers to them afterwards.
+    fn freeEntries(self: *Self) void {
+        var iter = self.cache.valueIterator();
+        while (iter.next()) |entry| self.freeEntry(entry.*);
     }
 
     /// Clear the context cache
     pub fn clearCache(self: *Self) void {
-        var iter = self.cache.iterator();
-        while (iter.next()) |entry| {
-            self.allocator.free(entry.key_ptr.*);
-            freeValue(self.allocator, entry.value_ptr.context);
-        }
+        self.freeEntries();
         self.cache.clearRetainingCapacity();
         self.cache_hits = 0;
         self.cache_misses = 0;
@@ -1578,6 +1584,42 @@ fn cloneValue(allocator: std.mem.Allocator, value: json.Value) !json.Value {
     }
 }
 
+/// Deep-copy `value`, including the text of its numbers, into a document of its
+/// own.
+fn copyDocument(allocator: std.mem.Allocator, value: json.Value) (Error || std.mem.Allocator.Error)!json.Document {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const root = try copyIntoArena(arena.allocator(), value, 0);
+    return .{ .arena = arena, .root = root };
+}
+
+fn copyIntoArena(arena: std.mem.Allocator, value: json.Value, depth: u32) (Error || std.mem.Allocator.Error)!json.Value {
+    if (depth > (Options{}).max_depth) return Error.MaxDepthExceeded;
+    switch (value) {
+        .null, .bool => return value,
+        .num => |n| return .{ .num = .{
+            .lexeme = try arena.dupe(u8, n.lexeme),
+            .sign = n.sign,
+            .digits = try arena.dupe(u8, n.digits),
+            .exp10 = n.exp10,
+        } },
+        .str => |s| return .{ .str = try arena.dupe(u8, s) },
+        .arr => |arr| {
+            const items = try arena.alloc(json.Value, arr.len);
+            for (items, arr) |*to, from| to.* = try copyIntoArena(arena, from, depth + 1);
+            return .{ .arr = items };
+        },
+        .obj => |obj| {
+            const members = try arena.alloc(json.Member, obj.len);
+            for (members, obj) |*to, from| to.* = .{
+                .k = try arena.dupe(u8, from.k),
+                .v = try copyIntoArena(arena, from.v, depth + 1),
+            };
+            return .{ .obj = members };
+        },
+    }
+}
+
 /// Depth-bounded deep clone. Mirrors `cloneValue` but returns
 /// `Error.MaxDepthExceeded` once `depth` exceeds `max_depth`, so cloning an
 /// untrusted, deeply nested `Value` tree cannot overflow the stack. Partial
@@ -1861,12 +1903,11 @@ test "NEW-005: cache eviction does not use freed key (no UAF)" {
     defer new005_fetch_allocator = null;
     loader.setFetchFunction(new005FetchFn);
 
-    // Fill the cache to capacity with real heap-owned keys/values (preload dupes
-    // the URL key with `allocator`, so eviction must free it with `allocator`).
+    // Fill the cache to capacity. The loader copies the URL and the context.
     var ctx_a = [_]json.Member{.{ .k = "a", .v = .{ .str = "http://schema.org/a" } }};
     var ctx_b = [_]json.Member{.{ .k = "b", .v = .{ .str = "http://schema.org/b" } }};
-    try loader.preloadContext("https://example.org/a.jsonld", try cloneValue(allocator, .{ .obj = &ctx_a }));
-    try loader.preloadContext("https://example.org/b.jsonld", try cloneValue(allocator, .{ .obj = &ctx_b }));
+    try loader.preloadContext("https://example.org/a.jsonld", .{ .obj = &ctx_a });
+    try loader.preloadContext("https://example.org/b.jsonld", .{ .obj = &ctx_b });
     try std.testing.expectEqual(@as(usize, 2), loader.getCacheStats().size);
 
     // A fresh load (miss) triggers the eviction branch. Before the fix this
@@ -2478,4 +2519,79 @@ test "NASR/OOM: createTermDefinition frees partial work on allocation failure (n
     }
     // Prove the sweep actually exercised at least one OOM unwind.
     try std.testing.expect(saw_oom);
+}
+
+// =============================================================================
+// SONNY-8483: ownership of remote contexts
+// =============================================================================
+
+/// Allocator for the fetch functions below; the loader frees what they return
+/// with its own allocator, and a plain `fn` pointer cannot carry one.
+var fetch_allocator: std.mem.Allocator = std.testing.allocator;
+
+/// Fetch function that serves `{"term":"<url>#term","version":1.1}`.
+fn fetchTermContext(url: []const u8) RemoteContextLoader.FetchError![]const u8 {
+    return std.fmt.allocPrint(fetch_allocator, "{{\"term\":\"{s}#term\",\"version\":1.1}}", .{url}) catch
+        return error.NetworkError;
+}
+
+fn expectTermContext(context: json.Value, url: []const u8) !void {
+    try std.testing.expectEqual(@as(usize, 2), context.obj.len);
+    try std.testing.expectEqualStrings("term", context.obj[0].k);
+    try std.testing.expect(std.mem.startsWith(u8, context.obj[0].v.str, url));
+    try std.testing.expectEqualStrings("#term", context.obj[0].v.str[url.len..]);
+    try std.testing.expectEqualStrings("1.1", context.obj[1].v.num.lexeme);
+}
+
+test "SONNY-8483: a fetched, non-empty context is freed as a whole" {
+    var loader = RemoteContextLoader.init(std.testing.allocator);
+    defer loader.deinit();
+    loader.max_cache_size = 2;
+    loader.setFetchFunction(fetchTermContext);
+
+    // Fill the cache, evict, clear, and leave an entry for deinit.
+    for ([_][]const u8{ "https://a", "https://b", "https://c", "https://c" }) |url| {
+        try expectTermContext(loader.loadContext(url).?, url);
+    }
+    try std.testing.expectEqual(@as(usize, 2), loader.getCacheStats().size);
+    try std.testing.expectEqual(@as(usize, 1), loader.getCacheStats().hits);
+    loader.clearCache();
+    try std.testing.expectEqual(@as(usize, 0), loader.getCacheStats().size);
+    try expectTermContext(loader.loadContext("https://d").?, "https://d");
+}
+
+test "SONNY-8483: a preloaded context is a copy" {
+    const allocator = std.testing.allocator;
+    var loader = RemoteContextLoader.init(allocator);
+    defer loader.deinit();
+
+    // A parsed document, which its owner frees; and preloading a URL again.
+    for (0..2) |_| {
+        const text = try fetchTermContext("https://p");
+        defer allocator.free(text);
+        var err = json.ParseError.init();
+        var doc = try json.parse(allocator, text, .{}, &err);
+        defer doc.deinit();
+        try loader.preloadContext("https://p", doc.root);
+    }
+    try std.testing.expectEqual(@as(usize, 1), loader.getCacheStats().size);
+    try expectTermContext(loader.loadContext("https://p").?, "https://p");
+}
+
+fn loadAndPreload(allocator: std.mem.Allocator) !void {
+    fetch_allocator = allocator;
+    defer fetch_allocator = std.testing.allocator;
+    var loader = RemoteContextLoader.init(allocator);
+    defer loader.deinit();
+    loader.max_cache_size = 1;
+    loader.setFetchFunction(fetchTermContext);
+    var members = [_]json.Member{.{ .k = "a", .v = .{ .str = "http://a" } }};
+    try loader.preloadContext("https://p", .{ .obj = &members });
+    // `loadContext` reports every failure as null.
+    _ = loader.loadContext("https://a") orelse return error.OutOfMemory;
+    _ = loader.loadContext("https://b") orelse return error.OutOfMemory;
+}
+
+test "SONNY-8483: remote context cache is leak-clean under OOM" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, loadAndPreload, .{});
 }
