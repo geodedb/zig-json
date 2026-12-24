@@ -197,8 +197,9 @@ pub const Options = struct {
 /// or `deinit`, no matter how many contexts are loaded after it: evicting or
 /// replacing an entry only takes it out of the cache, and its document is kept
 /// until one of those calls. `max_cache_size` therefore does not bound memory
-/// on its own. The owner of a long-lived loader should call `releaseEvicted`
-/// whenever no value from `loadContext` is in use, such as between documents.
+/// on its own; `max_retained_bytes` does. The owner of a long-lived loader
+/// should call `releaseEvicted` whenever no value from `loadContext` is in use,
+/// such as between documents.
 pub const RemoteContextLoader = struct {
     allocator: std.mem.Allocator,
     /// Cache of loaded contexts
@@ -207,11 +208,19 @@ pub const RemoteContextLoader = struct {
     fetch_fn: ?*const fn ([]const u8) FetchError![]const u8,
     /// Maximum cache entries
     max_cache_size: usize,
+    /// Memory for all contexts, evicted ones included. Loading a context that
+    /// does not fit fails: `loadContext` returns null and `preloadContext`
+    /// `error.CacheLimitExceeded`. The default has room for a hundred contexts
+    /// of some hundred kilobytes, parsed.
+    max_retained_bytes: usize = 256 * 1024 * 1024,
     /// Cache hit/miss statistics
     cache_hits: usize,
     cache_misses: usize,
     /// Contexts no longer in the cache that a caller may still be using
     evicted: std.ArrayList(json.Document) = .empty,
+    /// Memory of the cached contexts and of the evicted ones
+    cached_bytes: usize = 0,
+    evicted_bytes: usize = 0,
 
     const Self = @This();
 
@@ -302,22 +311,28 @@ pub const RemoteContextLoader = struct {
         const key = try self.allocator.dupe(u8, url);
         errdefer self.allocator.free(key);
         try self.cache.ensureUnusedCapacity(1);
-        // Room for the replaced and the evicted entry, so nothing below fails.
-        try self.evicted.ensureUnusedCapacity(self.allocator, 2);
+        // Room for every entry, so evicting does not fail.
+        try self.evicted.ensureUnusedCapacity(self.allocator, self.cache.count());
 
+        const bytes = document.arena.queryCapacity();
+        if (bytes > self.max_retained_bytes) return error.CacheLimitExceeded;
         if (self.cache.fetchRemove(url)) |old| self.retire(old.value);
         if (capacity) |max| {
-            if (self.cache.count() >= max) {
+            // Entries are evicted for their memory as well, although it is only
+            // available after `releaseEvicted`.
+            while (self.cache.count() > 0 and
+                (self.cache.count() >= max or self.cached_bytes > self.max_retained_bytes - bytes))
+            {
                 // Simple eviction: remove the first entry. NEW-005: remove it
                 // before freeing it, since the map still reads the key.
                 var iter = self.cache.keyIterator();
-                if (iter.next()) |first| {
-                    const evicted = self.cache.fetchRemove(first.*).?;
-                    self.retire(evicted.value);
-                }
+                const evicted = self.cache.fetchRemove(iter.next().?.*).?;
+                self.retire(evicted.value);
             }
         }
+        if (self.cached_bytes +| self.evicted_bytes > self.max_retained_bytes - bytes) return error.CacheLimitExceeded;
 
+        self.cached_bytes += bytes;
         self.cache.putAssumeCapacityNoClobber(key, .{ .document = document, .url = key });
         return document.root;
     }
@@ -327,6 +342,9 @@ pub const RemoteContextLoader = struct {
     fn retire(self: *Self, entry: CacheEntry) void {
         self.allocator.free(entry.url);
         self.evicted.appendAssumeCapacity(entry.document);
+        const bytes = entry.document.arena.queryCapacity();
+        self.cached_bytes -= bytes;
+        self.evicted_bytes += bytes;
     }
 
     /// Free the contexts that are no longer in the cache. No value returned by
@@ -334,6 +352,7 @@ pub const RemoteContextLoader = struct {
     pub fn releaseEvicted(self: *Self) void {
         for (self.evicted.items) |*document| document.deinit();
         self.evicted.clearRetainingCapacity();
+        self.evicted_bytes = 0;
     }
 
     /// Free every context. The map still refers to its entries afterwards.
@@ -351,6 +370,7 @@ pub const RemoteContextLoader = struct {
     pub fn clearCache(self: *Self) void {
         self.freeEntries();
         self.cache.clearRetainingCapacity();
+        self.cached_bytes = 0;
         self.cache_hits = 0;
         self.cache_misses = 0;
     }
@@ -3569,4 +3589,37 @@ test "SONNY-8483: copies made by a frame are accounted for" {
     const single = try processor.frame(input, .{ .obj = @constCast(&[_]json.Member{.{ .k = "http://a.example/p", .v = .{ .bool = true } }}) });
     defer freeValue(a, single);
     try std.testing.expectEqual(10_000, single.obj[0].v.arr.len);
+}
+
+fn fetchLargeContext(_: []const u8) RemoteContextLoader.FetchError![]const u8 {
+    const text = std.testing.allocator.alloc(u8, 100_002) catch return error.NetworkError;
+    @memset(text, 'x');
+    text[0] = '"';
+    text[text.len - 1] = '"';
+    return text;
+}
+
+test "SONNY-8483: the loader limits the memory of evicted contexts" {
+    const a = std.testing.allocator;
+    var loader = RemoteContextLoader.init(a);
+    defer loader.deinit();
+    loader.setFetchFunction(fetchLargeContext);
+    loader.max_cache_size = 1;
+    loader.max_retained_bytes = 1_000_000;
+
+    var loaded: usize = 0;
+    var url_buf: [32]u8 = undefined;
+    for (0..50) |i| {
+        const url = try std.fmt.bufPrint(&url_buf, "https://a.example/{d}", .{i});
+        if (loader.loadContext(url) != null) loaded += 1;
+    }
+    try std.testing.expect(loaded >= 3 and loaded < 10);
+    const context: json.Value = .{ .str = "x" ** 1000 };
+    loader.max_retained_bytes = loader.cached_bytes + loader.evicted_bytes;
+    try std.testing.expectError(error.CacheLimitExceeded, loader.preloadContext("https://a.example/p", context));
+
+    // Releasing them makes room again, also for a full cache.
+    loader.releaseEvicted();
+    try loader.preloadContext("https://a.example/p", context);
+    try std.testing.expect(loader.loadContext("https://a.example/again") != null);
 }
