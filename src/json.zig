@@ -377,6 +377,9 @@ pub const SchemaOptions = struct {
     /// bytes that the result keeps. Compiling fails with
     /// `ErrorCode.SchemaLimit` when it is used up.
     max_schema_work: u64 = 32_000_000,
+    /// External schemas requested from the resolver. Needing more fails with
+    /// `ErrorCode.SchemaLimit`.
+    max_external_schemas: u32 = 1000,
     max_ref_depth: u16 = 64,
     max_errors: u16 = 8,
     format_assertion: bool = true,

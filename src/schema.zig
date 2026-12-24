@@ -124,6 +124,11 @@ const CompileLimits = struct {
     bytes: usize,
     /// What is left of `max_schema_work`
     work: u64,
+    /// What is left of `max_external_schemas`
+    external: u32,
+    /// External schemas whose own references are still to be resolved. A chain
+    /// of schemas must not become a chain of calls.
+    pending: std.ArrayList(*SchemaNode) = .empty,
 
     /// Account for `n` units of work before doing it.
     fn spend(self: *CompileLimits, n: u64, err: *ParseError) error{JsonParse}!void {
@@ -178,7 +183,7 @@ pub fn compile(a: std.mem.Allocator, doc: *const Document, opts: SchemaOptions, 
     errdefer arena.deinit();
     const alloc = arena.allocator();
 
-    var limits: CompileLimits = .{ .scratch = a, .bytes = opts.max_schema_bytes, .work = opts.max_schema_work };
+    var limits: CompileLimits = .{ .scratch = a, .bytes = opts.max_schema_bytes, .work = opts.max_schema_work, .external = opts.max_external_schemas };
     try limits.spendValue(doc.root, 0, err);
     const root = try compileNode(alloc, doc.root, "", &limits, err, 0);
 
@@ -193,6 +198,10 @@ pub fn compile(a: std.mem.Allocator, doc: *const Document, opts: SchemaOptions, 
     if (resolver) |r| {
         var fetched = std.StringHashMap(void).init(alloc);
         try resolveExternalRefs(alloc, root, r, &limits, err, &anchors, &dynamic_anchors, &id_registry, &fetched);
+        var next: usize = 0;
+        while (next < limits.pending.items.len) : (next += 1) {
+            try resolveExternalRefs(alloc, limits.pending.items[next], r, &limits, err, &anchors, &dynamic_anchors, &id_registry, &fetched);
+        }
     }
 
     return .{
@@ -249,6 +258,9 @@ fn resolveExternalRef(
         return;
     }
 
+    if (limits.external == 0) return schemaLimit(err);
+    limits.external -= 1;
+
     // Mark as fetched to prevent infinite loops
     try fetched.put(try alloc.dupe(u8, uri_base), {});
 
@@ -268,8 +280,8 @@ fn resolveExternalRef(
     // Collect identifiers from the external schema
     try collectIdentifiers(alloc, ext_root, uri_base, limits, err, anchors, dynamic_anchors, id_registry);
 
-    // Recursively resolve external refs in the fetched schema
-    try resolveExternalRefs(alloc, ext_root, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
+    // External refs in the fetched schema come later
+    try limits.pending.append(alloc, ext_root);
 }
 
 /// Resolve external $refs by fetching and compiling external schemas
@@ -2938,4 +2950,19 @@ test "SONNY-8483: ordinary large schemas compile with the default options" {
     }
     try w.writeAll("}}");
     try std.testing.expectEqual(null, try compileCode(a, schema_json.written(), .{}, null));
+}
+
+test "SONNY-8483: a chain of external schemas is limited in number" {
+    const a = std.testing.allocator;
+    const Serve = struct {
+        fn resolve(_: *anyopaque, uri: []const u8, alloc: std.mem.Allocator) anyerror![]const u8 {
+            const i = try std.fmt.parseInt(usize, uri["https://a.example/".len..], 10);
+            if (i == 1000) return alloc.dupe(u8, "{\"$id\":\"https://a.example/1000\"}");
+            return std.fmt.allocPrint(alloc, "{{\"$id\":\"{s}\",\"not\":{{\"$ref\":\"https://a.example/{d}\"}}}}", .{ uri, i + 1 });
+        }
+    };
+    var unused: u8 = 0;
+    const resolver: Resolver = .{ .ctx = &unused, .resolve = Serve.resolve };
+    try std.testing.expectEqual(.SchemaLimit, try compileCode(a, "{\"$ref\":\"https://a.example/0\"}", .{}, resolver));
+    try std.testing.expectEqual(null, try compileCode(a, "{\"$ref\":\"https://a.example/1\"}", .{}, resolver));
 }
