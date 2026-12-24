@@ -910,6 +910,10 @@ pub fn ldToNQuads(
 ) ![]const u8
 ```
 
+Supported are nodes, types, value objects, lists, sets and graphs. Other
+features, such as `@reverse`, `@nest`, `@json` and index containers, fail with
+`NQuadsUnsupported`.
+
 ### Remote Context Loading
 
 ```zig

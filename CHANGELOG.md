@@ -34,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without one fails with `InvalidRemoteContext` (SONNY-8483).
 - JSON-LD contexts with scoped contexts or `@propagate` fail with
   `ScopedContextNotSupported` (SONNY-8483).
+- `ldToNQuads` writes types, languages, datatypes, lists and named graphs. A
+  document it cannot convert fails with `NQuadsUnsupported`, a context whose
+  terms depend on themselves with `CyclicIriMapping` (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
