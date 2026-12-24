@@ -113,6 +113,8 @@ const PatternProperty = struct {
     schema: *SchemaNode,
 };
 
+const CompileError = error{ JsonParse, OutOfMemory };
+
 pub fn compile(a: std.mem.Allocator, doc: *const Document, opts: SchemaOptions, resolver: ?Resolver, err: *ParseError) !CompiledSchema {
     var arena = std.heap.ArenaAllocator.init(a);
     errdefer arena.deinit();
@@ -157,7 +159,7 @@ fn resolveExternalRef(
     dynamic_anchors: *std.StringHashMap(*SchemaNode),
     id_registry: *std.StringHashMap(*SchemaNode),
     fetched: *std.StringHashMap(void),
-) std.mem.Allocator.Error!void {
+) CompileError!void {
     // Resolve relative ref against base URI if needed
     var resolved_ref: []const u8 = ref;
     var allocated = false;
@@ -200,8 +202,10 @@ fn resolveExternalRef(
     var parse_err = json.ParseError.init();
     const ext_doc = json.parse(alloc, schema_json, .{}, &parse_err) catch return;
 
-    // Compile the external schema
-    const ext_root = compileNode(alloc, ext_doc.root, "", opts, err, 0) catch return;
+    // Compile the external schema. One that does not compile fails the whole
+    // compilation: dropping it would leave its $refs unresolved, and those
+    // accept any instance.
+    const ext_root = try compileNode(alloc, ext_doc.root, "", opts, err, 0);
 
     // Collect identifiers from the external schema
     try collectIdentifiers(alloc, ext_root, uri_base, anchors, dynamic_anchors, id_registry);
@@ -221,7 +225,7 @@ fn resolveExternalRefs(
     dynamic_anchors: *std.StringHashMap(*SchemaNode),
     id_registry: *std.StringHashMap(*SchemaNode),
     fetched: *std.StringHashMap(void),
-) std.mem.Allocator.Error!void {
+) CompileError!void {
     // Check if this node has an external $ref
     if (node.ref) |ref| {
         // Skip fragment-only refs
@@ -430,10 +434,7 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, opts: Schem
                         // pattern) is a schema-compile error, not a raw error to
                         // propagate. Report it through the `err` out-param like
                         // every other schema-invalid failure (NQUAL-003).
-                        re.* = regex_mod.Regex.compile(m.v.str, a) catch {
-                            err.* = .{ .code = .SchemaInvalid, .line = 1, .col = 1, .offset = 0 };
-                            return error.JsonParse;
-                        };
+                        re.* = regex_mod.Regex.compile(m.v.str, a) catch |e| return regexCompileError(e, err);
                         node.pattern = re;
                     }
                 } else if (std.mem.eql(u8, m.k, "format")) {
@@ -493,10 +494,7 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, opts: Schem
                             // patternProperties key is a schema-compile error,
                             // reported via `err` rather than propagated raw
                             // (NQUAL-003).
-                            re.* = regex_mod.Regex.compile(prop.k, a) catch {
-                                err.* = .{ .code = .SchemaInvalid, .line = 1, .col = 1, .offset = 0 };
-                                return error.JsonParse;
-                            };
+                            re.* = regex_mod.Regex.compile(prop.k, a) catch |e| return regexCompileError(e, err);
                             const loc = try pointer.append(location, prop.k, a);
                             try patterns.append(a, .{
                                 .pattern = re,
@@ -593,6 +591,18 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, opts: Schem
             return node;
         },
         else => {
+            err.* = .{ .code = .SchemaInvalid, .line = 1, .col = 1, .offset = 0 };
+            return error.JsonParse;
+        },
+    }
+}
+
+/// A pattern the engine rejects makes the schema invalid; running out of memory
+/// says nothing about the schema and is returned as it is.
+fn regexCompileError(e: error{ InvalidPattern, OutOfMemory }, err: *ParseError) CompileError {
+    switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidPattern => {
             err.* = .{ .code = .SchemaInvalid, .line = 1, .col = 1, .offset = 0 };
             return error.JsonParse;
         },
@@ -2356,4 +2366,78 @@ test "SONNY-2780: percent escape at the end of a pointer segment" {
     try std.testing.expectEqualStrings("key/", decodePointerSegment("key%2F", &buf).?);
     try std.testing.expectEqualStrings("%", decodePointerSegment("%25", &buf).?);
     try std.testing.expectEqualStrings("%2", decodePointerSegment("%2", &buf).?);
+}
+
+// =============================================================================
+// SONNY-8483: patterns
+// =============================================================================
+
+/// Compile `schema_json`, validate `instance` against it and return the
+/// report's verdict.
+fn verdict(schema_json: []const u8, instance: Value, opts: SchemaOptions) !bool {
+    const allocator = std.testing.allocator;
+    var err = json.ParseError.init();
+    var schema_doc = try json.parse(allocator, schema_json, .{}, &err);
+    defer schema_doc.deinit();
+    var compiled = try compile(allocator, &schema_doc, .{}, null, &err);
+    defer compiled.deinit();
+    var report = try validate(allocator, &compiled, instance, opts);
+    defer report.deinit(allocator);
+    return report.ok;
+}
+
+test "SONNY-8483: a pattern with a class escape rejects what it forbids" {
+    const schema_json =
+        \\{"pattern":"^[^\\s<>]+$"}
+    ;
+    try std.testing.expect(try verdict(schema_json, .{ .str = "plain" }, .{}));
+    try std.testing.expect(!try verdict(schema_json, .{ .str = "two words" }, .{}));
+}
+
+test "SONNY-8483: a pattern the engine cannot execute makes the schema invalid" {
+    const allocator = std.testing.allocator;
+    const schemas = [_][]const u8{
+        \\{"pattern":"^(?!admin)"}
+        ,
+        \\{"pattern":"^\\p{L}+$"}
+        ,
+        \\{"patternProperties":{"(a)\\1":false}}
+        ,
+        \\{"pattern":"[abc"}
+        ,
+    };
+    for (schemas) |schema_json| {
+        var err = json.ParseError.init();
+        var schema_doc = try json.parse(allocator, schema_json, .{}, &err);
+        defer schema_doc.deinit();
+        if (compile(allocator, &schema_doc, .{}, null, &err)) |compiled_const| {
+            var compiled = compiled_const;
+            compiled.deinit();
+            std.debug.print("compiled: {s}\n", .{schema_json});
+            return error.TestExpectedError;
+        } else |e| {
+            try std.testing.expectEqual(error.JsonParse, e);
+            try std.testing.expectEqual(json.ErrorCode.SchemaInvalid, err.code);
+        }
+    }
+}
+
+fn resolveInvalidPatternSchema(_: *anyopaque, _: []const u8, a: std.mem.Allocator) anyerror![]const u8 {
+    return a.dupe(u8,
+        \\{"pattern":"(?!x)"}
+    );
+}
+
+test "SONNY-8483: an external schema that does not compile fails the compilation" {
+    const allocator = std.testing.allocator;
+    var err = json.ParseError.init();
+    var schema_doc = try json.parse(allocator,
+        \\{"$ref":"https://example.org/ext"}
+    , .{}, &err);
+    defer schema_doc.deinit();
+
+    var ctx: u8 = 0;
+    const resolver: Resolver = .{ .ctx = &ctx, .resolve = resolveInvalidPatternSchema };
+    try std.testing.expectError(error.JsonParse, compile(allocator, &schema_doc, .{}, resolver, &err));
+    try std.testing.expectEqual(json.ErrorCode.SchemaInvalid, err.code);
 }
