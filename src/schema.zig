@@ -115,6 +115,12 @@ const PatternProperty = struct {
 
 const CompileError = error{ JsonParse, OutOfMemory };
 
+/// Return only `error.OutOfMemory` to the caller. An unresolved `$ref` accepts
+/// any instance, so running out of memory must not look like one.
+fn propagateOom(e: anyerror) error{OutOfMemory}!void {
+    if (e == error.OutOfMemory) return error.OutOfMemory;
+}
+
 pub fn compile(a: std.mem.Allocator, doc: *const Document, opts: SchemaOptions, resolver: ?Resolver, err: *ParseError) !CompiledSchema {
     var arena = std.heap.ArenaAllocator.init(a);
     errdefer arena.deinit();
@@ -168,18 +174,14 @@ fn resolveExternalRef(
         // Relative ref - resolve against base URI
         const parsed_ref = uri_mod.parse(ref) catch return;
         const parsed_base = uri_mod.parse(base_uri) catch return;
-        var resolved = uri_mod.resolve(alloc, parsed_base, parsed_ref) catch return;
+        var resolved = uri_mod.resolve(alloc, parsed_base, parsed_ref) catch |e| return propagateOom(e);
         defer resolved.deinit(alloc);
 
         var aw: std.Io.Writer.Allocating = .init(alloc);
-        resolved.format(&aw.writer) catch {
-            aw.deinit();
-            return;
-        };
-        resolved_ref = aw.toOwnedSlice() catch {
-            aw.deinit();
-            return;
-        };
+        defer aw.deinit();
+        // An allocating writer only fails when it is out of memory.
+        resolved.format(&aw.writer) catch return error.OutOfMemory;
+        resolved_ref = try aw.toOwnedSlice();
         allocated = true;
     }
     defer if (allocated) alloc.free(resolved_ref);
@@ -196,11 +198,11 @@ fn resolveExternalRef(
     try fetched.put(try alloc.dupe(u8, uri_base), {});
 
     // Try to resolve using the resolver
-    const schema_json = resolver.resolve(resolver.ctx, uri_base, alloc) catch return;
+    const schema_json = resolver.resolve(resolver.ctx, uri_base, alloc) catch |e| return propagateOom(e);
 
     // Parse the fetched JSON
     var parse_err = json.ParseError.init();
-    const ext_doc = json.parse(alloc, schema_json, .{}, &parse_err) catch return;
+    const ext_doc = json.parse(alloc, schema_json, .{}, &parse_err) catch |e| return propagateOom(e);
 
     // Compile the external schema. One that does not compile fails the whole
     // compilation: dropping it would leave its $refs unresolved, and those
@@ -361,19 +363,18 @@ fn resolveIdUri(alloc: std.mem.Allocator, base: []const u8, id: []const u8) ![]c
 
     // Resolve relative id against base
     const parsed_base = uri_mod.parse(base) catch return try alloc.dupe(u8, id);
-    var resolved = uri_mod.resolve(alloc, parsed_base, parsed_id) catch return try alloc.dupe(u8, id);
+    var resolved = uri_mod.resolve(alloc, parsed_base, parsed_id) catch |e| {
+        try propagateOom(e);
+        return try alloc.dupe(u8, id);
+    };
     defer resolved.deinit(alloc); // Free every owned field.
 
     // Format resolved URI back to string
     var aw: std.Io.Writer.Allocating = .init(alloc);
-    resolved.format(&aw.writer) catch {
-        aw.deinit();
-        return try alloc.dupe(u8, id);
-    };
-    return aw.toOwnedSlice() catch {
-        aw.deinit();
-        return try alloc.dupe(u8, id);
-    };
+    defer aw.deinit();
+    // An allocating writer only fails when it is out of memory.
+    resolved.format(&aw.writer) catch return error.OutOfMemory;
+    return try aw.toOwnedSlice();
 }
 
 fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, opts: SchemaOptions, err: *ParseError, sdepth: u16) !*SchemaNode {
@@ -670,9 +671,24 @@ fn parseTypeKeyword(a: std.mem.Allocator, v: Value) !?[]const []const u8 {
     }
 }
 
+/// Why validation stopped before it reached a verdict.
+///
+/// None of these says that an instance does or does not match. They therefore
+/// end the whole validation, through every nested context: inside `not`, `if`,
+/// `oneOf`, ... "could not tell" must never be read as "did not match".
+/// `validate` turns `DepthLimit` into an invalid report that names the limit
+/// and returns the other two to the caller.
+const ValidateError = error{ OutOfMemory, RegexLimit, DepthLimit };
+
 const ValidationContext = struct {
     allocator: std.mem.Allocator,
     errors: std.ArrayList(ValidationError),
+    /// Set by the first failed keyword. `errors` cannot tell, because
+    /// `max_errors` limits what it records.
+    failed: bool,
+    /// Where `exceedDepth` leaves its error. Shared with nested contexts and
+    /// owned by `validate`.
+    limit: *?ValidationError,
     opts: SchemaOptions,
     schema: *const CompiledSchema,
     evaluated_props: std.StringHashMap(void),
@@ -715,10 +731,12 @@ const ValidationContext = struct {
         }
     };
 
-    fn init(a: std.mem.Allocator, sch: *const CompiledSchema, opts: SchemaOptions) ValidationContext {
+    fn init(a: std.mem.Allocator, sch: *const CompiledSchema, opts: SchemaOptions, limit: *?ValidationError) ValidationContext {
         return .{
             .allocator = a,
             .errors = .empty,
+            .failed = false,
+            .limit = limit,
             .opts = opts,
             .schema = sch,
             .evaluated_props = std.StringHashMap(void).init(a),
@@ -729,14 +747,14 @@ const ValidationContext = struct {
         };
     }
 
+    /// A context for a subschema whose failures do not fail `self`.
+    fn nested(self: *const ValidationContext) ValidationContext {
+        return init(self.allocator, self.schema, self.opts, self.limit);
+    }
+
     fn deinit(self: *ValidationContext) void {
         // Free error strings
-        for (self.errors.items) |err| {
-            self.allocator.free(err.instance_ptr);
-            self.allocator.free(err.schema_ptr);
-            self.allocator.free(err.keyword);
-            self.allocator.free(err.message);
-        }
+        for (self.errors.items) |err| freeError(self.allocator, err);
         self.errors.deinit(self.allocator);
         self.evaluated_props.deinit();
         self.evaluated_items.deinit();
@@ -749,20 +767,20 @@ const ValidationContext = struct {
     }
 
     /// Get cached $ref resolution or compute and cache it
-    fn getCachedRef(self: *ValidationContext, ref: []const u8, base_uri: []const u8) ?*const SchemaNode {
+    fn getCachedRef(self: *ValidationContext, ref: []const u8, base_uri: []const u8) error{OutOfMemory}!?*const SchemaNode {
         const key = RefCacheKey{ .ref = ref, .base_uri = base_uri };
         if (self.ref_cache.get(key)) |cached| {
             return cached;
         }
 
         // Not cached - resolve and cache
-        const resolved = resolveRef(self.allocator, self.schema, ref, base_uri);
-        self.ref_cache.put(key, resolved) catch {};
+        const resolved = try resolveRef(self.allocator, self.schema, ref, base_uri);
+        try self.ref_cache.put(key, resolved);
         return resolved;
     }
 
     /// Get cached $dynamicRef resolution or compute and cache it
-    fn getCachedDynamicRef(self: *ValidationContext, ref: []const u8, base_uri: []const u8) ?*const SchemaNode {
+    fn getCachedDynamicRef(self: *ValidationContext, ref: []const u8, base_uri: []const u8) error{OutOfMemory}!?*const SchemaNode {
         const key = RefCacheKey{ .ref = ref, .base_uri = base_uri };
         if (self.dynamic_ref_cache.get(key)) |cached| {
             return cached;
@@ -770,39 +788,90 @@ const ValidationContext = struct {
 
         // Not cached - resolve and cache
         const resolved = resolveDynamicRef(self.allocator, self.schema, ref, base_uri);
-        self.dynamic_ref_cache.put(key, resolved) catch {};
+        try self.dynamic_ref_cache.put(key, resolved);
         return resolved;
     }
 
     fn allocPtr(self: *ValidationContext, base: []const u8, key: []const u8) ![]const u8 {
         const ptr = try pointer.append(base, key, self.allocator);
+        errdefer self.allocator.free(ptr);
         try self.allocated_ptrs.append(self.allocator, ptr);
         return ptr;
     }
 
     fn allocIdxPtr(self: *ValidationContext, base: []const u8, idx: usize) ![]const u8 {
         const ptr = try pointer.appendIndex(base, idx, self.allocator);
+        errdefer self.allocator.free(ptr);
         try self.allocated_ptrs.append(self.allocator, ptr);
         return ptr;
     }
 
     fn addError(self: *ValidationContext, inst_ptr: []const u8, schema_ptr: []const u8, keyword: []const u8, message: []const u8) !void {
+        self.failed = true;
         if (self.errors.items.len >= self.opts.max_errors) return;
 
-        try self.errors.append(self.allocator, .{
-            .instance_ptr = try self.allocator.dupe(u8, inst_ptr),
-            .schema_ptr = try self.allocator.dupe(u8, schema_ptr),
-            .keyword = try self.allocator.dupe(u8, keyword),
-            .message = try self.allocator.dupe(u8, message),
-        });
+        const err = try makeError(self.allocator, inst_ptr, schema_ptr, keyword, message);
+        errdefer freeError(self.allocator, err);
+        try self.errors.append(self.allocator, err);
+    }
+
+    /// Record which depth limit was exceeded and stop the whole validation.
+    fn exceedDepth(self: *ValidationContext, inst_ptr: []const u8, schema_ptr: []const u8, keyword: []const u8, message: []const u8) ValidateError {
+        self.limit.* = try makeError(self.allocator, inst_ptr, schema_ptr, keyword, message);
+        return error.DepthLimit;
+    }
+
+    /// Move the recorded limit error into `errors`, in place of the last one
+    /// when `max_errors` is reached: it is the reason there is no real verdict.
+    fn reportLimit(self: *ValidationContext) !void {
+        self.failed = true;
+        if (self.opts.max_errors == 0) return;
+        if (self.errors.items.len >= self.opts.max_errors) {
+            freeError(self.allocator, self.errors.pop().?);
+        }
+        try self.errors.append(self.allocator, self.limit.*.?);
+        self.limit.* = null;
     }
 };
 
+fn makeError(a: std.mem.Allocator, inst_ptr: []const u8, schema_ptr: []const u8, keyword: []const u8, message: []const u8) !ValidationError {
+    const instance_copy = try a.dupe(u8, inst_ptr);
+    errdefer a.free(instance_copy);
+    const schema_copy = try a.dupe(u8, schema_ptr);
+    errdefer a.free(schema_copy);
+    const keyword_copy = try a.dupe(u8, keyword);
+    errdefer a.free(keyword_copy);
+    return .{
+        .instance_ptr = instance_copy,
+        .schema_ptr = schema_copy,
+        .keyword = keyword_copy,
+        .message = try a.dupe(u8, message),
+    };
+}
+
+fn freeError(a: std.mem.Allocator, err: ValidationError) void {
+    a.free(err.instance_ptr);
+    a.free(err.schema_ptr);
+    a.free(err.keyword);
+    a.free(err.message);
+}
+
+/// Validate `inst` against a compiled schema.
+///
+/// Returns `error.RegexLimit` when a pattern needs more than
+/// `opts.regex_max_steps` steps on a string of the instance: whether the
+/// instance is valid is then unknown, and the caller must not accept it.
+/// Exceeding a depth limit gives an invalid report whose error names the limit.
 pub fn validate(a: std.mem.Allocator, sch: *const CompiledSchema, inst: Value, opts: SchemaOptions) !ValidationReport {
-    var ctx = ValidationContext.init(a, sch, opts);
+    var limit: ?ValidationError = null;
+    defer if (limit) |err| freeError(a, err);
+    var ctx = ValidationContext.init(a, sch, opts, &limit);
     errdefer ctx.deinit();
 
-    try validateNode(&ctx, inst, sch.root, "", 0, 0);
+    validateNode(&ctx, inst, sch.root, "", 0, 0) catch |e| switch (e) {
+        error.DepthLimit => try ctx.reportLimit(),
+        error.OutOfMemory, error.RegexLimit => |other| return other,
+    };
 
     const errors = try ctx.errors.toOwnedSlice(a);
 
@@ -828,13 +897,13 @@ pub fn validate(a: std.mem.Allocator, sch: *const CompiledSchema, inst: Value, o
     }.lessThan);
 
     return .{
-        .ok = errors.len == 0,
+        .ok = !ctx.failed,
         .errors = errors,
     };
 }
 
 /// Resolve a $ref to a SchemaNode
-fn resolveRef(alloc: std.mem.Allocator, schema: *const CompiledSchema, ref: []const u8, current_base: []const u8) ?*const SchemaNode {
+fn resolveRef(alloc: std.mem.Allocator, schema: *const CompiledSchema, ref: []const u8, current_base: []const u8) error{OutOfMemory}!?*const SchemaNode {
     if (ref.len == 0) return null;
 
     // Fragment-only reference (#, #anchor, #/json/pointer) - resolve against current schema
@@ -858,7 +927,7 @@ fn resolveRef(alloc: std.mem.Allocator, schema: *const CompiledSchema, ref: []co
         const anchor = ref[1..];
         // Try full URI form first
         if (current_base.len > 0) {
-            const full_anchor = std.fmt.allocPrint(alloc, "{s}#{s}", .{ current_base, anchor }) catch return null;
+            const full_anchor = try std.fmt.allocPrint(alloc, "{s}#{s}", .{ current_base, anchor });
             defer alloc.free(full_anchor);
             if (schema.anchors.get(full_anchor)) |node| return node;
         }
@@ -874,18 +943,17 @@ fn resolveRef(alloc: std.mem.Allocator, schema: *const CompiledSchema, ref: []co
         // Relative ref - resolve against current base
         const parsed_ref = uri_mod.parse(ref) catch return null;
         const parsed_base = uri_mod.parse(current_base) catch return null;
-        var resolved = uri_mod.resolve(alloc, parsed_base, parsed_ref) catch return null;
+        var resolved = uri_mod.resolve(alloc, parsed_base, parsed_ref) catch |e| {
+            try propagateOom(e);
+            return null;
+        };
         defer resolved.deinit(alloc); // Free every owned field (scheme, host, path, query, …).
 
         var aw: std.Io.Writer.Allocating = .init(alloc);
-        resolved.format(&aw.writer) catch {
-            aw.deinit();
-            return null;
-        };
-        resolved_ref = aw.toOwnedSlice() catch {
-            aw.deinit();
-            return null;
-        };
+        defer aw.deinit();
+        // An allocating writer only fails when it is out of memory.
+        resolved.format(&aw.writer) catch return error.OutOfMemory;
+        resolved_ref = try aw.toOwnedSlice();
         allocated = true;
     }
     defer if (allocated) alloc.free(resolved_ref);
@@ -1145,31 +1213,30 @@ fn navigateSchema(node: *const SchemaNode, segment: []const u8) ?*const SchemaNo
     return null;
 }
 
-fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, inst_ptr: []const u8, depth: u16, sdepth: u16) !void {
+fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, inst_ptr: []const u8, depth: u16, sdepth: u16) ValidateError!void {
     // Defense-in-depth (NQUAL): bound the TOTAL structural recursion depth
     // (every nested validateNode call -- structural keywords AND $ref hops)
     // separately from the `$ref`-only `depth` counter below. A caller that
     // hand-builds a pathologically deep schema or instance tree could otherwise
     // overflow the native stack during validation. Like the $ref-depth case,
-    // this FAILS CLOSED: it records a validation error (so `valid` becomes
-    // false) rather than silently returning, which would be a fail-open bypass.
+    // this FAILS CLOSED: it stops the whole validation with an invalid report
+    // rather than silently returning, which would be a fail-open bypass.
     // Parsed schemas/instances can never reach this (parser nesting cap is well
     // below `max_schema_depth`).
     if (sdepth > max_schema_depth) {
-        try ctx.addError(inst_ptr, node.location, "maxDepth", "SchemaLimit: schema/instance structural depth exceeded max_schema_depth");
-        return;
+        return ctx.exceedDepth(inst_ptr, node.location, "maxDepth", "SchemaLimit: schema/instance structural depth exceeded max_schema_depth");
     }
 
     // ASR-021 / GAP-002: $ref-depth exceed must FAIL CLOSED on this enforcement
     // boundary. A bare `return` here reported the instance as VALID once a $ref
     // chain (e.g. a self-referential {"$ref":"#"}) exceeded max_ref_depth, which
-    // is a fail-OPEN validation bypass. Instead, record a validation error so the
-    // report's `valid` becomes false. The keyword/message surface the
+    // is a fail-OPEN validation bypass. So did recording an ordinary error,
+    // which a surrounding `not` turned into a match (SONNY-8483). Instead, stop
+    // the whole validation with an invalid report. The keyword/message surface the
     // RefDepthLimit code (json.zig ErrorCode.RefDepthLimit); ValidationError has
     // no dedicated code field, so the name is carried in the message string.
     if (depth > ctx.opts.max_ref_depth) {
-        try ctx.addError(inst_ptr, node.location, "$ref", "RefDepthLimit: $ref depth exceeded max_ref_depth");
-        return;
+        return ctx.exceedDepth(inst_ptr, node.location, "$ref", "RefDepthLimit: $ref depth exceeded max_ref_depth");
     }
 
     // Boolean schema
@@ -1182,14 +1249,14 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
 
     // Handle $ref (using cached resolution)
     if (node.ref) |ref| {
-        if (ctx.getCachedRef(ref, node.base_uri)) |ref_node| {
+        if (try ctx.getCachedRef(ref, node.base_uri)) |ref_node| {
             try validateNode(ctx, inst, ref_node, inst_ptr, depth + 1, sdepth + 1);
         }
     }
 
     // Handle $dynamicRef (using cached resolution)
     if (node.dynamic_ref) |dref| {
-        if (ctx.getCachedDynamicRef(dref, node.base_uri)) |ref_node| {
+        if (try ctx.getCachedDynamicRef(dref, node.base_uri)) |ref_node| {
             try validateNode(ctx, inst, ref_node, inst_ptr, depth + 1, sdepth + 1);
         }
     }
@@ -1286,8 +1353,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
         }
 
         if (node.pattern) |pat| {
-            const matches = pat.match(str, ctx.opts.regex_max_steps) catch false;
-            if (!matches) {
+            if (!try pat.match(str, ctx.opts.regex_max_steps)) {
                 try ctx.addError(inst_ptr, node.location, "pattern", "does not match pattern");
             }
         }
@@ -1358,10 +1424,10 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
         if (node.contains) |contains_schema| {
             var count: u64 = 0;
             for (arr, 0..) |item, i| {
-                var sub_ctx = ValidationContext.init(ctx.allocator, ctx.schema, ctx.opts);
+                var sub_ctx = ctx.nested();
                 defer sub_ctx.deinit();
-                validateNode(&sub_ctx, item, contains_schema, "", depth, sdepth + 1) catch continue;
-                if (sub_ctx.errors.items.len == 0) {
+                try validateNode(&sub_ctx, item, contains_schema, "", depth, sdepth + 1);
+                if (!sub_ctx.failed) {
                     count += 1;
                     try ctx.evaluated_items.put(i, {});
                 }
@@ -1426,8 +1492,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
         if (node.pattern_properties) |patterns| {
             for (obj) |m| {
                 for (patterns) |pp| {
-                    const matches = pp.pattern.match(m.k, ctx.opts.regex_max_steps) catch false;
-                    if (matches) {
+                    if (try pp.pattern.match(m.k, ctx.opts.regex_max_steps)) {
                         const prop_ptr = try ctx.allocPtr(inst_ptr, m.k);
                         try validateNode(ctx, m.v, pp.schema, prop_ptr, depth, sdepth + 1);
                         try ctx.evaluated_props.put(m.k, {});
@@ -1447,7 +1512,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
 
                 if (!covered and node.pattern_properties != null) {
                     for (node.pattern_properties.?) |pp| {
-                        if (pp.pattern.match(m.k, ctx.opts.regex_max_steps) catch false) {
+                        if (try pp.pattern.match(m.k, ctx.opts.regex_max_steps)) {
                             covered = true;
                             break;
                         }
@@ -1510,10 +1575,10 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
     if (node.any_of) |schemas| {
         var valid = false;
         for (schemas) |schema| {
-            var sub_ctx = ValidationContext.init(ctx.allocator, ctx.schema, ctx.opts);
+            var sub_ctx = ctx.nested();
             defer sub_ctx.deinit();
-            validateNode(&sub_ctx, inst, schema, inst_ptr, depth, sdepth + 1) catch continue;
-            if (sub_ctx.errors.items.len == 0) {
+            try validateNode(&sub_ctx, inst, schema, inst_ptr, depth, sdepth + 1);
+            if (!sub_ctx.failed) {
                 valid = true;
                 // Merge evaluated tracking from successful branch
                 var prop_it = sub_ctx.evaluated_props.keyIterator();
@@ -1540,10 +1605,10 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
         defer matching_items.deinit();
 
         for (schemas) |schema| {
-            var sub_ctx = ValidationContext.init(ctx.allocator, ctx.schema, ctx.opts);
+            var sub_ctx = ctx.nested();
             defer sub_ctx.deinit();
-            validateNode(&sub_ctx, inst, schema, inst_ptr, depth, sdepth + 1) catch continue;
-            if (sub_ctx.errors.items.len == 0) {
+            try validateNode(&sub_ctx, inst, schema, inst_ptr, depth, sdepth + 1);
+            if (!sub_ctx.failed) {
                 valid_count += 1;
                 if (valid_count == 1) {
                     // Save evaluated tracking from first (and hopefully only) match
@@ -1575,19 +1640,19 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
 
     // not
     if (node.not) |not_schema| {
-        var sub_ctx = ValidationContext.init(ctx.allocator, ctx.schema, ctx.opts);
+        var sub_ctx = ctx.nested();
         defer sub_ctx.deinit();
-        validateNode(&sub_ctx, inst, not_schema, inst_ptr, depth, sdepth + 1) catch {};
-        if (sub_ctx.errors.items.len == 0) {
+        try validateNode(&sub_ctx, inst, not_schema, inst_ptr, depth, sdepth + 1);
+        if (!sub_ctx.failed) {
             try ctx.addError(inst_ptr, node.location, "not", "must not match");
         }
     }
 
     // if/then/else - must collect annotations from if and the executed branch
     if (node.if_schema) |if_sch| {
-        var sub_ctx = ValidationContext.init(ctx.allocator, ctx.schema, ctx.opts);
+        var sub_ctx = ctx.nested();
         defer sub_ctx.deinit();
-        validateNode(&sub_ctx, inst, if_sch, inst_ptr, depth, sdepth + 1) catch {};
+        try validateNode(&sub_ctx, inst, if_sch, inst_ptr, depth, sdepth + 1);
 
         // Merge evaluated tracking from if branch (regardless of result)
         var prop_it = sub_ctx.evaluated_props.keyIterator();
@@ -1599,7 +1664,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
             try ctx.evaluated_items.put(key.*, {});
         }
 
-        if (sub_ctx.errors.items.len == 0) {
+        if (!sub_ctx.failed) {
             if (node.then_schema) |then_sch| {
                 try validateNode(ctx, inst, then_sch, inst_ptr, depth, sdepth + 1);
             }
@@ -2440,4 +2505,125 @@ test "SONNY-8483: an external schema that does not compile fails the compilation
     const resolver: Resolver = .{ .ctx = &ctx, .resolve = resolveInvalidPatternSchema };
     try std.testing.expectError(error.JsonParse, compile(allocator, &schema_doc, .{}, resolver, &err));
     try std.testing.expectEqual(json.ErrorCode.SchemaInvalid, err.code);
+}
+
+// =============================================================================
+// SONNY-8483: a limit or an allocation failure is not a verdict
+// =============================================================================
+
+/// Every place where a subschema's failure is not simply a failure. `SUB` is
+/// the subschema that cannot be evaluated; the instance is `INST` or `[INST]`.
+const undecidable_schemas = [_][]const u8{
+    \\SUB
+    ,
+    \\{"not":SUB}
+    ,
+    \\{"not":{"not":SUB}}
+    ,
+    \\{"if":SUB,"then":false}
+    ,
+    \\{"if":SUB,"else":true}
+    ,
+    \\{"anyOf":[SUB,true]}
+    ,
+    \\{"oneOf":[SUB,true]}
+    ,
+    \\{"allOf":[{"not":SUB}]}
+    ,
+    \\{"contains":SUB,"minContains":0}
+    ,
+};
+
+/// Wrap `sub` into each schema above and run `check(schema_json, instance)`.
+fn forEachUndecidable(sub: []const u8, instance: Value, comptime check: fn ([]const u8, Value) anyerror!void) !void {
+    const allocator = std.testing.allocator;
+    for (undecidable_schemas) |template| {
+        const schema_json = try std.mem.replaceOwned(u8, allocator, template, "SUB", sub);
+        defer allocator.free(schema_json);
+        var items = [_]Value{instance};
+        const inst: Value = if (std.mem.indexOf(u8, template, "contains") != null) .{ .arr = &items } else instance;
+        check(schema_json, inst) catch |e| {
+            std.debug.print("schema: {s}\n", .{schema_json});
+            return e;
+        };
+    }
+}
+
+const few_steps: SchemaOptions = .{ .regex_max_steps = 1000 };
+
+test "SONNY-8483: an exhausted regex budget fails the whole validation" {
+    const check = struct {
+        fn run(schema_json: []const u8, inst: Value) anyerror!void {
+            try std.testing.expectError(error.RegexLimit, verdict(schema_json, inst, few_steps));
+        }
+    }.run;
+    // The forbidden text follows padding that uses up the budget.
+    const padded = " " ** 2000 ++ "<script";
+    try forEachUndecidable("{\"pattern\":\"<script\"}", .{ .str = padded }, check);
+
+    // Long property names: patternProperties, and additionalProperties, which
+    // asks the same patterns whether a property is covered.
+    var members = [_]Member{.{ .k = padded, .v = .null }};
+    try forEachUndecidable("{\"patternProperties\":{\"<script\":false}}", .{ .obj = &members }, check);
+    try forEachUndecidable("{\"propertyNames\":{\"pattern\":\"<script\"}}", .{ .obj = &members }, check);
+}
+
+test "SONNY-8483: an exceeded depth limit makes the whole report invalid" {
+    const check = struct {
+        fn run(schema_json: []const u8, inst: Value) anyerror!void {
+            const allocator = std.testing.allocator;
+            var err = json.ParseError.init();
+            var schema_doc = try json.parse(allocator, schema_json, .{}, &err);
+            defer schema_doc.deinit();
+            var compiled = try compile(allocator, &schema_doc, .{}, null, &err);
+            defer compiled.deinit();
+            for ([_]u16{ 0, 1, 8 }) |max_errors| {
+                var report = try validate(allocator, &compiled, inst, .{ .max_errors = max_errors });
+                defer report.deinit(allocator);
+                try std.testing.expect(!report.ok);
+                try std.testing.expect(report.errors.len <= max_errors);
+                if (max_errors == 0) continue;
+                var named = false;
+                for (report.errors) |e| {
+                    if (std.mem.indexOf(u8, e.message, "RefDepthLimit") != null) named = true;
+                }
+                try std.testing.expect(named);
+            }
+        }
+    }.run;
+    // A $ref that only ever leads to itself.
+    try forEachUndecidable(
+        \\{"$id":"https://example.org/loop","$ref":"https://example.org/loop"}
+    , .null, check);
+}
+
+test "SONNY-8483: max_errors = 0 still reports an invalid instance" {
+    try std.testing.expect(!try verdict("{\"type\":\"string\"}", .null, .{ .max_errors = 0 }));
+    try std.testing.expect(!try verdict("{\"not\":{\"type\":\"null\"}}", .null, .{ .max_errors = 0 }));
+    try std.testing.expect(try verdict("{\"not\":{\"type\":\"string\"}}", .null, .{ .max_errors = 0 }));
+}
+
+fn validateRejects(a: std.mem.Allocator, compiled: *const CompiledSchema, inst: Value) !void {
+    var report = try validate(a, compiled, inst, .{});
+    defer report.deinit(a);
+    try std.testing.expect(!report.ok);
+}
+
+test "SONNY-8483: running out of memory is an error, never a verdict" {
+    const allocator = std.testing.allocator;
+    const schema_json =
+        \\{"$id":"https://example.org/root","$defs":{"bad":{"$id":"bad","$anchor":"b","pattern":"^x"}},
+        \\"not":{"anyOf":[{"$ref":"bad"},{"$ref":"#b"},{"properties":{"k":{"not":{"$ref":"bad"}}}}]}}
+    ;
+    var err = json.ParseError.init();
+    var schema_doc = try json.parse(allocator, schema_json, .{}, &err);
+    defer schema_doc.deinit();
+    var compiled = try compile(allocator, &schema_doc, .{}, null, &err);
+    defer compiled.deinit();
+
+    // "x" matches the first branch, so `not` rejects it; no failed allocation
+    // may turn that into a valid report.
+    try std.testing.checkAllAllocationFailures(allocator, validateRejects, .{ &compiled, Value{ .str = "x" } });
+    var members = [_]Member{.{ .k = "k", .v = .{ .str = "y" } }};
+    try std.testing.checkAllAllocationFailures(allocator, validateRejects, .{ &compiled, Value{ .obj = &members } });
 }
