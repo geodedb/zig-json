@@ -27,12 +27,23 @@ pub const Regex = struct {
     pattern: []const u8,
     compiled: CompiledRegex,
 
-    pub fn compile(pattern: []const u8, a: std.mem.Allocator) !Regex {
+    pub fn compile(pattern: []const u8, a: std.mem.Allocator) error{ InvalidPattern, OutOfMemory }!Regex {
+        var work: u64 = std.math.maxInt(u64);
+        return compileWithin(pattern, a, a, &work) catch |e| switch (e) {
+            error.WorkLimit => unreachable, // `max_compile_work` is reached first
+            error.InvalidPattern, error.OutOfMemory => |other| return other,
+        };
+    }
+
+    /// Like `compile`, but fails with `error.WorkLimit` when `work` is used up:
+    /// one for each instruction copied, and one for each four bytes the result
+    /// keeps. What is not part of the result is allocated with `scratch`.
+    pub fn compileWithin(pattern: []const u8, a: std.mem.Allocator, scratch: std.mem.Allocator, work: *u64) ParseError!Regex {
         const pattern_copy = try a.dupe(u8, pattern);
         errdefer a.free(pattern_copy);
         return .{
             .pattern = pattern_copy,
-            .compiled = try compilePattern(pattern, a),
+            .compiled = try compilePattern(pattern, a, scratch, work),
         };
     }
 
@@ -213,29 +224,39 @@ const Frag = struct {
 /// Explicit error set for the recursive-descent parser. An explicit set is
 /// required because `parseAtom` -> `parseAlternation` -> ... -> `parseAtom`
 /// form a recursion cycle, and inferred error sets cannot resolve a cycle.
-const ParseError = error{ InvalidPattern, OutOfMemory };
+const ParseError = error{ InvalidPattern, OutOfMemory, WorkLimit };
 
 const Parser = struct {
     pattern: []const u8,
     pos: usize = 0,
     a: std.mem.Allocator,
+    /// Allocates the ranges of the classes, which are part of the result.
+    result: std.mem.Allocator,
     /// Current group-nesting recursion depth (SEC-0027). Incremented for each
     /// `(` entered in `parseAtom`; bounded by `max_parse_depth`.
     depth: usize = 0,
     /// Instructions copied so far; bounded by `max_compile_work`.
     work: usize = 0,
+    /// What the caller allows for all of its patterns together.
+    budget: *u64,
     /// Owns the ranges that instructions refer to until compilation is done.
     classes: std.ArrayList([]const Range) = .empty,
 
     fn deinit(self: *Parser) void {
-        for (self.classes.items) |ranges| self.a.free(ranges);
-        self.classes.deinit(self.a);
+        for (self.classes.items) |ranges| self.result.free(ranges);
+        self.classes.deinit(self.result);
+    }
+
+    fn spend(self: *Parser, n: u64) error{WorkLimit}!void {
+        if (n > self.budget.*) return error.WorkLimit;
+        self.budget.* -= n;
     }
 
     /// Append `other` to `dest`, consuming it, within the compile budget.
     fn concat(self: *Parser, dest: *Frag, other: *Frag) ParseError!void {
         self.work += other.items.items.len;
         if (self.work > max_compile_work) return error.InvalidPattern;
+        try self.spend(other.items.items.len);
         try dest.concat(self.a, other);
     }
 
@@ -516,8 +537,9 @@ const Parser = struct {
     /// A fragment that matches one symbol in (or, if `negated`, not in) a copy
     /// of `ranges`, which must be sorted and disjoint.
     fn classFrag(self: *Parser, negated: bool, ranges: []const Range) ParseError!Frag {
-        try self.classes.ensureUnusedCapacity(self.a, 1);
-        const owned = try self.a.dupe(Range, ranges);
+        try self.spend(@sizeOf([]const Range) / 4 + ranges.len * @sizeOf(Range) / 4);
+        try self.classes.ensureUnusedCapacity(self.result, 1);
+        const owned = try self.result.dupe(Range, ranges);
         self.classes.appendAssumeCapacity(owned);
         return self.single(.{
             .op = if (negated) .neg_char_class else .char_class,
@@ -726,11 +748,11 @@ fn isWordBoundary(input: []const u8, sp: usize) bool {
     return before != after;
 }
 
-fn compilePattern(pattern: []const u8, a: std.mem.Allocator) !CompiledRegex {
-    var parser: Parser = .{ .pattern = pattern, .a = a };
+fn compilePattern(pattern: []const u8, a: std.mem.Allocator, scratch: std.mem.Allocator, work: *u64) ParseError!CompiledRegex {
+    var parser: Parser = .{ .pattern = pattern, .a = scratch, .result = a, .budget = work };
     defer parser.deinit();
     var frag = try parser.parseAlternation();
-    errdefer frag.deinit(a);
+    defer frag.deinit(scratch);
 
     // A leftover ')' (or any unconsumed input) means an unbalanced group.
     if (parser.pos != pattern.len) return error.InvalidPattern;
@@ -740,9 +762,10 @@ fn compilePattern(pattern: []const u8, a: std.mem.Allocator) !CompiledRegex {
     // never went through a `concat` (and documents the invariant at the seam).
     if (frag.items.items.len > max_program_insts) return error.InvalidPattern;
 
-    try frag.items.append(a, .{ .op = .match_end });
+    try frag.items.append(scratch, .{ .op = .match_end });
+    try parser.spend(frag.items.items.len * @sizeOf(Instruction) / 4);
 
-    const instructions = try frag.items.toOwnedSlice(a);
+    const instructions = try a.dupe(Instruction, frag.items.items);
     errdefer a.free(instructions);
     return .{ .instructions = instructions, .classes = try parser.classes.toOwnedSlice(a) };
 }

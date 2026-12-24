@@ -115,6 +115,57 @@ const PatternProperty = struct {
 
 const CompileError = error{ JsonParse, OutOfMemory };
 
+/// What one `compile` may still use, for all of its schemas together.
+const CompileLimits = struct {
+    /// For memory that is not part of the compiled schema
+    scratch: std.mem.Allocator,
+    /// What is left of `max_schema_bytes`
+    bytes: usize,
+    /// What is left of `max_schema_work`
+    work: u64,
+
+    /// Account for `n` units of work before doing it.
+    fn spend(self: *CompileLimits, n: u64, err: *ParseError) error{JsonParse}!void {
+        if (n > self.work) return schemaLimit(err);
+        self.work -= n;
+    }
+
+    /// Account for the size of a schema.
+    fn spendBytes(self: *CompileLimits, n: usize, err: *ParseError) error{JsonParse}!void {
+        if (n > self.bytes) return schemaLimit(err);
+        self.bytes -= n;
+    }
+
+    /// Account for the size `v` has as JSON text, brackets, quotes and commas
+    /// included. Escapes are not.
+    fn spendValue(self: *CompileLimits, v: Value, depth: u16, err: *ParseError) error{JsonParse}!void {
+        // A level of a schema takes up to two of its document, as in
+        // {"properties":{"a":{}}}. More than that is a deep constant.
+        if (depth > 4 * max_schema_depth) return schemaLimit(err);
+        switch (v) {
+            .null, .bool => try self.spendBytes(4, err),
+            .num => |n| try self.spendBytes(n.digits.len, err),
+            .str => |str| try self.spendBytes(str.len + 2, err),
+            .arr => |items| {
+                try self.spendBytes(@max(items.len + 1, 2), err);
+                for (items) |item| try self.spendValue(item, depth + 1, err);
+            },
+            .obj => |obj| {
+                try self.spendBytes(@max(obj.len + 1, 2), err);
+                for (obj) |m| {
+                    try self.spendBytes(m.k.len + 3, err);
+                    try self.spendValue(m.v, depth + 1, err);
+                }
+            },
+        }
+    }
+};
+
+fn schemaLimit(err: *ParseError) error{JsonParse} {
+    err.* = .{ .code = .SchemaLimit, .line = 1, .col = 1, .offset = 0 };
+    return error.JsonParse;
+}
+
 /// Return only `error.OutOfMemory` to the caller. An unresolved `$ref` accepts
 /// any instance, so running out of memory must not look like one.
 fn propagateOom(e: anyerror) error{OutOfMemory}!void {
@@ -126,19 +177,21 @@ pub fn compile(a: std.mem.Allocator, doc: *const Document, opts: SchemaOptions, 
     errdefer arena.deinit();
     const alloc = arena.allocator();
 
-    const root = try compileNode(alloc, doc.root, "", opts, err, 0);
+    var limits: CompileLimits = .{ .scratch = a, .bytes = opts.max_schema_bytes, .work = opts.max_schema_work };
+    try limits.spendValue(doc.root, 0, err);
+    const root = try compileNode(alloc, doc.root, "", &limits, err, 0);
 
     var anchors = std.StringHashMap(*SchemaNode).init(alloc);
     var dynamic_anchors = std.StringHashMap(*SchemaNode).init(alloc);
     var id_registry = std.StringHashMap(*SchemaNode).init(alloc);
 
     // Collect anchors and $id values with base URI context
-    try collectIdentifiers(alloc, root, "", &anchors, &dynamic_anchors, &id_registry);
+    try collectIdentifiers(alloc, root, "", &limits, err, &anchors, &dynamic_anchors, &id_registry);
 
     // Resolve external refs if resolver is provided
     if (resolver) |r| {
         var fetched = std.StringHashMap(void).init(alloc);
-        try resolveExternalRefs(alloc, root, r, opts, err, &anchors, &dynamic_anchors, &id_registry, &fetched);
+        try resolveExternalRefs(alloc, root, r, &limits, err, &anchors, &dynamic_anchors, &id_registry, &fetched);
     }
 
     return .{
@@ -159,7 +212,7 @@ fn resolveExternalRef(
     ref: []const u8,
     base_uri: []const u8,
     resolver: Resolver,
-    opts: SchemaOptions,
+    limits: *CompileLimits,
     err: *ParseError,
     anchors: *std.StringHashMap(*SchemaNode),
     dynamic_anchors: *std.StringHashMap(*SchemaNode),
@@ -167,6 +220,7 @@ fn resolveExternalRef(
     fetched: *std.StringHashMap(void),
 ) CompileError!void {
     // Resolve relative ref against base URI if needed
+    try limits.spend(ref.len + base_uri.len, err);
     var resolved_ref: []const u8 = ref;
     var allocated = false;
 
@@ -201,19 +255,20 @@ fn resolveExternalRef(
     const schema_json = resolver.resolve(resolver.ctx, uri_base, alloc) catch |e| return propagateOom(e);
 
     // Parse the fetched JSON
+    try limits.spendBytes(schema_json.len, err);
     var parse_err = json.ParseError.init();
     const ext_doc = json.parse(alloc, schema_json, .{}, &parse_err) catch |e| return propagateOom(e);
 
     // Compile the external schema. One that does not compile fails the whole
     // compilation: dropping it would leave its $refs unresolved, and those
     // accept any instance.
-    const ext_root = try compileNode(alloc, ext_doc.root, "", opts, err, 0);
+    const ext_root = try compileNode(alloc, ext_doc.root, "", limits, err, 0);
 
     // Collect identifiers from the external schema
-    try collectIdentifiers(alloc, ext_root, uri_base, anchors, dynamic_anchors, id_registry);
+    try collectIdentifiers(alloc, ext_root, uri_base, limits, err, anchors, dynamic_anchors, id_registry);
 
     // Recursively resolve external refs in the fetched schema
-    try resolveExternalRefs(alloc, ext_root, resolver, opts, err, anchors, dynamic_anchors, id_registry, fetched);
+    try resolveExternalRefs(alloc, ext_root, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
 }
 
 /// Resolve external $refs by fetching and compiling external schemas
@@ -221,7 +276,7 @@ fn resolveExternalRefs(
     alloc: std.mem.Allocator,
     node: *SchemaNode,
     resolver: Resolver,
-    opts: SchemaOptions,
+    limits: *CompileLimits,
     err: *ParseError,
     anchors: *std.StringHashMap(*SchemaNode),
     dynamic_anchors: *std.StringHashMap(*SchemaNode),
@@ -232,7 +287,7 @@ fn resolveExternalRefs(
     if (node.ref) |ref| {
         // Skip fragment-only refs
         if (ref.len > 0 and ref[0] != '#') {
-            try resolveExternalRef(alloc, ref, node.base_uri, resolver, opts, err, anchors, dynamic_anchors, id_registry, fetched);
+            try resolveExternalRef(alloc, ref, node.base_uri, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
         }
     }
 
@@ -240,35 +295,35 @@ fn resolveExternalRefs(
     if (node.defs) |defs| {
         var it = defs.iterator();
         while (it.next()) |entry| {
-            try resolveExternalRefs(alloc, entry.value_ptr.*, resolver, opts, err, anchors, dynamic_anchors, id_registry, fetched);
+            try resolveExternalRefs(alloc, entry.value_ptr.*, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
         }
     }
     if (node.properties) |props| {
         var it = props.iterator();
         while (it.next()) |entry| {
-            try resolveExternalRefs(alloc, entry.value_ptr.*, resolver, opts, err, anchors, dynamic_anchors, id_registry, fetched);
+            try resolveExternalRefs(alloc, entry.value_ptr.*, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
         }
     }
-    if (node.items) |items| try resolveExternalRefs(alloc, items, resolver, opts, err, anchors, dynamic_anchors, id_registry, fetched);
-    if (node.prefix_items) |items| for (items) |item| try resolveExternalRefs(alloc, item, resolver, opts, err, anchors, dynamic_anchors, id_registry, fetched);
-    if (node.additional_properties) |ap| try resolveExternalRefs(alloc, ap, resolver, opts, err, anchors, dynamic_anchors, id_registry, fetched);
-    if (node.contains) |c| try resolveExternalRefs(alloc, c, resolver, opts, err, anchors, dynamic_anchors, id_registry, fetched);
-    if (node.all_of) |arr| for (arr) |s| try resolveExternalRefs(alloc, s, resolver, opts, err, anchors, dynamic_anchors, id_registry, fetched);
-    if (node.any_of) |arr| for (arr) |s| try resolveExternalRefs(alloc, s, resolver, opts, err, anchors, dynamic_anchors, id_registry, fetched);
-    if (node.one_of) |arr| for (arr) |s| try resolveExternalRefs(alloc, s, resolver, opts, err, anchors, dynamic_anchors, id_registry, fetched);
-    if (node.not) |n| try resolveExternalRefs(alloc, n, resolver, opts, err, anchors, dynamic_anchors, id_registry, fetched);
-    if (node.if_schema) |i| try resolveExternalRefs(alloc, i, resolver, opts, err, anchors, dynamic_anchors, id_registry, fetched);
-    if (node.then_schema) |t| try resolveExternalRefs(alloc, t, resolver, opts, err, anchors, dynamic_anchors, id_registry, fetched);
-    if (node.else_schema) |e| try resolveExternalRefs(alloc, e, resolver, opts, err, anchors, dynamic_anchors, id_registry, fetched);
-    if (node.property_names) |pn| try resolveExternalRefs(alloc, pn, resolver, opts, err, anchors, dynamic_anchors, id_registry, fetched);
+    if (node.items) |items| try resolveExternalRefs(alloc, items, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
+    if (node.prefix_items) |items| for (items) |item| try resolveExternalRefs(alloc, item, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
+    if (node.additional_properties) |ap| try resolveExternalRefs(alloc, ap, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
+    if (node.contains) |c| try resolveExternalRefs(alloc, c, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
+    if (node.all_of) |arr| for (arr) |s| try resolveExternalRefs(alloc, s, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
+    if (node.any_of) |arr| for (arr) |s| try resolveExternalRefs(alloc, s, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
+    if (node.one_of) |arr| for (arr) |s| try resolveExternalRefs(alloc, s, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
+    if (node.not) |n| try resolveExternalRefs(alloc, n, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
+    if (node.if_schema) |i| try resolveExternalRefs(alloc, i, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
+    if (node.then_schema) |t| try resolveExternalRefs(alloc, t, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
+    if (node.else_schema) |e| try resolveExternalRefs(alloc, e, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
+    if (node.property_names) |pn| try resolveExternalRefs(alloc, pn, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
     if (node.dependent_schemas) |ds| {
         var it = ds.iterator();
         while (it.next()) |entry| {
-            try resolveExternalRefs(alloc, entry.value_ptr.*, resolver, opts, err, anchors, dynamic_anchors, id_registry, fetched);
+            try resolveExternalRefs(alloc, entry.value_ptr.*, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
         }
     }
-    if (node.unevaluated_items) |ui| try resolveExternalRefs(alloc, ui, resolver, opts, err, anchors, dynamic_anchors, id_registry, fetched);
-    if (node.unevaluated_properties) |up| try resolveExternalRefs(alloc, up, resolver, opts, err, anchors, dynamic_anchors, id_registry, fetched);
+    if (node.unevaluated_items) |ui| try resolveExternalRefs(alloc, ui, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
+    if (node.unevaluated_properties) |up| try resolveExternalRefs(alloc, up, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
 }
 
 /// Collect $id, $anchor, and $dynamicAnchor values with proper base URI resolution
@@ -276,6 +331,8 @@ fn collectIdentifiers(
     alloc: std.mem.Allocator,
     node: *SchemaNode,
     base_uri: []const u8,
+    limits: *CompileLimits,
+    err: *ParseError,
     anchors: *std.StringHashMap(*SchemaNode),
     dynamic_anchors: *std.StringHashMap(*SchemaNode),
     id_registry: *std.StringHashMap(*SchemaNode),
@@ -284,6 +341,7 @@ fn collectIdentifiers(
     var current_base = base_uri;
     if (node.id) |id| {
         // Resolve $id against current base URI
+        try limits.spend(base_uri.len + id.len, err);
         const resolved_id = try resolveIdUri(alloc, base_uri, id);
         current_base = resolved_id;
         try id_registry.put(resolved_id, node);
@@ -294,6 +352,7 @@ fn collectIdentifiers(
 
     // Register anchors with their full URI (base + #anchor)
     if (node.anchor) |anch| {
+        try limits.spend((current_base.len + anch.len) / 4, err);
         // Store both plain anchor and full URI form
         try anchors.put(anch, node);
         if (current_base.len > 0) {
@@ -302,6 +361,7 @@ fn collectIdentifiers(
         }
     }
     if (node.dynamic_anchor) |danch| {
+        try limits.spend((current_base.len + danch.len) / 4, err);
         // Only register plain anchor if not already registered (outermost wins per $dynamicRef spec)
         if (!dynamic_anchors.contains(danch)) {
             try dynamic_anchors.put(danch, node);
@@ -317,35 +377,35 @@ fn collectIdentifiers(
     if (node.defs) |defs| {
         var it = defs.iterator();
         while (it.next()) |entry| {
-            try collectIdentifiers(alloc, entry.value_ptr.*, current_base, anchors, dynamic_anchors, id_registry);
+            try collectIdentifiers(alloc, entry.value_ptr.*, current_base, limits, err, anchors, dynamic_anchors, id_registry);
         }
     }
     if (node.properties) |props| {
         var it = props.iterator();
         while (it.next()) |entry| {
-            try collectIdentifiers(alloc, entry.value_ptr.*, current_base, anchors, dynamic_anchors, id_registry);
+            try collectIdentifiers(alloc, entry.value_ptr.*, current_base, limits, err, anchors, dynamic_anchors, id_registry);
         }
     }
-    if (node.items) |items| try collectIdentifiers(alloc, items, current_base, anchors, dynamic_anchors, id_registry);
-    if (node.prefix_items) |items| for (items) |item| try collectIdentifiers(alloc, item, current_base, anchors, dynamic_anchors, id_registry);
-    if (node.additional_properties) |ap| try collectIdentifiers(alloc, ap, current_base, anchors, dynamic_anchors, id_registry);
-    if (node.contains) |c| try collectIdentifiers(alloc, c, current_base, anchors, dynamic_anchors, id_registry);
-    if (node.all_of) |arr| for (arr) |s| try collectIdentifiers(alloc, s, current_base, anchors, dynamic_anchors, id_registry);
-    if (node.any_of) |arr| for (arr) |s| try collectIdentifiers(alloc, s, current_base, anchors, dynamic_anchors, id_registry);
-    if (node.one_of) |arr| for (arr) |s| try collectIdentifiers(alloc, s, current_base, anchors, dynamic_anchors, id_registry);
-    if (node.not) |n| try collectIdentifiers(alloc, n, current_base, anchors, dynamic_anchors, id_registry);
-    if (node.if_schema) |i| try collectIdentifiers(alloc, i, current_base, anchors, dynamic_anchors, id_registry);
-    if (node.then_schema) |t| try collectIdentifiers(alloc, t, current_base, anchors, dynamic_anchors, id_registry);
-    if (node.else_schema) |e| try collectIdentifiers(alloc, e, current_base, anchors, dynamic_anchors, id_registry);
-    if (node.property_names) |pn| try collectIdentifiers(alloc, pn, current_base, anchors, dynamic_anchors, id_registry);
+    if (node.items) |items| try collectIdentifiers(alloc, items, current_base, limits, err, anchors, dynamic_anchors, id_registry);
+    if (node.prefix_items) |items| for (items) |item| try collectIdentifiers(alloc, item, current_base, limits, err, anchors, dynamic_anchors, id_registry);
+    if (node.additional_properties) |ap| try collectIdentifiers(alloc, ap, current_base, limits, err, anchors, dynamic_anchors, id_registry);
+    if (node.contains) |c| try collectIdentifiers(alloc, c, current_base, limits, err, anchors, dynamic_anchors, id_registry);
+    if (node.all_of) |arr| for (arr) |s| try collectIdentifiers(alloc, s, current_base, limits, err, anchors, dynamic_anchors, id_registry);
+    if (node.any_of) |arr| for (arr) |s| try collectIdentifiers(alloc, s, current_base, limits, err, anchors, dynamic_anchors, id_registry);
+    if (node.one_of) |arr| for (arr) |s| try collectIdentifiers(alloc, s, current_base, limits, err, anchors, dynamic_anchors, id_registry);
+    if (node.not) |n| try collectIdentifiers(alloc, n, current_base, limits, err, anchors, dynamic_anchors, id_registry);
+    if (node.if_schema) |i| try collectIdentifiers(alloc, i, current_base, limits, err, anchors, dynamic_anchors, id_registry);
+    if (node.then_schema) |t| try collectIdentifiers(alloc, t, current_base, limits, err, anchors, dynamic_anchors, id_registry);
+    if (node.else_schema) |e| try collectIdentifiers(alloc, e, current_base, limits, err, anchors, dynamic_anchors, id_registry);
+    if (node.property_names) |pn| try collectIdentifiers(alloc, pn, current_base, limits, err, anchors, dynamic_anchors, id_registry);
     if (node.dependent_schemas) |ds| {
         var it = ds.iterator();
         while (it.next()) |entry| {
-            try collectIdentifiers(alloc, entry.value_ptr.*, current_base, anchors, dynamic_anchors, id_registry);
+            try collectIdentifiers(alloc, entry.value_ptr.*, current_base, limits, err, anchors, dynamic_anchors, id_registry);
         }
     }
-    if (node.unevaluated_items) |ui| try collectIdentifiers(alloc, ui, current_base, anchors, dynamic_anchors, id_registry);
-    if (node.unevaluated_properties) |up| try collectIdentifiers(alloc, up, current_base, anchors, dynamic_anchors, id_registry);
+    if (node.unevaluated_items) |ui| try collectIdentifiers(alloc, ui, current_base, limits, err, anchors, dynamic_anchors, id_registry);
+    if (node.unevaluated_properties) |up| try collectIdentifiers(alloc, up, current_base, limits, err, anchors, dynamic_anchors, id_registry);
 }
 
 /// Resolve a $id URI against a base URI
@@ -377,15 +437,14 @@ fn resolveIdUri(alloc: std.mem.Allocator, base: []const u8, id: []const u8) ![]c
     return try aw.toOwnedSlice();
 }
 
-fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, opts: SchemaOptions, err: *ParseError, sdepth: u16) !*SchemaNode {
+fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, limits: *CompileLimits, err: *ParseError, sdepth: u16) CompileError!*SchemaNode {
     // Defense-in-depth (NQUAL): bound the STRUCTURAL recursion depth so a
     // hand-built, pathologically deep schema tree fails compilation cleanly
     // rather than overflowing the native stack. Parsed schemas can never reach
     // this because the parser caps nesting well below `max_schema_depth`.
-    if (sdepth > max_schema_depth) {
-        err.* = .{ .code = .SchemaLimit, .line = 1, .col = 1, .offset = 0 };
-        return error.JsonParse;
-    }
+    if (sdepth > max_schema_depth) return schemaLimit(err);
+    // The caller has a copy of the location as well.
+    try limits.spend((@sizeOf(SchemaNode) + 2 * location.len) / 4, err);
 
     const node = try a.create(SchemaNode);
     node.* = .{ .location = try a.dupe(u8, location) };
@@ -435,7 +494,7 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, opts: Schem
                         // pattern) is a schema-compile error, not a raw error to
                         // propagate. Report it through the `err` out-param like
                         // every other schema-invalid failure (NQUAL-003).
-                        re.* = regex_mod.Regex.compile(m.v.str, a) catch |e| return regexCompileError(e, err);
+                        re.* = regex_mod.Regex.compileWithin(m.v.str, a, limits.scratch, &limits.work) catch |e| return regexCompileError(e, err);
                         node.pattern = re;
                     }
                 } else if (std.mem.eql(u8, m.k, "format")) {
@@ -448,19 +507,19 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, opts: Schem
                     if (m.v == .bool) node.unique_items = m.v.bool;
                 } else if (std.mem.eql(u8, m.k, "items")) {
                     const loc = try pointer.append(location, "items", a);
-                    node.items = try compileNode(a, m.v, loc, opts, err, sdepth + 1);
+                    node.items = try compileNode(a, m.v, loc, limits, err, sdepth + 1);
                 } else if (std.mem.eql(u8, m.k, "prefixItems")) {
                     if (m.v == .arr) {
                         var prefix: std.ArrayList(*SchemaNode) = .empty;
                         for (m.v.arr, 0..) |item, i| {
                             const loc = try pointer.appendIndex(location, i, a);
-                            try prefix.append(a, try compileNode(a, item, loc, opts, err, sdepth + 1));
+                            try prefix.append(a, try compileNode(a, item, loc, limits, err, sdepth + 1));
                         }
                         node.prefix_items = try prefix.toOwnedSlice(a);
                     }
                 } else if (std.mem.eql(u8, m.k, "contains")) {
                     const loc = try pointer.append(location, "contains", a);
-                    node.contains = try compileNode(a, m.v, loc, opts, err, sdepth + 1);
+                    node.contains = try compileNode(a, m.v, loc, limits, err, sdepth + 1);
                 } else if (std.mem.eql(u8, m.k, "minContains")) {
                     if (m.v == .num) node.min_contains = parseIntKeyword(m.v.num);
                 } else if (std.mem.eql(u8, m.k, "maxContains")) {
@@ -482,7 +541,7 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, opts: Schem
                         var props = std.StringHashMap(*SchemaNode).init(a);
                         for (m.v.obj) |prop| {
                             const loc = try std.fmt.allocPrint(a, "{s}/properties/{s}", .{ location, prop.k });
-                            try props.put(try a.dupe(u8, prop.k), try compileNode(a, prop.v, loc, opts, err, sdepth + 1));
+                            try props.put(try a.dupe(u8, prop.k), try compileNode(a, prop.v, loc, limits, err, sdepth + 1));
                         }
                         node.properties = props;
                     }
@@ -495,21 +554,21 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, opts: Schem
                             // patternProperties key is a schema-compile error,
                             // reported via `err` rather than propagated raw
                             // (NQUAL-003).
-                            re.* = regex_mod.Regex.compile(prop.k, a) catch |e| return regexCompileError(e, err);
+                            re.* = regex_mod.Regex.compileWithin(prop.k, a, limits.scratch, &limits.work) catch |e| return regexCompileError(e, err);
                             const loc = try pointer.append(location, prop.k, a);
                             try patterns.append(a, .{
                                 .pattern = re,
-                                .schema = try compileNode(a, prop.v, loc, opts, err, sdepth + 1),
+                                .schema = try compileNode(a, prop.v, loc, limits, err, sdepth + 1),
                             });
                         }
                         node.pattern_properties = try patterns.toOwnedSlice(a);
                     }
                 } else if (std.mem.eql(u8, m.k, "additionalProperties")) {
                     const loc = try pointer.append(location, "additionalProperties", a);
-                    node.additional_properties = try compileNode(a, m.v, loc, opts, err, sdepth + 1);
+                    node.additional_properties = try compileNode(a, m.v, loc, limits, err, sdepth + 1);
                 } else if (std.mem.eql(u8, m.k, "propertyNames")) {
                     const loc = try pointer.append(location, "propertyNames", a);
-                    node.property_names = try compileNode(a, m.v, loc, opts, err, sdepth + 1);
+                    node.property_names = try compileNode(a, m.v, loc, limits, err, sdepth + 1);
                 } else if (std.mem.eql(u8, m.k, "dependentRequired")) {
                     if (m.v == .obj) {
                         var dep_req = std.StringHashMap([]const []const u8).init(a);
@@ -529,7 +588,7 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, opts: Schem
                         var dep_sch = std.StringHashMap(*SchemaNode).init(a);
                         for (m.v.obj) |dep| {
                             const loc = try pointer.append(location, dep.k, a);
-                            try dep_sch.put(try a.dupe(u8, dep.k), try compileNode(a, dep.v, loc, opts, err, sdepth + 1));
+                            try dep_sch.put(try a.dupe(u8, dep.k), try compileNode(a, dep.v, loc, limits, err, sdepth + 1));
                         }
                         node.dependent_schemas = dep_sch;
                     }
@@ -538,7 +597,7 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, opts: Schem
                         var schemas: std.ArrayList(*SchemaNode) = .empty;
                         for (m.v.arr, 0..) |s, i| {
                             const loc = try pointer.appendIndex(location, i, a);
-                            try schemas.append(a, try compileNode(a, s, loc, opts, err, sdepth + 1));
+                            try schemas.append(a, try compileNode(a, s, loc, limits, err, sdepth + 1));
                         }
                         node.all_of = try schemas.toOwnedSlice(a);
                     }
@@ -547,7 +606,7 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, opts: Schem
                         var schemas: std.ArrayList(*SchemaNode) = .empty;
                         for (m.v.arr, 0..) |s, i| {
                             const loc = try pointer.appendIndex(location, i, a);
-                            try schemas.append(a, try compileNode(a, s, loc, opts, err, sdepth + 1));
+                            try schemas.append(a, try compileNode(a, s, loc, limits, err, sdepth + 1));
                         }
                         node.any_of = try schemas.toOwnedSlice(a);
                     }
@@ -556,34 +615,34 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, opts: Schem
                         var schemas: std.ArrayList(*SchemaNode) = .empty;
                         for (m.v.arr, 0..) |s, i| {
                             const loc = try pointer.appendIndex(location, i, a);
-                            try schemas.append(a, try compileNode(a, s, loc, opts, err, sdepth + 1));
+                            try schemas.append(a, try compileNode(a, s, loc, limits, err, sdepth + 1));
                         }
                         node.one_of = try schemas.toOwnedSlice(a);
                     }
                 } else if (std.mem.eql(u8, m.k, "not")) {
                     const loc = try pointer.append(location, "not", a);
-                    node.not = try compileNode(a, m.v, loc, opts, err, sdepth + 1);
+                    node.not = try compileNode(a, m.v, loc, limits, err, sdepth + 1);
                 } else if (std.mem.eql(u8, m.k, "if")) {
                     const loc = try pointer.append(location, "if", a);
-                    node.if_schema = try compileNode(a, m.v, loc, opts, err, sdepth + 1);
+                    node.if_schema = try compileNode(a, m.v, loc, limits, err, sdepth + 1);
                 } else if (std.mem.eql(u8, m.k, "then")) {
                     const loc = try pointer.append(location, "then", a);
-                    node.then_schema = try compileNode(a, m.v, loc, opts, err, sdepth + 1);
+                    node.then_schema = try compileNode(a, m.v, loc, limits, err, sdepth + 1);
                 } else if (std.mem.eql(u8, m.k, "else")) {
                     const loc = try pointer.append(location, "else", a);
-                    node.else_schema = try compileNode(a, m.v, loc, opts, err, sdepth + 1);
+                    node.else_schema = try compileNode(a, m.v, loc, limits, err, sdepth + 1);
                 } else if (std.mem.eql(u8, m.k, "unevaluatedItems")) {
                     const loc = try pointer.append(location, "unevaluatedItems", a);
-                    node.unevaluated_items = try compileNode(a, m.v, loc, opts, err, sdepth + 1);
+                    node.unevaluated_items = try compileNode(a, m.v, loc, limits, err, sdepth + 1);
                 } else if (std.mem.eql(u8, m.k, "unevaluatedProperties")) {
                     const loc = try pointer.append(location, "unevaluatedProperties", a);
-                    node.unevaluated_properties = try compileNode(a, m.v, loc, opts, err, sdepth + 1);
+                    node.unevaluated_properties = try compileNode(a, m.v, loc, limits, err, sdepth + 1);
                 } else if (std.mem.eql(u8, m.k, "$defs")) {
                     if (m.v == .obj) {
                         var defs = std.StringHashMap(*SchemaNode).init(a);
                         for (m.v.obj) |def| {
                             const loc = try std.fmt.allocPrint(a, "{s}/$defs/{s}", .{ location, def.k });
-                            try defs.put(try a.dupe(u8, def.k), try compileNode(a, def.v, loc, opts, err, sdepth + 1));
+                            try defs.put(try a.dupe(u8, def.k), try compileNode(a, def.v, loc, limits, err, sdepth + 1));
                         }
                         node.defs = defs;
                     }
@@ -600,9 +659,10 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, opts: Schem
 
 /// A pattern the engine rejects makes the schema invalid; running out of memory
 /// says nothing about the schema and is returned as it is.
-fn regexCompileError(e: error{ InvalidPattern, OutOfMemory }, err: *ParseError) CompileError {
+fn regexCompileError(e: error{ InvalidPattern, OutOfMemory, WorkLimit }, err: *ParseError) CompileError {
     switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.WorkLimit => return schemaLimit(err),
         error.InvalidPattern => {
             err.* = .{ .code = .SchemaInvalid, .line = 1, .col = 1, .offset = 0 };
             return error.JsonParse;
@@ -2885,4 +2945,72 @@ test "SONNY-8483: unique items are compared by value" {
         try std.testing.expectEqual(case.unique, unique);
         try std.testing.expectEqual(unique, try verdict("{\"uniqueItems\":true}", doc.root, .{}));
     }
+}
+
+/// Compile `schema_json` and return the code of the error, if any.
+fn compileCode(a: std.mem.Allocator, schema_json: []const u8, opts: SchemaOptions, resolver: ?Resolver) !?json.ErrorCode {
+    var err = json.ParseError.init();
+    var doc = try json.parse(std.testing.allocator, schema_json, .{}, &err);
+    defer doc.deinit();
+    var compiled = compile(a, &doc, opts, resolver, &err) catch |e| switch (e) {
+        error.JsonParse => return err.code,
+        else => |other| return other,
+    };
+    compiled.deinit();
+    return null;
+}
+
+test "SONNY-8483: the patterns of a schema share one budget" {
+    const a = std.testing.allocator;
+    const entry = "{\"pattern\":\"(a{1000}){99}\"}";
+    const schema_json = "{\"allOf\":[" ++ entry ++ ("," ++ entry) ** 999 ++ "]}";
+    // The limit applies before 256 MiB are in use.
+    var limited: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .{ .requested_memory_limit = 256 * 1024 * 1024 };
+    defer std.debug.assert(limited.deinit() == .ok);
+    try std.testing.expectEqual(.SchemaLimit, try compileCode(limited.allocator(), schema_json, .{}, null));
+    try std.testing.expectEqual(null, try compileCode(a, entry, .{}, null));
+}
+
+test "SONNY-8483: external schemas share the limits of the schema" {
+    const a = std.testing.allocator;
+    const Serve = struct {
+        fn resolve(_: *anyopaque, uri: []const u8, alloc: std.mem.Allocator) anyerror![]const u8 {
+            // Each refers to the next one.
+            const i = try std.fmt.parseInt(usize, uri["https://a.example/".len..], 10);
+            return std.fmt.allocPrint(alloc, "{{\"$id\":\"{s}\",\"pattern\":\"(a{{1000}}){{9}}\",\"not\":{{\"$ref\":\"https://a.example/{d}\"}}}}", .{ uri, (i + 1) % 50 });
+        }
+    };
+    var unused: u8 = 0;
+    const resolver: Resolver = .{ .ctx = &unused, .resolve = Serve.resolve };
+    const schema_json = "{\"$ref\":\"https://a.example/0\"}";
+    try std.testing.expectEqual(null, try compileCode(a, schema_json, .{}, resolver));
+    try std.testing.expectEqual(.SchemaLimit, try compileCode(a, schema_json, .{ .max_schema_work = 1_000_000 }, resolver));
+    try std.testing.expectEqual(.SchemaLimit, try compileCode(a, schema_json, .{ .max_schema_bytes = 3000 }, resolver));
+}
+
+test "SONNY-8483: max_schema_bytes limits the size of a schema" {
+    const a = std.testing.allocator;
+    const schema_json = "{\"const\":\"" ++ "x" ** 1000 ++ "\"}";
+    try std.testing.expectEqual(null, try compileCode(a, schema_json, .{ .max_schema_bytes = schema_json.len }, null));
+    try std.testing.expectEqual(.SchemaLimit, try compileCode(a, schema_json, .{ .max_schema_bytes = 1000 }, null));
+}
+
+test "SONNY-8483: ordinary large schemas compile with the default options" {
+    const a = std.testing.allocator;
+    var schema_json: std.Io.Writer.Allocating = .init(a);
+    defer schema_json.deinit();
+    const w = &schema_json.writer;
+    // 2,000 definitions with ten properties each, 6,000 patterns
+    try w.writeAll("{\"$defs\":{\"last\":true");
+    for (0..2000) |i| {
+        try w.print(",\"Definition{d}\":{{\"type\":\"object\",\"properties\":{{\"p\":true", .{i});
+        for (0..10) |j| {
+            try w.print(",\"property{d}\":{{\"description\":\"A property of the definition\",\"type\":\"string\"", .{j});
+            if (j % 4 == 0) try w.writeAll(",\"pattern\":\"^[a-z][a-z0-9-]{0,62}(/[a-z]+)?$\"");
+            try w.writeAll("}");
+        }
+        try w.writeAll("}}");
+    }
+    try w.writeAll("}}");
+    try std.testing.expectEqual(null, try compileCode(a, schema_json.written(), .{}, null));
 }
