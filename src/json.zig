@@ -372,7 +372,12 @@ pub const SchemaOptions = struct {
     max_ref_depth: u16 = 64,
     max_errors: u16 = 8,
     format_assertion: bool = true,
+    /// Steps for matching one pattern against one string
     regex_max_steps: u32 = 1_000_000,
+    /// Steps for one whole validation, matching included; about what it takes
+    /// to compare two short values. `validate` returns `error.ValidationLimit`
+    /// when they are used up: there is no verdict then.
+    max_validation_steps: u64 = 100_000_000,
     /// Custom format validators (checked before built-in formats)
     custom_formats: ?[]const FormatValidator = null,
 };

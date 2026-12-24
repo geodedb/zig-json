@@ -1051,6 +1051,7 @@ pub const SchemaOptions = struct {
     max_errors: u16 = 8,
     format_assertion: bool = true,
     regex_max_steps: u32 = 1_000_000,
+    max_validation_steps: u64 = 100_000_000,
     custom_formats: ?[]const FormatValidator = null,
 };
 ```

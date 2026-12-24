@@ -37,7 +37,19 @@ pub const Regex = struct {
     }
 
     pub fn match(self: *const Regex, input: []const u8, max_steps: u32) !bool {
-        return try executeMatch(&self.compiled, input, max_steps);
+        var budget: Budget = .{ .remaining = max_steps };
+        return self.matchWithin(input, &budget);
+    }
+
+    /// Like `match`, but leaves what is left of the steps in `budget`.
+    pub fn matchWithin(self: *const Regex, input: []const u8, budget: *Budget) !bool {
+        return try executeMatch(&self.compiled, input, budget);
+    }
+
+    /// What preparing one match costs, in steps: the matcher clears one mark per
+    /// instruction. Not part of the budget of `match`.
+    pub fn setupSteps(self: *const Regex) u64 {
+        return self.compiled.instructions.len / 16;
     }
 
     pub fn deinit(self: *Regex, a: std.mem.Allocator) void {
@@ -743,7 +755,7 @@ fn scratchBytes(n_insts: usize) usize {
 /// This version scans the input left-to-right exactly once and seeds a fresh
 /// start thread at each position (so unanchored patterns still match anywhere),
 /// while a *single global* step counter bounds total work across all start
-/// positions. Exceeding `max_steps` returns `error.RegexLimit`.
+/// positions. Exceeding `budget` returns `error.RegexLimit`.
 ///
 /// PERF-0010: scratch is sized once and drawn from an on-stack
 /// `FixedBufferAllocator` when it fits (the common short-pattern case), removing
@@ -753,7 +765,7 @@ fn scratchBytes(n_insts: usize) usize {
 /// skipped — for a `^…`-anchored pattern that re-seeded thread always dies at
 /// the `anchor_start` guard (`sp != 0`), so skipping it is behavior-preserving
 /// while eliminating O(n) dead-thread epsilon closures.
-fn executeMatch(compiled: *const CompiledRegex, input: []const u8, max_steps: u32) !bool {
+fn executeMatch(compiled: *const CompiledRegex, input: []const u8, budget: *Budget) !bool {
     const n_insts = compiled.instructions.len;
 
     // Prefer an on-stack arena; fall back to the heap only for large programs.
@@ -787,11 +799,8 @@ fn executeMatch(compiled: *const CompiledRegex, input: []const u8, max_steps: u3
     // per-byte start re-seed is dead work and is skipped (PERF-0010).
     const anchored = n_insts > 0 and compiled.instructions[0].op == .anchor_start;
 
-    // One global budget, shared across every start position.
-    var budget = Budget{ .remaining = max_steps };
-
     // Seed the start thread at position 0.
-    try addState(compiled, a, &current, marks, generation, &work, 0, 0, input, &budget);
+    try addState(compiled, a, &current, marks, generation, &work, 0, 0, input, budget);
 
     var sp: usize = 0;
     while (true) {
@@ -805,7 +814,7 @@ fn executeMatch(compiled: *const CompiledRegex, input: []const u8, max_steps: u3
         if (anchored and current.items.len == 0) return false;
 
         next.clearRetainingCapacity();
-        // Every position costs at least one step, so `max_steps` runs out first.
+        // Every position costs at least one step, so the budget runs out first.
         generation = std.math.add(u32, generation, 1) catch return error.RegexLimit;
 
         const sym = decodeSymbol(input, sp);
@@ -816,22 +825,22 @@ fn executeMatch(compiled: *const CompiledRegex, input: []const u8, max_steps: u3
             switch (inst.op) {
                 .literal => {
                     if (c == inst.c) {
-                        try addState(compiled, a, &next, marks, generation, &work, pc + 1, sp + sym.len, input, &budget);
+                        try addState(compiled, a, &next, marks, generation, &work, pc + 1, sp + sym.len, input, budget);
                     }
                 },
                 .any_char => {
                     if (!isLineTerminator(c)) {
-                        try addState(compiled, a, &next, marks, generation, &work, pc + 1, sp + sym.len, input, &budget);
+                        try addState(compiled, a, &next, marks, generation, &work, pc + 1, sp + sym.len, input, budget);
                     }
                 },
                 .char_class => {
                     if (matchCharClass(c, inst.ranges.?)) {
-                        try addState(compiled, a, &next, marks, generation, &work, pc + 1, sp + sym.len, input, &budget);
+                        try addState(compiled, a, &next, marks, generation, &work, pc + 1, sp + sym.len, input, budget);
                     }
                 },
                 .neg_char_class => {
                     if (!matchCharClass(c, inst.ranges.?)) {
-                        try addState(compiled, a, &next, marks, generation, &work, pc + 1, sp + sym.len, input, &budget);
+                        try addState(compiled, a, &next, marks, generation, &work, pc + 1, sp + sym.len, input, budget);
                     }
                 },
                 else => {},
@@ -842,7 +851,7 @@ fn executeMatch(compiled: *const CompiledRegex, input: []const u8, max_steps: u3
         // pattern can begin matching at any offset. For `^`-anchored programs
         // this thread always dies at the `anchor_start` guard, so skip it.
         if (!anchored) {
-            try addState(compiled, a, &next, marks, generation, &work, 0, sp + sym.len, input, &budget);
+            try addState(compiled, a, &next, marks, generation, &work, 0, sp + sym.len, input, budget);
         }
 
         const tmp_list = current;
@@ -853,8 +862,9 @@ fn executeMatch(compiled: *const CompiledRegex, input: []const u8, max_steps: u3
     }
 }
 
-/// Shared, mutable step budget for a single `match()` call.
-const Budget = struct {
+/// Shared, mutable step budget for a single `match()` call, across every start
+/// position.
+pub const Budget = struct {
     remaining: u32,
 
     fn spend(self: *Budget) !void {
