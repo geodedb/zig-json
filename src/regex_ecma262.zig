@@ -5,8 +5,23 @@
 //!
 //! Implements a subset of ECMA-262 regex for JSON Schema pattern validation.
 //! Uses NFA-based execution with configurable step limit.
+//!
+//! Matching is by Unicode code point, as with the ECMA-262 `u` flag that JSON
+//! Schema recommends: `.`, a character class and a quantified literal each
+//! consume one code point, never one byte of it. A byte of the input that is
+//! not part of a valid UTF-8 sequence counts as one symbol that only `.` and
+//! negated classes match.
+//!
+//! Supported escapes, inside and outside classes: `\d \D \w \W \s \S`,
+//! `\t \n \v \f \r \0`, `\cX`, `\xHH`, `\uXXXX` (surrogate pairs combine),
+//! `\u{...}`, and a backslash before punctuation; `\b` is a word boundary
+//! outside a class and a backspace inside one, `\B` is valid outside only.
+//! Constructs the engine cannot execute (backreferences, lookaround, named
+//! groups, `\p{...}`) and unknown escapes fail to compile with
+//! `error.InvalidPattern`; they are never given another meaning.
 
 const std = @import("std");
+const unicode = @import("unicode.zig");
 
 pub const Regex = struct {
     pattern: []const u8,
@@ -38,15 +53,35 @@ const OpCode = enum {
     neg_char_class,
     anchor_start,
     anchor_end,
+    word_boundary,
+    not_word_boundary,
     split,
     jump,
     match_end,
 };
 
+/// An inclusive range of symbols: code points, or `invalid_byte_base + byte`
+/// for an input byte that is not valid UTF-8.
+const Range = [2]u21;
+
+const invalid_byte_base: u21 = 0x110000;
+const max_symbol: u21 = invalid_byte_base + 0xFF;
+
+// ECMA-262 CharacterClassEscape sets, sorted so they can be complemented.
+const digit_ranges = [_]Range{.{ '0', '9' }};
+const word_ranges = [_]Range{ .{ '0', '9' }, .{ 'A', 'Z' }, .{ '_', '_' }, .{ 'a', 'z' } };
+/// WhiteSpace and LineTerminator: TAB, LF, VT, FF, CR, U+FEFF, category Zs,
+/// U+2028 and U+2029.
+const space_ranges = [_]Range{
+    .{ 0x09, 0x0D },     .{ 0x20, 0x20 },     .{ 0xA0, 0xA0 },     .{ 0x1680, 0x1680 },
+    .{ 0x2000, 0x200A }, .{ 0x2028, 0x2029 }, .{ 0x202F, 0x202F }, .{ 0x205F, 0x205F },
+    .{ 0x3000, 0x3000 }, .{ 0xFEFF, 0xFEFF },
+};
+
 const Instruction = struct {
     op: OpCode,
-    c: u8 = 0,
-    ranges: ?[]const [2]u8 = null,
+    c: u21 = 0,
+    ranges: ?[]const Range = null,
     x: u32 = 0,
     y: u32 = 0,
 };
@@ -67,8 +102,8 @@ const CompiledRegex = struct {
 /// Without this cap a pattern such as `"a{1000000000}"` would expand to ~10^9
 /// `Instruction` structs (~40 GB) at compile time — a trivial OOM/DoS vector
 /// whenever a pattern is attacker-supplied (SEC-0005). Repetitions exceeding
-/// this bound are rejected with `error.InvalidPattern`. The value matches the
-/// pre-existing implicit `{n,}` ceiling so behavior is backwards-compatible.
+/// this bound are rejected with `error.InvalidPattern`. `{n,}` has no upper
+/// limit: it compiles to `n` copies followed by a `*` loop.
 const max_repeat: usize = 1000;
 
 /// Hard ceiling on the total number of compiled `Instruction`s in a program
@@ -354,6 +389,7 @@ const Parser = struct {
         }
 
         var max: usize = min;
+        var unbounded = false;
         if (self.peek() == ',') {
             self.pos += 1;
             if (self.peek()) |d0| {
@@ -367,10 +403,8 @@ const Parser = struct {
                         self.pos += 1;
                     }
                 } else {
-                    max = max_repeat; // {n,} -> {n, max_repeat}
+                    unbounded = true;
                 }
-            } else {
-                max = max_repeat;
             }
         }
 
@@ -403,6 +437,15 @@ const Parser = struct {
             try out.concat(self.a, &opt);
         }
 
+        // `{n,}`: any number of further copies.
+        if (unbounded) {
+            var copy = try self.cloneFrag(atom);
+            errdefer copy.deinit(self.a);
+            var star = try self.applyStar(&copy);
+            errdefer star.deinit(self.a);
+            try out.concat(self.a, &star);
+        }
+
         atom.deinit(self.a);
         return out;
     }
@@ -414,7 +457,8 @@ const Parser = struct {
         errdefer out.deinit(self.a);
         for (src.items.items) |inst| {
             var copy = inst;
-            if (inst.ranges) |r| copy.ranges = try self.a.dupe([2]u8, r);
+            if (inst.ranges) |r| copy.ranges = try self.a.dupe(Range, r);
+            errdefer if (copy.ranges) |r| self.a.free(r);
             try out.items.append(self.a, copy);
         }
         return out;
@@ -454,47 +498,53 @@ const Parser = struct {
             ')' => return error.InvalidPattern,
             '^' => {
                 self.pos += 1;
-                var f: Frag = .{};
-                errdefer f.deinit(self.a);
-                try f.append(self.a, .{ .op = .anchor_start });
-                return f;
+                return try self.single(.{ .op = .anchor_start });
             },
             '$' => {
                 self.pos += 1;
-                var f: Frag = .{};
-                errdefer f.deinit(self.a);
-                try f.append(self.a, .{ .op = .anchor_end });
-                return f;
+                return try self.single(.{ .op = .anchor_end });
             },
             '.' => {
                 self.pos += 1;
-                var f: Frag = .{};
-                errdefer f.deinit(self.a);
-                try f.append(self.a, .{ .op = .any_char });
-                return f;
+                return try self.single(.{ .op = .any_char });
             },
             '[' => return try self.parseCharClass(),
             '\\' => return try self.parseEscape(),
             '*', '+', '?' => return error.InvalidPattern, // quantifier with no atom
-            '{' => {
-                // A '{' that does not follow an atom is a literal brace.
-                self.pos += 1;
-                var f: Frag = .{};
-                errdefer f.deinit(self.a);
-                try f.append(self.a, .{ .op = .literal, .c = '{' });
-                return f;
-            },
-            else => {
-                self.pos += 1;
-                var f: Frag = .{};
-                errdefer f.deinit(self.a);
-                try f.append(self.a, .{ .op = .literal, .c = c });
-                return f;
-            },
+            // Anything else is a literal, including a '{' that does not follow
+            // an atom.
+            else => return try self.single(.{ .op = .literal, .c = try self.readCodePoint() }),
         }
     }
 
-    fn parseCharClass(self: *Parser) !Frag {
+    /// A fragment of one instruction that owns no `ranges`.
+    fn single(self: *Parser, inst: Instruction) ParseError!Frag {
+        var f: Frag = .{};
+        try f.append(self.a, inst);
+        return f;
+    }
+
+    /// A fragment that matches one symbol in (or, if `negated`, not in) a copy
+    /// of `ranges`.
+    fn classFrag(self: *Parser, negated: bool, ranges: []const Range) ParseError!Frag {
+        const owned = try self.a.dupe(Range, ranges);
+        errdefer self.a.free(owned);
+        return self.single(.{
+            .op = if (negated) .neg_char_class else .char_class,
+            .ranges = owned,
+        });
+    }
+
+    /// Consume one code point of the pattern.
+    fn readCodePoint(self: *Parser) ParseError!u21 {
+        if (self.pos >= self.pattern.len) return error.InvalidPattern;
+        const sym = decodeSymbol(self.pattern, self.pos);
+        if (sym.value >= invalid_byte_base) return error.InvalidPattern;
+        self.pos += sym.len;
+        return sym.value;
+    }
+
+    fn parseCharClass(self: *Parser) ParseError!Frag {
         self.pos += 1; // consume '['
         var negated = false;
         if (self.peek() == '^') {
@@ -502,76 +552,189 @@ const Parser = struct {
             self.pos += 1;
         }
 
-        var ranges: std.ArrayList([2]u8) = .empty;
-        errdefer ranges.deinit(self.a);
+        var ranges: std.ArrayList(Range) = .empty;
+        defer ranges.deinit(self.a);
 
-        while (self.peek()) |ch| {
-            if (ch == ']') break;
-            const start = ch;
-            self.pos += 1;
-
-            if (self.pos + 1 < self.pattern.len and self.pattern[self.pos] == '-' and self.pattern[self.pos + 1] != ']') {
+        while (true) {
+            const c = self.peek() orelse return error.InvalidPattern; // no closing ']'
+            if (c == ']') {
                 self.pos += 1;
-                const end = self.pattern[self.pos];
-                self.pos += 1;
-                try ranges.append(self.a, .{ start, end });
+                break;
+            }
+            const lo = try self.parseClassAtom(&ranges);
+            const is_range = self.peek() == '-' and
+                self.pos + 1 < self.pattern.len and self.pattern[self.pos + 1] != ']';
+            if (!is_range) {
+                if (lo) |cp| try ranges.append(self.a, .{ cp, cp });
+                continue;
+            }
+            self.pos += 1; // consume '-'
+            const hi = try self.parseClassAtom(&ranges);
+            if (lo != null and hi != null) {
+                if (hi.? < lo.?) return error.InvalidPattern;
+                try ranges.append(self.a, .{ lo.?, hi.? });
             } else {
-                try ranges.append(self.a, .{ start, start });
+                // A set such as `\w` cannot bound a range; `[\w-.]` is the
+                // set, '-' and '.' (ECMA-262 Annex B).
+                try ranges.append(self.a, .{ '-', '-' });
+                if (lo) |cp| try ranges.append(self.a, .{ cp, cp });
+                if (hi) |cp| try ranges.append(self.a, .{ cp, cp });
             }
         }
 
-        if (self.peek() == ']') self.pos += 1;
-
-        var f: Frag = .{};
-        errdefer f.deinit(self.a);
-        try f.items.append(self.a, .{
-            .op = if (negated) .neg_char_class else .char_class,
-            .ranges = try ranges.toOwnedSlice(self.a),
-        });
-        return f;
+        return self.classFrag(negated, ranges.items);
     }
 
-    fn parseEscape(self: *Parser) !Frag {
+    /// Parse one class member. Returns its code point; a set escape is added to
+    /// `ranges` and returns null.
+    fn parseClassAtom(self: *Parser, ranges: *std.ArrayList(Range)) ParseError!?u21 {
+        if (self.peek() != '\\') return try self.readCodePoint();
+        switch (try self.parseEscapeSequence(true)) {
+            .code_point => |cp| return cp,
+            .set => |set| {
+                if (!set.negated) {
+                    try ranges.appendSlice(self.a, set.ranges);
+                    return null;
+                }
+                var next: u21 = 0;
+                for (set.ranges) |r| {
+                    if (r[0] > next) try ranges.append(self.a, .{ next, r[0] - 1 });
+                    next = r[1] + 1;
+                }
+                try ranges.append(self.a, .{ next, max_symbol });
+                return null;
+            },
+            .word_boundary, .not_word_boundary => return error.InvalidPattern,
+        }
+    }
+
+    fn parseEscape(self: *Parser) ParseError!Frag {
+        return switch (try self.parseEscapeSequence(false)) {
+            .code_point => |cp| self.single(.{ .op = .literal, .c = cp }),
+            .set => |set| self.classFrag(set.negated, set.ranges),
+            .word_boundary => self.single(.{ .op = .word_boundary }),
+            .not_word_boundary => self.single(.{ .op = .not_word_boundary }),
+        };
+    }
+
+    const Escape = union(enum) {
+        code_point: u21,
+        set: struct { ranges: []const Range, negated: bool },
+        word_boundary,
+        not_word_boundary,
+    };
+
+    /// Parse the escape sequence at `self.pos` (the backslash).
+    fn parseEscapeSequence(self: *Parser, in_class: bool) ParseError!Escape {
         self.pos += 1; // consume '\'
-        const escaped = self.peek() orelse return error.InvalidPattern;
+        const c = self.peek() orelse return error.InvalidPattern;
+        // Backslash before punctuation or a non-ASCII character stands for
+        // that character.
+        if (!std.ascii.isAlphanumeric(c)) return .{ .code_point = try self.readCodePoint() };
         self.pos += 1;
 
-        var f: Frag = .{};
-        errdefer f.deinit(self.a);
-
-        switch (escaped) {
-            'd' => try f.items.append(self.a, .{
-                .op = .char_class,
-                .ranges = try self.a.dupe([2]u8, &[_][2]u8{.{ '0', '9' }}),
-            }),
-            'D' => try f.items.append(self.a, .{
-                .op = .neg_char_class,
-                .ranges = try self.a.dupe([2]u8, &[_][2]u8{.{ '0', '9' }}),
-            }),
-            'w' => try f.items.append(self.a, .{
-                .op = .char_class,
-                .ranges = try self.a.dupe([2]u8, &[_][2]u8{ .{ 'a', 'z' }, .{ 'A', 'Z' }, .{ '0', '9' }, .{ '_', '_' } }),
-            }),
-            'W' => try f.items.append(self.a, .{
-                .op = .neg_char_class,
-                .ranges = try self.a.dupe([2]u8, &[_][2]u8{ .{ 'a', 'z' }, .{ 'A', 'Z' }, .{ '0', '9' }, .{ '_', '_' } }),
-            }),
-            's' => try f.items.append(self.a, .{
-                .op = .char_class,
-                .ranges = try self.a.dupe([2]u8, &[_][2]u8{ .{ ' ', ' ' }, .{ '\t', '\t' }, .{ '\n', '\n' }, .{ '\r', '\r' } }),
-            }),
-            'S' => try f.items.append(self.a, .{
-                .op = .neg_char_class,
-                .ranges = try self.a.dupe([2]u8, &[_][2]u8{ .{ ' ', ' ' }, .{ '\t', '\t' }, .{ '\n', '\n' }, .{ '\r', '\r' } }),
-            }),
-            'n' => try f.items.append(self.a, .{ .op = .literal, .c = '\n' }),
-            'r' => try f.items.append(self.a, .{ .op = .literal, .c = '\r' }),
-            't' => try f.items.append(self.a, .{ .op = .literal, .c = '\t' }),
-            else => try f.items.append(self.a, .{ .op = .literal, .c = escaped }),
+        switch (c) {
+            'd', 'D' => return .{ .set = .{ .ranges = &digit_ranges, .negated = c == 'D' } },
+            'w', 'W' => return .{ .set = .{ .ranges = &word_ranges, .negated = c == 'W' } },
+            's', 'S' => return .{ .set = .{ .ranges = &space_ranges, .negated = c == 'S' } },
+            'b' => return if (in_class) .{ .code_point = 0x08 } else .word_boundary,
+            'B' => return if (in_class) error.InvalidPattern else .not_word_boundary,
+            't' => return .{ .code_point = '\t' },
+            'n' => return .{ .code_point = '\n' },
+            'v' => return .{ .code_point = 0x0B },
+            'f' => return .{ .code_point = 0x0C },
+            'r' => return .{ .code_point = '\r' },
+            '0' => {
+                // `\0` is NUL; followed by a digit it would be an octal escape.
+                if (std.ascii.isDigit(self.peek() orelse 0)) return error.InvalidPattern;
+                return .{ .code_point = 0 };
+            },
+            'c' => {
+                const letter = self.peek() orelse return error.InvalidPattern;
+                if (!std.ascii.isAlphabetic(letter)) return error.InvalidPattern;
+                self.pos += 1;
+                return .{ .code_point = letter % 32 };
+            },
+            'x' => return .{ .code_point = try self.parseHex(2) },
+            'u' => return .{ .code_point = try self.parseUnicodeEscape() },
+            // Backreferences (`\1`, `\k<n>`), property escapes (`\p`, `\P`) and
+            // letters without a meaning in ECMA-262.
+            else => return error.InvalidPattern,
         }
-        return f;
+    }
+
+    /// Consume exactly `n` (2 or 4) hex digits.
+    fn parseHex(self: *Parser, comptime n: usize) ParseError!u21 {
+        if (self.pattern.len - self.pos < n) return error.InvalidPattern;
+        const digits = self.pattern[self.pos..][0..n];
+        const value = (if (n == 2) unicode.parseHex2(digits) else unicode.parseHex4(digits)) orelse
+            return error.InvalidPattern;
+        self.pos += n;
+        return value;
+    }
+
+    /// Parse what follows `\u`: `{H...}` or `XXXX`, where a lead and a trail
+    /// surrogate form one code point. A lone surrogate is accepted but matches
+    /// nothing, since UTF-8 cannot encode it.
+    fn parseUnicodeEscape(self: *Parser) ParseError!u21 {
+        if (self.peek() == '{') {
+            self.pos += 1;
+            const start = self.pos;
+            var value: u21 = 0;
+            while (self.peek()) |d| : (self.pos += 1) {
+                const digit = unicode.hexDigitValue(d) orelse break;
+                // At most 0x10FFFF * 16 + 15 would overflow u21; check first.
+                if (value > 0x10FFFF >> 4) return error.InvalidPattern;
+                value = value << 4 | digit;
+            }
+            if (self.pos == start or self.peek() != '}') return error.InvalidPattern;
+            self.pos += 1;
+            return value;
+        }
+
+        const lead = try self.parseHex(4);
+        if (lead < 0xD800 or lead > 0xDBFF) return lead;
+        if (!std.mem.startsWith(u8, self.pattern[self.pos..], "\\u")) return lead;
+        const after_lead = self.pos;
+        self.pos += 2;
+        const trail = self.parseHex(4) catch 0;
+        if (trail < 0xDC00 or trail > 0xDFFF) {
+            self.pos = after_lead; // not a pair: parse it on its own
+            return lead;
+        }
+        return 0x10000 + ((lead - 0xD800) << 10 | (trail - 0xDC00));
     }
 };
+
+const Symbol = struct { value: u21, len: usize };
+
+/// Decode the symbol at `pos` (`pos < input.len`).
+fn decodeSymbol(input: []const u8, pos: usize) Symbol {
+    const first = input[pos];
+    if (first < 0x80) return .{ .value = first, .len = 1 };
+    const invalid: Symbol = .{ .value = invalid_byte_base + first, .len = 1 };
+    const len = unicode.utf8SeqLen(first) catch return invalid;
+    if (input.len - pos < len) return invalid;
+    const seq = input[pos..][0..len];
+    if (!unicode.isValidUtf8Seq(seq)) return invalid;
+    return .{ .value = unicode.decodeUtf8(seq) catch return invalid, .len = len };
+}
+
+/// ECMA-262 LineTerminator, which `.` does not match.
+fn isLineTerminator(symbol: u21) bool {
+    return switch (symbol) {
+        '\n', '\r', 0x2028, 0x2029 => true,
+        else => false,
+    };
+}
+
+/// `\b`: exactly one side of `sp` is a word character. Word characters are
+/// ASCII, so looking at the adjacent bytes is enough.
+fn isWordBoundary(input: []const u8, sp: usize) bool {
+    const before = sp > 0 and matchCharClass(input[sp - 1], &word_ranges);
+    const after = sp < input.len and matchCharClass(input[sp], &word_ranges);
+    return before != after;
+}
 
 fn compilePattern(pattern: []const u8, a: std.mem.Allocator) !CompiledRegex {
     var parser: Parser = .{ .pattern = pattern, .a = a };
@@ -659,7 +822,7 @@ fn executeMatch(compiled: *const CompiledRegex, input: []const u8, max_steps: u3
 
     @memset(in_current, false);
     // Seed the start thread at position 0.
-    try addState(compiled, a, &current, in_current, &work, 0, 0, input.len, &budget);
+    try addState(compiled, a, &current, in_current, &work, 0, 0, input, &budget);
 
     var sp: usize = 0;
     while (true) {
@@ -673,29 +836,30 @@ fn executeMatch(compiled: *const CompiledRegex, input: []const u8, max_steps: u3
         next.clearRetainingCapacity();
         @memset(in_next, false);
 
-        const c = input[sp];
+        const sym = decodeSymbol(input, sp);
+        const c = sym.value;
         for (current.items) |pc| {
             try budget.spend();
             const inst = compiled.instructions[pc];
             switch (inst.op) {
                 .literal => {
                     if (c == inst.c) {
-                        try addState(compiled, a, &next, in_next, &work, pc + 1, sp + 1, input.len, &budget);
+                        try addState(compiled, a, &next, in_next, &work, pc + 1, sp + sym.len, input, &budget);
                     }
                 },
                 .any_char => {
-                    if (c != '\n') {
-                        try addState(compiled, a, &next, in_next, &work, pc + 1, sp + 1, input.len, &budget);
+                    if (!isLineTerminator(c)) {
+                        try addState(compiled, a, &next, in_next, &work, pc + 1, sp + sym.len, input, &budget);
                     }
                 },
                 .char_class => {
                     if (matchCharClass(c, inst.ranges.?)) {
-                        try addState(compiled, a, &next, in_next, &work, pc + 1, sp + 1, input.len, &budget);
+                        try addState(compiled, a, &next, in_next, &work, pc + 1, sp + sym.len, input, &budget);
                     }
                 },
                 .neg_char_class => {
                     if (!matchCharClass(c, inst.ranges.?)) {
-                        try addState(compiled, a, &next, in_next, &work, pc + 1, sp + 1, input.len, &budget);
+                        try addState(compiled, a, &next, in_next, &work, pc + 1, sp + sym.len, input, &budget);
                     }
                 },
                 else => {},
@@ -706,7 +870,7 @@ fn executeMatch(compiled: *const CompiledRegex, input: []const u8, max_steps: u3
         // pattern can begin matching at any offset. For `^`-anchored programs
         // this thread always dies at the `anchor_start` guard, so skip it.
         if (!anchored) {
-            try addState(compiled, a, &next, in_next, &work, 0, sp + 1, input.len, &budget);
+            try addState(compiled, a, &next, in_next, &work, 0, sp + sym.len, input, &budget);
         }
 
         const tmp_list = current;
@@ -716,7 +880,7 @@ fn executeMatch(compiled: *const CompiledRegex, input: []const u8, max_steps: u3
         in_current = in_next;
         in_next = tmp_set;
 
-        sp += 1;
+        sp += sym.len;
     }
 }
 
@@ -738,7 +902,7 @@ fn addState(
     work: *std.ArrayList(u32),
     pc: u32,
     sp: usize,
-    input_len: usize,
+    input: []const u8,
     budget: *Budget,
 ) !void {
     work.clearRetainingCapacity();
@@ -770,7 +934,12 @@ fn addState(
                 }
             },
             .anchor_end => {
-                if (sp == input_len) {
+                if (sp == input.len) {
+                    try work.append(a, cur_pc + 1);
+                }
+            },
+            .word_boundary, .not_word_boundary => {
+                if (isWordBoundary(input, sp) == (inst.op == .word_boundary)) {
                     try work.append(a, cur_pc + 1);
                 }
             },
@@ -781,7 +950,7 @@ fn addState(
     }
 }
 
-fn matchCharClass(c: u8, ranges: []const [2]u8) bool {
+fn matchCharClass(c: u21, ranges: []const Range) bool {
     for (ranges) |range| {
         if (c >= range[0] and c <= range[1]) return true;
     }
@@ -1148,4 +1317,181 @@ test "regex behavior preserved after scratch/reseed changes (PERF-0010)" {
             return err;
         };
     }
+}
+
+// ---------------------------------------------------------------------------
+// SONNY-8483: escapes mean what ECMA-262 says, inside and outside classes, and
+// a construct the engine cannot execute does not compile.
+// ---------------------------------------------------------------------------
+
+const EscapeCase = struct { pattern: []const u8, input: []const u8, want: bool };
+
+/// Check every case and report all that differ, so one run shows them all.
+fn expectMatches(cases: []const EscapeCase) !void {
+    var wrong: usize = 0;
+    for (cases) |case| {
+        var re = Regex.compile(case.pattern, std.testing.allocator) catch |err| {
+            std.debug.print("pattern={s}: {s}\n", .{ case.pattern, @errorName(err) });
+            wrong += 1;
+            continue;
+        };
+        defer re.deinit(std.testing.allocator);
+        const got = try re.match(case.input, 1_000_000);
+        if (got == case.want) continue;
+        std.debug.print("pattern={s} input={f} want={} got={}\n", .{
+            case.pattern, std.zig.fmtString(case.input), case.want, got,
+        });
+        wrong += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+}
+
+test "SONNY-8483: escapes inside character classes" {
+    try expectMatches(&.{
+        .{ .pattern = "^[^\\s<>]+$", .input = "a b", .want = false },
+        .{ .pattern = "^[^\\s<>]+$", .input = "ab", .want = true },
+        .{ .pattern = "^[^\\s<>]+$", .input = "s", .want = true },
+        .{ .pattern = "^[\\d]+$", .input = "42", .want = true },
+        .{ .pattern = "^[\\d]+$", .input = "d", .want = false },
+        .{ .pattern = "^[\\d]+$", .input = "\\", .want = false },
+        .{ .pattern = "^[\\D]$", .input = "x", .want = true },
+        .{ .pattern = "^[\\D]$", .input = "7", .want = false },
+        .{ .pattern = "^[^\\D]$", .input = "7", .want = true },
+        .{ .pattern = "^[^\\D]$", .input = "x", .want = false },
+        .{ .pattern = "^[\\s\\S]$", .input = "\n", .want = true },
+        .{ .pattern = "^[\\w.-]+$", .input = "a_1.b-c", .want = true },
+        .{ .pattern = "^[\\w-.]+$", .input = "a-b.c", .want = true },
+        .{ .pattern = "^[\\w-.]+$", .input = "a,b", .want = false },
+        .{ .pattern = "^[\\]]$", .input = "]", .want = true },
+        .{ .pattern = "^[\\]]$", .input = "\\", .want = false },
+        .{ .pattern = "^[a\\-z]$", .input = "-", .want = true },
+        .{ .pattern = "^[a\\-z]$", .input = "m", .want = false },
+        .{ .pattern = "^[\\b]$", .input = "\x08", .want = true },
+        .{ .pattern = "^[\\b]$", .input = "b", .want = false },
+        .{ .pattern = "^[\\t\\n\\v\\f\\r\\0]{6}$", .input = "\t\n\x0b\x0c\r\x00", .want = true },
+        .{ .pattern = "^[\\x41-\\x43]+$", .input = "ABC", .want = true },
+        .{ .pattern = "^[\\x41-\\x43]+$", .input = "D", .want = false },
+        .{ .pattern = "^[\\u0041-\\u0043]+$", .input = "ABC", .want = true },
+        .{ .pattern = "^[\\u{1F600}-\\u{1F64F}]$", .input = "\u{1F601}", .want = true },
+        .{ .pattern = "^[\\uD83D\\uDE00]$", .input = "\u{1F600}", .want = true },
+        .{ .pattern = "^[\\cA]$", .input = "\x01", .want = true },
+        .{ .pattern = "^[]$", .input = "a", .want = false },
+        .{ .pattern = "^[^]$", .input = "\n", .want = true },
+    });
+}
+
+test "SONNY-8483: escapes outside character classes" {
+    try expectMatches(&.{
+        .{ .pattern = "\\bcat\\b", .input = "a cat sat", .want = true },
+        .{ .pattern = "\\bcat\\b", .input = "cat", .want = true },
+        .{ .pattern = "\\bcat\\b", .input = "concat", .want = false },
+        .{ .pattern = "\\bcat\\b", .input = "bcatb", .want = false },
+        .{ .pattern = "\\Bcat", .input = "concat", .want = true },
+        .{ .pattern = "\\Bcat", .input = "cat", .want = false },
+        .{ .pattern = "\\b", .input = "", .want = false },
+        .{ .pattern = "\\B", .input = "", .want = true },
+        .{ .pattern = "^\\x41\\u0042\\u{43}$", .input = "ABC", .want = true },
+        .{ .pattern = "^\\x41$", .input = "x41", .want = false },
+        .{ .pattern = "^\\u00e9$", .input = "\u{e9}", .want = true },
+        .{ .pattern = "^\\uD83D\\uDE00$", .input = "\u{1F600}", .want = true },
+        .{ .pattern = "^\\v\\f\\0$", .input = "\x0b\x0c\x00", .want = true },
+        .{ .pattern = "^\\v$", .input = "v", .want = false },
+        .{ .pattern = "^\\cJ\\cj$", .input = "\n\n", .want = true },
+        .{ .pattern = "^\\/\\.\\-\\@$", .input = "/.-@", .want = true },
+        .{ .pattern = "\\uD83D", .input = "\u{1F600}", .want = false },
+    });
+}
+
+test "SONNY-8483: \\s is ECMA-262 WhiteSpace and LineTerminator" {
+    const spaces = [_][]const u8{
+        "\t",       "\n",       "\x0b",     "\x0c",     "\r",       " ",        "\u{a0}",
+        "\u{1680}", "\u{2000}", "\u{200a}", "\u{2028}", "\u{2029}", "\u{202f}", "\u{205f}",
+        "\u{3000}", "\u{feff}",
+    };
+    for (spaces) |space| {
+        try expectMatches(&.{
+            .{ .pattern = "^\\s$", .input = space, .want = true },
+            .{ .pattern = "\\S", .input = space, .want = false },
+            .{ .pattern = "^[\\s]$", .input = space, .want = true },
+        });
+    }
+    for ([_][]const u8{ "a", "\x08", "\x85", "\u{180e}", "\u{200b}" }) |other| {
+        try expectMatches(&.{.{ .pattern = "\\s", .input = other, .want = false }});
+    }
+}
+
+test "SONNY-8483: matching is by code point" {
+    try expectMatches(&.{
+        .{ .pattern = "^.$", .input = "\u{e9}", .want = true },
+        .{ .pattern = "^.$", .input = "\u{1F600}", .want = true },
+        .{ .pattern = "^.$", .input = "\u{e9}\u{e9}", .want = false },
+        .{ .pattern = "^.$", .input = "\r", .want = false },
+        .{ .pattern = "^.$", .input = "\u{2028}", .want = false },
+        .{ .pattern = "^[\u{e0}-\u{ff}]$", .input = "\u{e9}", .want = true },
+        .{ .pattern = "^[\u{e9}]$", .input = "\u{ea}", .want = false },
+        .{ .pattern = "^[^a]$", .input = "\u{e9}", .want = true },
+        .{ .pattern = "^\u{e9}+$", .input = "\u{e9}\u{e9}", .want = true },
+        .{ .pattern = "^\\W$", .input = "\u{e9}", .want = true },
+        // Not valid UTF-8: one symbol per byte, in no positive class.
+        .{ .pattern = "^.$", .input = "\xff", .want = true },
+        .{ .pattern = "^[^a]$", .input = "\xff", .want = true },
+        .{ .pattern = "^[\\D]$", .input = "\xff", .want = true },
+        .{ .pattern = "[\\u0000-\\u{10FFFF}]", .input = "\xff", .want = false },
+    });
+}
+
+test "SONNY-8483: {n,} has no upper limit" {
+    const many = "a" ** 1500;
+    try expectMatches(&.{
+        .{ .pattern = "^a{2,}$", .input = many, .want = true },
+        .{ .pattern = "^a{2,}$", .input = "a", .want = false },
+        .{ .pattern = "^a{0,}$", .input = "", .want = true },
+        .{ .pattern = "^(ab){1,}$", .input = "ababab", .want = true },
+        .{ .pattern = "^(ab){1,}$", .input = "", .want = false },
+    });
+}
+
+test "SONNY-8483: unsupported or malformed patterns do not compile" {
+    const patterns = [_][]const u8{
+        // Unterminated or out-of-order classes.
+        "[abc",    "[",              "[^",          "[a-",    "[\\]",     "[z-a]",
+        // Backreferences.
+        "(a)\\1",  "[\\1]",          "\\k<n>",
+        // Lookaround and named groups.
+             "a(?=b)", "a(?!b)",   "(?<=a)b",
+        "(?<!a)b", "(?<n>a)",
+        // Property escapes.
+               "\\p{L}",      "\\P{L}", "[\\p{L}]",
+        // Escapes without a meaning, or cut short.
+        "\\a",
+        "\\z",     "\\_\\e",         "[\\B]",       "\\",     "\\x4",     "\\xg0",
+        "\\u004",  "\\u{}",          "\\u{110000}", "\\u{41", "\\c",      "\\c1",
+        "\\01",    "\\u{0000000000",
+        // Not UTF-8.
+        "\xff",
+    };
+    var accepted: usize = 0;
+    for (patterns) |pattern| {
+        var re = Regex.compile(pattern, std.testing.allocator) catch |err| {
+            try std.testing.expectEqual(error.InvalidPattern, err);
+            continue;
+        };
+        re.deinit(std.testing.allocator);
+        std.debug.print("compiled: {f}\n", .{std.zig.fmtString(pattern)});
+        accepted += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), accepted);
+}
+
+fn compileAndMatch(a: std.mem.Allocator, pattern: []const u8) !void {
+    var re = try Regex.compile(pattern, a);
+    defer re.deinit(a);
+}
+
+test "SONNY-8483: compiling classes is leak-clean under OOM" {
+    try std.testing.checkAllAllocationFailures(
+        std.testing.allocator,
+        compileAndMatch,
+        .{@as([]const u8, "([\\D\\x41-z]{2,}|\\bx\\S){2,3}")},
+    );
 }
