@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const json = @import("json.zig");
+const value_compare = @import("value_compare.zig");
 
 /// JSON-LD keywords
 pub const Keywords = struct {
@@ -626,6 +627,169 @@ pub const TermDefinition = struct {
     }
 };
 
+/// A node of the node map, an owned object. Once the same node occurs again,
+/// its members and their values are indexed, so that merging does not search
+/// them for each new one.
+const MergedNode = struct {
+    /// The node; `.null` while `members` has its content.
+    value: json.Value,
+    members: std.ArrayList(Member) = .empty,
+    /// Position of each key in `members`
+    keys: std.StringHashMapUnmanaged(u32) = .empty,
+    /// The last of the `seen` values with each `valueHash`
+    hashes: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    seen: std.ArrayList(Seen) = .empty,
+
+    const Member = struct {
+        /// Owned
+        key: []const u8,
+        /// `.null` while `items` has its content
+        value: json.Value,
+        /// The values, once there is one to add
+        items: ?std.ArrayList(json.Value) = null,
+    };
+
+    /// A value of the member at `member`. Borrowed from it.
+    const Seen = struct { member: u32, value: json.Value, previous: ?u32 };
+
+    const MergeError = Error || std.mem.Allocator.Error;
+
+    fn deinit(self: *MergedNode, a: std.mem.Allocator) void {
+        freeValue(a, self.value);
+        for (self.members.items) |*m| {
+            a.free(m.key);
+            freeValue(a, m.value);
+            if (m.items) |*items| {
+                for (items.items) |item| freeValue(a, item);
+                items.deinit(a);
+            }
+        }
+        self.members.deinit(a);
+        self.keys.deinit(a);
+        self.hashes.deinit(a);
+        self.seen.deinit(a);
+        self.* = .{ .value = .null };
+    }
+
+    /// Move the node out.
+    fn take(self: *MergedNode, a: std.mem.Allocator) std.mem.Allocator.Error!json.Value {
+        if (self.value == .obj) {
+            defer self.value = .null;
+            return self.value;
+        }
+        const obj = try a.alloc(json.Member, self.members.items.len);
+        errdefer a.free(obj);
+        for (self.members.items) |*m| {
+            if (m.items) |*items| {
+                // Not in one step, which would leave half a value on failure.
+                const arr = try items.toOwnedSlice(a);
+                m.value = .{ .arr = arr };
+                m.items = null;
+            }
+        }
+        for (obj, self.members.items) |*member, m| member.* = .{ .k = m.key, .v = m.value };
+        self.members.clearRetainingCapacity();
+        return .{ .obj = obj };
+    }
+
+    /// Add the properties of `members`. A property that both have gets the
+    /// values of both, without duplicates.
+    fn merge(self: *MergedNode, p: *Processor, members: []const json.Member, depth: u32) MergeError!void {
+        if (self.value == .obj) try self.index(p);
+        for (members) |member| {
+            if (std.mem.eql(u8, member.k, Keywords.id)) continue;
+            try p.spend(1, member.k.len);
+            if (self.keys.get(member.k)) |i| {
+                try self.addValues(p, i, member.v, depth);
+                continue;
+            }
+            try self.members.ensureUnusedCapacity(p.allocator, 1);
+            try self.keys.ensureUnusedCapacity(p.allocator, 1);
+            const key = try p.allocator.dupe(u8, member.k);
+            errdefer p.allocator.free(key);
+            const value = try cloneValueDepth(p.allocator, member.v, depth, p.options.max_depth);
+            self.keys.putAssumeCapacity(key, @intCast(self.members.items.len));
+            self.members.appendAssumeCapacity(.{ .key = key, .value = value });
+        }
+    }
+
+    /// Move the content of `value` to `members`.
+    fn index(self: *MergedNode, p: *Processor) MergeError!void {
+        const obj = self.value.obj;
+        for (obj) |m| try p.spend(1, m.k.len);
+        try self.members.ensureUnusedCapacity(p.allocator, obj.len);
+        try self.keys.ensureUnusedCapacity(p.allocator, @intCast(obj.len));
+        for (obj, 0..) |m, i| {
+            // The first of several members with the same key is the one to add to.
+            const slot = self.keys.getOrPutAssumeCapacity(m.k);
+            if (!slot.found_existing) slot.value_ptr.* = @intCast(i);
+            self.members.appendAssumeCapacity(.{ .key = m.k, .value = m.v });
+        }
+        self.value = .null;
+        p.allocator.free(obj);
+    }
+
+    /// Add `value`, or each of its items, to the member at `i` unless it is
+    /// already there.
+    fn addValues(self: *MergedNode, p: *Processor, i: u32, value: json.Value, depth: u32) MergeError!void {
+        if (depth > p.options.max_depth) return Error.MaxDepthExceeded;
+        if (value == .arr) {
+            for (value.arr) |item| try self.addValues(p, i, item, depth + 1);
+            return;
+        }
+        const a = p.allocator;
+        const member = &self.members.items[i];
+        if (member.items == null) {
+            const is_array = member.value == .arr;
+            if (!is_array and try value_compare.eql(p, member.value, value)) return;
+            const old: []const json.Value = if (is_array) member.value.arr else &.{member.value};
+            // What is in the index already if this fails is never looked for.
+            for (old) |item| try self.remember(p, i, item, try valueHash(p, i, item));
+            if (is_array) {
+                member.items = .fromOwnedSlice(member.value.arr);
+            } else {
+                var items: std.ArrayList(json.Value) = .empty;
+                try items.append(a, member.value);
+                member.items = items;
+            }
+            member.value = .null;
+        }
+
+        const hash = try valueHash(p, i, value);
+        var candidate = self.hashes.get(hash);
+        while (candidate) |c| {
+            const seen = self.seen.items[c];
+            try p.spend(1, 0);
+            if (seen.member == i and try value_compare.eql(p, seen.value, value)) return;
+            candidate = seen.previous;
+        }
+
+        const items = &member.items.?;
+        try items.ensureUnusedCapacity(a, 1);
+        const copy = try cloneValueDepth(a, value, depth, p.options.max_depth);
+        errdefer freeValue(a, copy);
+        try self.remember(p, i, copy, hash);
+        items.appendAssumeCapacity(copy);
+    }
+
+    /// A hash of `value` as a value of the member at `i`. Many members can have
+    /// the same value.
+    fn valueHash(p: *Processor, i: u32, value: json.Value) MergeError!u64 {
+        return try value_compare.hash(p, value) +% (@as(u64, i) + 1) *% 0x9E3779B97F4A7C15;
+    }
+
+    fn remember(self: *MergedNode, p: *Processor, i: u32, value: json.Value, hash: u64) MergeError!void {
+        try self.seen.ensureUnusedCapacity(p.allocator, 1);
+        const slot = try self.hashes.getOrPut(p.allocator, hash);
+        self.seen.appendAssumeCapacity(.{
+            .member = i,
+            .value = value,
+            .previous = if (slot.found_existing) slot.value_ptr.* else null,
+        });
+        slot.value_ptr.* = @intCast(self.seen.items.len - 1);
+    }
+};
+
 /// JSON-LD Processor
 pub const Processor = struct {
     allocator: std.mem.Allocator,
@@ -683,6 +847,11 @@ pub const Processor = struct {
             return Error.ProcessingLimitExceeded;
         }
         self.operations_left -= cost;
+    }
+
+    /// For `value_compare`
+    pub fn step(self: *Self, n: u64) Error!void {
+        try self.spend(@intCast(n), 0);
     }
 
     /// Charge what copying `value` costs.
@@ -1367,12 +1536,12 @@ pub const Processor = struct {
         defer freeValue(self.allocator, expanded);
 
         // Generate node map
-        var node_map = std.StringHashMap(json.Value).init(self.allocator);
+        var node_map = std.StringHashMap(MergedNode).init(self.allocator);
         defer {
             var iter = node_map.iterator();
             while (iter.next()) |entry| {
                 self.allocator.free(entry.key_ptr.*);
-                freeValue(self.allocator, entry.value_ptr.*);
+                entry.value_ptr.deinit(self.allocator);
             }
             node_map.deinit();
         }
@@ -1385,9 +1554,8 @@ pub const Processor = struct {
         //
         // PERF-010: transfer ownership of each node out of the node map instead
         // of deep-cloning it a second time. `generateNodeMap` already produced
-        // an owned deep copy in the map; we move that value into the graph and
-        // replace the map slot with `.null` so the map's cleanup defer does not
-        // double-free it. The key remains owned by the map (freed by the defer).
+        // an owned deep copy in the map; `take` moves that value out of its slot.
+        // The key remains owned by the map (freed by the defer).
         var graph: std.ArrayList(json.Value) = .empty;
         errdefer {
             for (graph.items) |node| freeValue(self.allocator, node);
@@ -1396,13 +1564,7 @@ pub const Processor = struct {
         try graph.ensureTotalCapacity(self.allocator, node_map.count());
 
         var iter = node_map.valueIterator();
-        while (iter.next()) |node| {
-            if (node.* == .obj) {
-                // Move the node out of the map (ownership transfer, no clone).
-                graph.appendAssumeCapacity(node.*);
-                node.* = .null;
-            }
-        }
+        while (iter.next()) |node| graph.appendAssumeCapacity(try node.take(self.allocator));
 
         const result = try self.wrapGraph(&graph);
 
@@ -1428,7 +1590,7 @@ pub const Processor = struct {
     fn generateNodeMap(
         self: *Self,
         element: json.Value,
-        node_map: *std.StringHashMap(json.Value),
+        node_map: *std.StringHashMap(MergedNode),
         active_graph: ?[]const u8,
         depth: u32,
     ) (Error || std.mem.Allocator.Error)!void {
@@ -1451,13 +1613,13 @@ pub const Processor = struct {
                 if (slot.found_existing) {
                     // The same node again: it has the properties of both.
                     self.allocator.free(label);
-                    try self.mergeNode(slot.value_ptr, obj, depth);
+                    try slot.value_ptr.merge(self, obj, depth);
                 } else {
                     // Clone the object into the node map, which owns `label` now
                     // (depth-bounded so an untrusted deeply nested node cannot
                     // overflow the stack here either).
-                    slot.value_ptr.* = .null;
-                    slot.value_ptr.* = try cloneValueDepth(self.allocator, element, depth, self.options.max_depth);
+                    slot.value_ptr.* = .{ .value = .null };
+                    slot.value_ptr.value = try cloneValueDepth(self.allocator, element, depth, self.options.max_depth);
                 }
 
                 // Process nested nodes
@@ -1469,50 +1631,6 @@ pub const Processor = struct {
             },
             else => {},
         }
-    }
-
-    /// Add the properties of `members` to `node`, an owned object. A property that
-    /// both have gets the values of both, without duplicates.
-    fn mergeNode(self: *Self, node: *json.Value, members: []const json.Member, depth: u32) (Error || std.mem.Allocator.Error)!void {
-        next_member: for (members) |member| {
-            if (std.mem.eql(u8, member.k, Keywords.id)) continue;
-            for (node.obj) |*existing| {
-                if (std.mem.eql(u8, existing.k, member.k)) {
-                    try self.addValues(&existing.v, member.v, depth);
-                    continue :next_member;
-                }
-            }
-            const key = try self.allocator.dupe(u8, member.k);
-            errdefer self.allocator.free(key);
-            const value = try cloneValueDepth(self.allocator, member.v, depth, self.options.max_depth);
-            errdefer freeValue(self.allocator, value);
-            const len = node.obj.len;
-            node.obj = try self.allocator.realloc(node.obj, len + 1);
-            node.obj[len] = .{ .k = key, .v = value };
-        }
-    }
-
-    /// Add `value`, or each of its items, to `values` unless already there.
-    fn addValues(self: *Self, values: *json.Value, value: json.Value, depth: u32) (Error || std.mem.Allocator.Error)!void {
-        if (depth > self.options.max_depth) return Error.MaxDepthExceeded;
-        if (value == .arr) {
-            for (value.arr) |item| try self.addValues(values, item, depth + 1);
-            return;
-        }
-        if (values.* != .arr) {
-            if (values.eql(value)) return;
-            const items = try self.allocator.alloc(json.Value, 1);
-            items[0] = values.*;
-            values.* = .{ .arr = items };
-        }
-        try self.spend(values.arr.len / 64, 0);
-        for (values.arr) |item| if (item.eql(value)) return;
-
-        const copy = try cloneValueDepth(self.allocator, value, depth, self.options.max_depth);
-        errdefer freeValue(self.allocator, copy);
-        const len = values.arr.len;
-        values.arr = try self.allocator.realloc(values.arr, len + 1);
-        values.arr[len] = copy;
     }
 
     /// Mint a blank node label that no other node of this run has. Owned by the
@@ -3322,4 +3440,100 @@ test "SONNY-8483: a nested object cannot redefine a protected term" {
     , .{}, &err);
     defer doc.deinit();
     try std.testing.expectError(Error.ProtectedTermRedefinition, expand(allocator, doc.root, .{}));
+}
+
+/// A document of two nodes with the same `@id` and `count` other members each,
+/// whose keys and values `memberOf` writes.
+fn twoNodes(a: std.mem.Allocator, count: usize, comptime memberOf: fn (*std.Io.Writer, usize, usize) std.Io.Writer.Error!void) !json.Document {
+    var text: std.Io.Writer.Allocating = .init(a);
+    defer text.deinit();
+    const w = &text.writer;
+    try w.writeByte('[');
+    for (0..2) |node| {
+        if (node > 0) try w.writeByte(',');
+        try w.writeAll("{\"@id\":\"http://a.example/x\"");
+        for (0..count) |i| {
+            try w.writeByte(',');
+            try memberOf(w, node, i);
+        }
+        try w.writeByte('}');
+    }
+    try w.writeByte(']');
+    var err = json.ParseError.init();
+    return json.parse(a, text.written(), .{}, &err);
+}
+
+test "SONNY-8483: merging nodes takes time linear in their members" {
+    const a = std.testing.allocator;
+    const write = struct {
+        fn distinct(w: *std.Io.Writer, node: usize, i: usize) std.Io.Writer.Error!void {
+            try w.print("\"http://a.example/{d}/{d}\":{d}", .{ node, i, i });
+        }
+        fn same(w: *std.Io.Writer, node: usize, i: usize) std.Io.Writer.Error!void {
+            try w.print("\"http://a.example/{d}\":{d}", .{ i, node });
+        }
+    };
+    inline for (.{ write.distinct, write.same }, .{ 40_000, 20_000 }) |member, expected| {
+        var doc = try twoNodes(a, 20_000, member);
+        defer doc.deinit();
+        var processor = Processor.init(a, .{ .max_operations = 1_000_000 });
+        defer processor.deinit();
+        const flat = try processor.flatten(doc.root, null);
+        defer freeValue(a, flat);
+        const node = flat.obj[0].v.arr[0].obj;
+        try std.testing.expectEqual(1 + expected, node.len);
+        // In the order of the document
+        try std.testing.expectEqualStrings("@id", node[0].k);
+        for (node[1..], 0..) |m, i| {
+            const suffix = m.k[std.mem.lastIndexOfScalar(u8, m.k, '/').? + 1 ..];
+            try std.testing.expectEqual(i % 20_000, try std.fmt.parseInt(usize, suffix, 10));
+        }
+    }
+}
+
+test "SONNY-8483: merging values takes time linear in their number" {
+    const a = std.testing.allocator;
+    var text: std.Io.Writer.Allocating = .init(a);
+    defer text.deinit();
+    const w = &text.writer;
+    // One node, mentioned 30,000 times with 15,000 different values
+    for (0..30_000) |i| {
+        try w.print("{c}{{\"@id\":\"http://a.example/x\",\"http://a.example/p\":[\"v{d}\"]}}", .{ @as(u8, if (i == 0) '[' else ','), i % 15_000 });
+    }
+    try w.writeByte(']');
+    var err = json.ParseError.init();
+    var doc = try json.parse(a, text.written(), .{}, &err);
+    defer doc.deinit();
+    var processor = Processor.init(a, .{ .max_operations = 1_000_000 });
+    defer processor.deinit();
+    const flat = try processor.flatten(doc.root, null);
+    defer freeValue(a, flat);
+    const values = flat.obj[0].v.arr[0].obj[1].v.arr;
+    try std.testing.expectEqual(15_000, values.len);
+    try std.testing.expectEqualStrings("v14999", values[14_999].str);
+}
+
+test "SONNY-8483: comparing merged values is accounted for" {
+    const a = std.testing.allocator;
+    var text: std.Io.Writer.Allocating = .init(a);
+    defer text.deinit();
+    const w = &text.writer;
+    // The same value twice, with its members in the opposite order
+    try w.writeByte('[');
+    for (0..2) |node| {
+        if (node > 0) try w.writeByte(',');
+        try w.writeAll("{\"@id\":\"http://a.example/x\",\"http://a.example/p\":[0,{\"http://a.example/q\":0");
+        for (0..5_000) |i| {
+            const n = if (node == 0) i else 4_999 - i;
+            try w.print(",\"http://a.example/{d}\":{d}", .{ n, n });
+        }
+        try w.writeAll("}]}");
+    }
+    try w.writeByte(']');
+    var err = json.ParseError.init();
+    var doc = try json.parse(a, text.written(), .{}, &err);
+    defer doc.deinit();
+    var processor = Processor.init(a, .{ .max_operations = 1_000_000 });
+    defer processor.deinit();
+    try std.testing.expectError(error.ProcessingLimitExceeded, processor.flatten(doc.root, null));
 }

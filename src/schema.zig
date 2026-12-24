@@ -16,6 +16,7 @@ const regex_mod = @import("regex_ecma262.zig");
 const number_mod = @import("number.zig");
 const unicode = @import("unicode.zig");
 const uri_mod = @import("uri");
+const value_compare = @import("value_compare.zig");
 
 const Value = json.Value;
 const Number = json.Number;
@@ -840,6 +841,9 @@ const ValidationContext = struct {
         self.steps.* -= n;
     }
 
+    /// For `value_compare`
+    pub const step = spend;
+
     /// Account for looking up every key of `obj` in a hash map.
     fn spendKeys(self: *ValidationContext, obj: []const Member) error{ValidationLimit}!void {
         for (obj) |m| try self.spend(1 + m.k.len / 64);
@@ -863,50 +867,6 @@ const ValidationContext = struct {
         };
     }
 
-    /// `Value.eql`, accounting for every comparison: that of two objects takes
-    /// up to the product of their sizes.
-    fn equal(self: *ValidationContext, a: Value, b: Value) error{ValidationLimit}!bool {
-        try self.spend(1);
-        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
-        switch (a) {
-            .null, .bool => return a.eql(b),
-            .num => |n| {
-                try self.spend(@min(n.digits.len, b.num.digits.len) / 16);
-                return a.eql(b);
-            },
-            .str => |str| return self.equalStr(str, b.str),
-            .arr => |items| {
-                if (items.len != b.arr.len) return false;
-                for (items, b.arr) |x, y| if (!try self.equal(x, y)) return false;
-                return true;
-            },
-            .obj => |obj| {
-                if (obj.len != b.obj.len) return false;
-                for (obj) |m| {
-                    const other = try self.findMember(b.obj, m.k) orelse return false;
-                    if (!try self.equal(m.v, other)) return false;
-                }
-                return true;
-            },
-        }
-    }
-
-    fn equalStr(self: *ValidationContext, a: []const u8, b: []const u8) error{ValidationLimit}!bool {
-        if (a.len != b.len) return false;
-        try self.spend(a.len / 64);
-        return std.mem.eql(u8, a, b);
-    }
-
-    /// The value of the first member of `obj` with the key `key`.
-    fn findMember(self: *ValidationContext, obj: []const Member, key: []const u8) error{ValidationLimit}!?Value {
-        for (obj, 0..) |m, i| {
-            // Skipping a key costs less than a step.
-            if (i % 4 == 0) try self.spend(1);
-            if (try self.equalStr(m.k, key)) return m.v;
-        }
-        return null;
-    }
-
     /// Whether two of `items` are equal. Only those with the same hash are
     /// compared, so that a long array does not take the square of its length.
     fn hasDuplicates(self: *ValidationContext, items: []const Value) ValidateError!bool {
@@ -920,50 +880,15 @@ const ValidationContext = struct {
         };
         const entries = try self.allocator.alloc(Entry, items.len);
         defer self.allocator.free(entries);
-        for (entries, items) |*entry, item| entry.* = .{ .hash = try self.hashValue(item), .value = item };
+        for (entries, items) |*entry, item| entry.* = .{ .hash = try value_compare.hash(self, item), .value = item };
         std.mem.sort(Entry, entries, {}, Entry.lessThan);
         for (entries, 1..) |entry, next| {
             for (entries[next..]) |other| {
                 if (other.hash != entry.hash) break;
-                if (try self.equal(entry.value, other.value)) return true;
+                if (try value_compare.eql(self, entry.value, other.value)) return true;
             }
         }
         return false;
-    }
-
-    /// A hash that is the same for values that are equal per `Value.eql`.
-    fn hashValue(self: *ValidationContext, v: Value) error{ValidationLimit}!u64 {
-        // fips-exempt: non-security — finds candidates for a comparison.
-        var hasher = std.hash.Wyhash.init(@intFromEnum(std.meta.activeTag(v)));
-        try self.spend(2);
-        switch (v) {
-            .null => {},
-            .bool => |b| hasher.update(&.{@intFromBool(b)}),
-            .num => |n| {
-                try self.spend(n.digits.len / 64);
-                hasher.update(n.digits);
-                // Zero is equal to zero with any sign and exponent.
-                if (!std.mem.eql(u8, n.digits, "0")) {
-                    hasher.update(std.mem.asBytes(&n.exp10));
-                    hasher.update(std.mem.asBytes(&n.sign));
-                }
-            },
-            .str => |str| {
-                try self.spend(str.len / 64);
-                hasher.update(str);
-            },
-            .arr => |items| for (items) |item| hasher.update(std.mem.asBytes(&try self.hashValue(item))),
-            .obj => |obj| {
-                // The order of the members does not matter.
-                var sum: u64 = 0;
-                for (obj) |m| {
-                    try self.spend(m.k.len / 64);
-                    sum +%= std.hash.Wyhash.hash(try self.hashValue(m.v), m.k);
-                }
-                hasher.update(std.mem.asBytes(&sum));
-            },
-        }
-        return hasher.final();
     }
 
     /// Get cached $ref resolution or compute and cache it
@@ -1484,7 +1409,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
 
     // Const validation
     if (node.const_val) |cv| {
-        if (!try ctx.equal(inst, cv)) {
+        if (!try value_compare.eql(ctx, inst, cv)) {
             try ctx.addError(inst_ptr, node.location, "const", "value mismatch");
         }
     }
@@ -1493,7 +1418,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
     if (node.enum_vals) |ev| {
         var found = false;
         for (ev) |e| {
-            if (try ctx.equal(inst, e)) {
+            if (try value_compare.eql(ctx, inst, e)) {
                 found = true;
                 break;
             }
@@ -1675,7 +1600,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
         if (node.required) |required| {
             try ctx.spend(required.len);
             for (required) |req| {
-                if (try ctx.findMember(obj, req) == null) {
+                if (try value_compare.findMember(ctx, obj, req) == null) {
                     try ctx.addError(inst_ptr, node.location, "required", "missing required property");
                 }
             }
@@ -1750,7 +1675,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
                 if (dep_req.get(m.k)) |reqs| {
                     try ctx.spend(reqs.len);
                     for (reqs) |req| {
-                        if (try ctx.findMember(obj, req) == null) {
+                        if (try value_compare.findMember(ctx, obj, req) == null) {
                             try ctx.addError(inst_ptr, node.location, "dependentRequired", "missing dependent property");
                         }
                     }
