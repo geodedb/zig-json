@@ -126,6 +126,12 @@ pub const Error = error{
     InvalidBlankNodeLabel,
     /// Processing one document needed more than `Options.max_operations`.
     ProcessingLimitExceeded,
+    /// A context gives a protected term another definition, or removes it.
+    ProtectedTermRedefinition,
+    /// A null context would remove protected terms.
+    InvalidContextNullification,
+    /// The value of `@protected` is not a boolean.
+    InvalidProtectedValue,
 };
 
 /// JSON-LD processing options
@@ -524,6 +530,11 @@ fn optionalLen(text: ?[]const u8) usize {
     return if (text) |t| t.len else 0;
 }
 
+fn optionalEql(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return std.mem.eql(u8, a.?, b.?);
+}
+
 /// Term definition in active context
 pub const TermDefinition = struct {
     /// The IRI this term expands to
@@ -582,6 +593,20 @@ pub const TermDefinition = struct {
         if (self.language) |l| allocator.free(l);
         if (self.nest) |n| allocator.free(n);
         if (self.index) |i| allocator.free(i);
+    }
+
+    /// Whether both definitions are the same apart from `protected`.
+    fn sameExceptProtected(self: *const TermDefinition, other: *const TermDefinition) bool {
+        return optionalEql(self.iri, other.iri) and
+            self.prefix == other.prefix and
+            optionalEql(self.type_mapping, other.type_mapping) and
+            optionalEql(self.language, other.language) and
+            self.direction == other.direction and
+            self.container == other.container and
+            optionalEql(self.nest, other.nest) and
+            optionalEql(self.index, other.index) and
+            self.local_context == null and other.local_context == null and
+            self.reverse == other.reverse;
     }
 
     pub fn clone(self: *const TermDefinition, allocator: std.mem.Allocator) !TermDefinition {
@@ -846,6 +871,23 @@ pub const Processor = struct {
     // =========================================================================
 
     fn processContext(self: *Self, active_context: *Context, local_context: json.Value, depth: u32) (Error || std.mem.Allocator.Error)!*Context {
+        return self.processContextPart(active_context, local_context, null, depth);
+    }
+
+    /// `processContext` for a context that may be part of another one.
+    /// `importing_protected` is the `@protected` of the context that imports
+    /// this one, if it has any; it takes precedence, as if both were one.
+    ///
+    /// A term that is protected in `active_context` can only be defined again
+    /// with the same definition. Property-scoped contexts, which JSON-LD 1.1
+    /// exempts from this, are not implemented, so there is no exception.
+    fn processContextPart(
+        self: *Self,
+        active_context: *Context,
+        local_context: json.Value,
+        importing_protected: ?bool,
+        depth: u32,
+    ) (Error || std.mem.Allocator.Error)!*Context {
         if (depth > self.options.max_depth) return Error.MaxDepthExceeded;
 
         // Charged before the copy, first by number and then by size, because
@@ -869,6 +911,10 @@ pub const Processor = struct {
 
         switch (local_context) {
             .null => {
+                var terms = active_context.terms.valueIterator();
+                while (terms.next()) |term_def| {
+                    if (term_def.protected) return Error.InvalidContextNullification;
+                }
                 // Reset to empty context
                 result.deinit();
                 result.* = Context.init(self.allocator);
@@ -912,12 +958,14 @@ pub const Processor = struct {
                 // still targets `result`) frees the seed exactly once -- no
                 // double-free, because `result` is freed below ONLY on the
                 // success path where the errdefer never fires.
-                const processed = try self.processContext(result, loaded, depth + 1);
+                const processed = try self.processContextPart(result, loaded, importing_protected, depth + 1);
                 result.deinit();
                 self.allocator.destroy(result);
                 return processed;
             },
             .obj => |obj| {
+                var protected = importing_protected orelse try protectedMember(obj);
+
                 // JSON-LD 1.1 @import (Section 4.1.2): resolve the referenced
                 // context and merge it BEFORE processing the rest of this
                 // context object. Must be handled first so local definitions
@@ -956,10 +1004,11 @@ pub const Processor = struct {
                         // Merge the imported context into `result` in place by
                         // processing it, then swapping the processed context's
                         // contents for `result`'s.
-                        const merged = try self.processContext(result, imported, depth + 1);
+                        const merged = try self.processContextPart(result, imported, protected, depth + 1);
                         result.deinit();
                         result.* = merged.*;
                         self.allocator.destroy(merged);
+                        if (protected == null and imported == .obj) protected = try protectedMember(imported.obj);
                     }
                 }
 
@@ -1000,8 +1049,10 @@ pub const Processor = struct {
                                 null;
                         }
                     } else if (!Keywords.isKeyword(member.k)) {
-                        // Create term definition
-                        try self.createTermDefinition(result, member.k, member.v);
+                        // Create term definition. Compared with the active
+                        // context, not with `result`: a context may override
+                        // the terms it imports.
+                        try self.createTermDefinition(result, active_context, member.k, member.v, protected orelse false);
                     }
                 }
             },
@@ -1021,7 +1072,7 @@ pub const Processor = struct {
                 // `current` (already freed seeds are no longer referenced).
                 var current = result;
                 for (arr) |ctx| {
-                    const processed = try self.processContext(current, ctx, depth + 1);
+                    const processed = try self.processContextPart(current, ctx, importing_protected, depth + 1);
                     // `processed` is now the live context; make the errdefer
                     // target it, then free the superseded `current`.
                     errdefer_target = processed;
@@ -1045,8 +1096,31 @@ pub const Processor = struct {
         field.* = copy;
     }
 
-    fn createTermDefinition(self: *Self, context: *Context, term: []const u8, definition: json.Value) !void {
+    /// The value of `@protected` in `members`, or null if there is none.
+    fn protectedMember(members: []const json.Member) Error!?bool {
+        for (members) |member| {
+            if (!std.mem.eql(u8, member.k, Keywords.protected)) continue;
+            return if (member.v == .bool) member.v.bool else Error.InvalidProtectedValue;
+        }
+        return null;
+    }
+
+    /// Define `term` in `context`. `previous_context` is the context before the
+    /// current one, whose protected terms must keep their definitions.
+    fn createTermDefinition(
+        self: *Self,
+        context: *Context,
+        previous_context: *const Context,
+        term: []const u8,
+        definition: json.Value,
+        protected_default: bool,
+    ) !void {
+        const protected_previous: ?TermDefinition = if (previous_context.getTerm(term)) |previous|
+            (if (previous.protected) previous else null)
+        else
+            null;
         var term_def = TermDefinition.init();
+        term_def.protected = protected_default;
         // Partial-build leak guard (NASR/OOM): the fields below (iri /
         // type_mapping / language) are duped incrementally. If any later dupe --
         // or the `key` dupe / `terms.put` at the end -- fails, free the
@@ -1060,6 +1134,7 @@ pub const Processor = struct {
         switch (definition) {
             .null => {
                 // Null removes the term
+                if (protected_previous != null) return Error.ProtectedTermRedefinition;
                 if (context.terms.fetchRemove(term)) |entry| {
                     self.allocator.free(entry.key);
                     var val = entry.value;
@@ -1073,6 +1148,7 @@ pub const Processor = struct {
             },
             .obj => |obj| {
                 // Full term definition
+                term_def.protected = try protectedMember(obj) orelse protected_default;
                 for (obj) |member| {
                     try self.spend(1, if (member.v == .str) member.v.str.len else 0);
                     if (std.mem.eql(u8, member.k, Keywords.id)) {
@@ -1095,8 +1171,6 @@ pub const Processor = struct {
                         term_def.reverse = member.v == .bool and member.v.bool;
                     } else if (std.mem.eql(u8, member.k, Keywords.prefix)) {
                         term_def.prefix = member.v == .bool and member.v.bool;
-                    } else if (std.mem.eql(u8, member.k, Keywords.protected)) {
-                        term_def.protected = member.v == .bool and member.v.bool;
                     }
                 }
 
@@ -1106,6 +1180,13 @@ pub const Processor = struct {
                 }
             },
             else => return,
+        }
+
+        if (protected_previous) |previous| {
+            if (!previous.sameExceptProtected(&term_def)) return Error.ProtectedTermRedefinition;
+            // Keep the previous definition, and with it the protection.
+            term_def.deinit(self.allocator);
+            return;
         }
 
         // A later definition replaces the earlier one.
@@ -2731,7 +2812,7 @@ test "NASR/OOM: createTermDefinition frees partial work on allocation failure (n
             .{ .k = Keywords.language, .v = .{ .str = "en" } },
         };
 
-        const res = processor.createTermDefinition(&context, "myTerm", .{ .obj = &def_members });
+        const res = processor.createTermDefinition(&context, &context, "myTerm", .{ .obj = &def_members }, false);
         if (res) |_| {
             // Build completed before the fail index: term owned by `context`,
             // freed by context.deinit(). Nothing else to do.
@@ -3162,4 +3243,83 @@ test "SONNY-8483: repeated long text counts towards the processing budget" {
     };
     members[0] = .{ .k = "@context", .v = .{ .obj = &context } };
     try std.testing.expectError(Error.ProcessingLimitExceeded, expand(allocator, .{ .obj = members }, .{ .max_operations = 1_000_000 }));
+}
+
+// =============================================================================
+// SONNY-8483: protected terms
+// =============================================================================
+
+/// Imported by the tests below: protects every term it defines.
+var protected_import = [_]json.Member{
+    .{ .k = "@protected", .v = .{ .bool = true } },
+    .{ .k = "a", .v = .{ .str = "http://a" } },
+    .{ .k = "b", .v = .{ .str = "http://b" } },
+};
+
+fn protectedLoader(url: []const u8) ?json.Value {
+    return if (std.mem.eql(u8, url, "https://protected")) .{ .obj = &protected_import } else null;
+}
+
+/// Expand `{"@context": <contexts>, "a": "x"}`.
+fn expandTermA(contexts: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const text = try std.fmt.allocPrint(allocator, "{{\"@context\":{s},\"a\":\"x\"}}", .{contexts});
+    defer allocator.free(text);
+    var err = json.ParseError.init();
+    var doc = try json.parse(allocator, text, .{}, &err);
+    defer doc.deinit();
+    freeValue(allocator, try expand(allocator, doc.root, .{ .document_loader = protectedLoader }));
+}
+
+test "SONNY-8483: protected terms cannot be redefined" {
+    const Case = struct { contexts: []const u8, want: ?anyerror };
+    const redefined = Error.ProtectedTermRedefinition;
+    const cases = [_]Case{
+        // Protected by the context or by the term.
+        .{ .contexts = "[{\"@protected\":true,\"a\":\"http://a\"},{\"a\":\"http://evil\"}]", .want = redefined },
+        .{ .contexts = "[{\"a\":{\"@id\":\"http://a\",\"@protected\":true}},{\"a\":\"http://evil\"}]", .want = redefined },
+        .{ .contexts = "[{\"a\":\"http://a\",\"@protected\":true},{\"a\":\"http://evil\"}]", .want = redefined },
+        .{ .contexts = "[\"https://protected\",{\"a\":\"http://evil\"}]", .want = redefined },
+        // Removed, or changed in something other than the IRI.
+        .{ .contexts = "[{\"@protected\":true,\"a\":\"http://a\"},{\"a\":null}]", .want = redefined },
+        .{ .contexts = "[{\"@protected\":true,\"a\":\"http://a\"},{\"a\":{\"@id\":\"http://a\",\"@type\":\"@id\"}}]", .want = redefined },
+        .{ .contexts = "[{\"@protected\":true,\"a\":\"http://a\"},null]", .want = Error.InvalidContextNullification },
+        // The same definition is allowed, and leaves the term protected.
+        .{ .contexts = "[{\"@protected\":true,\"a\":\"http://a\"},{\"a\":\"http://a\"}]", .want = null },
+        .{ .contexts = "[\"https://protected\",\"https://protected\"]", .want = null },
+        .{ .contexts = "[{\"@protected\":true,\"a\":\"http://a\"},{\"a\":\"http://a\"},{\"a\":\"http://evil\"}]", .want = redefined },
+        // Not protected.
+        .{ .contexts = "[{\"a\":\"http://a\"},{\"a\":\"http://b\"},null]", .want = null },
+        .{ .contexts = "[{\"@protected\":true,\"a\":{\"@id\":\"http://a\",\"@protected\":false}},{\"a\":\"http://b\"}]", .want = null },
+        .{ .contexts = "[{\"@protected\":true,\"c\":\"http://c\"},{\"a\":\"http://b\"}]", .want = null },
+        // A context may override what it imports; the two are one context, so
+        // the protection covers both.
+        .{ .contexts = "{\"@import\":\"https://protected\",\"a\":\"http://own\"}", .want = null },
+        .{ .contexts = "[{\"@import\":\"https://protected\",\"c\":\"http://c\"},{\"c\":\"http://evil\"}]", .want = redefined },
+        .{ .contexts = "[{\"@import\":\"https://protected\",\"@protected\":false},{\"b\":\"http://evil\"}]", .want = null },
+        .{ .contexts = "[{\"@protected\":true,\"b\":\"http://own\"},{\"@import\":\"https://protected\"}]", .want = redefined },
+        // A value that is no boolean does not silently mean "not protected".
+        .{ .contexts = "{\"@protected\":\"true\",\"a\":\"http://a\"}", .want = Error.InvalidProtectedValue },
+        .{ .contexts = "{\"a\":{\"@id\":\"http://a\",\"@protected\":1}}", .want = Error.InvalidProtectedValue },
+    };
+    for (cases) |case| {
+        const result = if (case.want) |want|
+            std.testing.expectError(want, expandTermA(case.contexts))
+        else
+            expandTermA(case.contexts);
+        result catch |e| {
+            std.debug.print("contexts: {s}\n", .{case.contexts});
+            return e;
+        };
+    }
+}
+
+test "SONNY-8483: a nested object cannot redefine a protected term" {
+    const allocator = std.testing.allocator;
+    var err = json.ParseError.init();
+    var doc = try json.parse(allocator,
+        \\{"@context":{"@protected":true,"a":"http://a"},"b":{"@context":{"a":"http://evil"},"a":"x"}}
+    , .{}, &err);
+    defer doc.deinit();
+    try std.testing.expectError(Error.ProtectedTermRedefinition, expand(allocator, doc.root, .{}));
 }
