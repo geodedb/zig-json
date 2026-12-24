@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `compileSchema` applies `max_schema_bytes` and the new option
   `max_schema_work` to a schema with its external schemas. A schema above a
   limit fails with `ErrorCode.SchemaLimit` (SONNY-8483).
+- `RemoteContextLoader` has the new field `max_retained_bytes`;
+  `preloadContext` can return `CacheLimitExceeded` (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
