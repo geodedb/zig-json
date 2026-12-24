@@ -119,6 +119,11 @@ pub const Error = error{
     /// (no document loader configured, or the loader returned null). Raised
     /// instead of silently dropping the `@import`.
     ContextImportFailed,
+    /// N-Quads output needs an IRI that contains a character N-Quads does not
+    /// allow in one (a control character, a space or any of <>"{}|^`\).
+    InvalidIri,
+    /// N-Quads output needs a blank node label that is not one by its grammar.
+    InvalidBlankNodeLabel,
 };
 
 /// JSON-LD processing options
@@ -577,6 +582,9 @@ pub const Processor = struct {
     /// self-referential or mutually-referential context) and fail with
     /// `error.RecursiveContext` instead of looping forever.
     resolving_contexts: std.StringHashMap(void),
+    /// Blank node labels of the document being processed, borrowed from it.
+    /// `generateBlankNodeId` does not mint any of these. Empty between calls.
+    reserved_labels: std.StringHashMap(void),
 
     const Self = @This();
 
@@ -587,12 +595,14 @@ pub const Processor = struct {
             .active_context = Context.init(allocator),
             .blank_node_counter = 0,
             .resolving_contexts = std.StringHashMap(void).init(allocator),
+            .reserved_labels = std.StringHashMap(void).init(allocator),
         };
     }
 
     pub fn deinit(self: *Self) void {
         self.active_context.deinit();
         self.resolving_contexts.deinit();
+        self.reserved_labels.deinit();
     }
 
     // =========================================================================
@@ -1170,6 +1180,8 @@ pub const Processor = struct {
             node_map.deinit();
         }
 
+        defer self.reserved_labels.clearRetainingCapacity();
+        try self.reserveBlankLabels(expanded);
         try self.generateNodeMap(expanded, &node_map, null, 0);
 
         // Create flattened output.
@@ -1262,22 +1274,32 @@ pub const Processor = struct {
         }
     }
 
+    /// Mint a blank node label that no other node of this run has. Owned by the
+    /// caller.
     fn generateBlankNodeId(self: *Self) ![]const u8 {
         // Per-instance counter (ASR-023 / GAP-009): blank node ids are
         // deterministic per processing run and free of cross-instance data
         // races, rather than sharing one module-global counter across every
         // processor instance.
-        const id = self.blank_node_counter;
-        self.blank_node_counter += 1;
+        while (true) {
+            var buf: [32]u8 = undefined;
+            const label = std.fmt.bufPrint(&buf, "_:b{d}", .{self.blank_node_counter}) catch unreachable;
+            self.blank_node_counter += 1;
+            if (!self.reserved_labels.contains(label)) return self.allocator.dupe(u8, label);
+        }
+    }
 
-        var buf: [32]u8 = undefined;
-        const digits = std.fmt.bufPrint(&buf, "{d}", .{id}) catch unreachable;
-        const result = try self.allocator.alloc(u8, 3 + digits.len);
-        result[0] = '_';
-        result[1] = ':';
-        result[2] = 'b';
-        @memcpy(result[3..], digits);
-        return result;
+    /// Reserve every blank node label that occurs in `value`.
+    fn reserveBlankLabels(self: *Self, value: json.Value) std.mem.Allocator.Error!void {
+        switch (value) {
+            .str => |s| if (getIriType(s) == .blank) try self.reserved_labels.put(s, {}),
+            .arr => |arr| for (arr) |item| try self.reserveBlankLabels(item),
+            .obj => |obj| for (obj) |member| {
+                if (getIriType(member.k) == .blank) try self.reserved_labels.put(member.k, {});
+                try self.reserveBlankLabels(member.v);
+            },
+            else => {},
+        }
     }
 
     // =========================================================================
@@ -1422,139 +1444,145 @@ pub const Processor = struct {
 
     /// Convert JSON-LD to N-Quads format
     /// Note: The returned string is owned by the caller.
-    /// Warning: expand() may return references to input document strings,
-    /// so the input document must remain valid until this function returns.
-    /// The caller is responsible for managing the input document's memory.
+    ///
+    /// Every node object without an `@id` gets a blank node label of its own,
+    /// different from the labels in the document. Returns `Error.InvalidIri` or
+    /// `Error.InvalidBlankNodeLabel` if an identifier cannot be written, rather
+    /// than output in which it would read as something else.
     pub fn toNQuads(self: *Self, document: json.Value) ![]const u8 {
-        // Expand the document
-        // Note: expanded result may share memory with input document
         const expanded = try self.expand(document);
-        // Don't free expanded as it may reference input strings
+        defer freeValue(self.allocator, expanded);
+
+        defer self.reserved_labels.clearRetainingCapacity();
+        try self.reserveBlankLabels(expanded);
 
         var result: std.ArrayList(u8) = .empty;
         errdefer result.deinit(self.allocator);
 
-        try self.serializeNQuads(&result, expanded, null);
+        try self.serializeNQuads(&result, expanded);
 
         return result.toOwnedSlice(self.allocator);
     }
 
-    fn serializeNQuads(self: *Self, output: *std.ArrayList(u8), element: json.Value, subject: ?[]const u8) !void {
+    const SerializeError = Error || std.mem.Allocator.Error;
+
+    fn serializeNQuads(self: *Self, output: *std.ArrayList(u8), element: json.Value) SerializeError!void {
         switch (element) {
-            .arr => |arr| {
-                for (arr) |item| {
-                    try self.serializeNQuads(output, item, subject);
-                }
-            },
+            .arr => |arr| for (arr) |item| try self.serializeNQuads(output, item),
             .obj => |obj| {
-                // Get subject
-                var subj = subject;
-                for (obj) |member| {
-                    if (std.mem.eql(u8, member.k, Keywords.id)) {
-                        if (member.v == .str) {
-                            subj = member.v.str;
-                            break;
-                        }
-                    }
-                }
-
-                if (subj == null) {
-                    subj = "_:b0";
-                }
-
-                // Serialize each predicate-object pair
-                for (obj) |member| {
-                    if (std.mem.eql(u8, member.k, Keywords.id)) continue;
-                    if (std.mem.eql(u8, member.k, Keywords.context)) continue;
-
-                    const predicate = member.k;
-
-                    try self.serializeQuad(output, subj.?, predicate, member.v);
-                }
+                const subject = try self.nodeLabel(obj);
+                defer self.allocator.free(subject);
+                try self.serializeNode(output, subject, obj);
             },
             else => {},
         }
     }
 
-    fn serializeQuad(self: *Self, output: *std.ArrayList(u8), subject: []const u8, predicate: []const u8, object: json.Value) !void {
-        // Subject
-        if (std.mem.startsWith(u8, subject, "_:")) {
-            try output.appendSlice(self.allocator, subject);
-        } else {
-            try output.append(self.allocator, '<');
-            try output.appendSlice(self.allocator, subject);
-            try output.append(self.allocator, '>');
+    /// The `@id` of a node object, or a new blank node label. Owned by the caller.
+    fn nodeLabel(self: *Self, node: []const json.Member) std.mem.Allocator.Error![]const u8 {
+        for (node) |member| {
+            if (std.mem.eql(u8, member.k, Keywords.id) and member.v == .str) {
+                return self.allocator.dupe(u8, member.v.str);
+            }
         }
-        try output.append(self.allocator, ' ');
+        return self.generateBlankNodeId();
+    }
 
-        // Predicate
-        try output.append(self.allocator, '<');
-        try output.appendSlice(self.allocator, predicate);
-        try output.append(self.allocator, '>');
-        try output.append(self.allocator, ' ');
+    /// Write the quads for every property of `node`.
+    fn serializeNode(self: *Self, output: *std.ArrayList(u8), subject: []const u8, node: []const json.Member) SerializeError!void {
+        for (node) |member| {
+            if (std.mem.eql(u8, member.k, Keywords.id)) continue;
+            if (std.mem.eql(u8, member.k, Keywords.context)) continue;
+            try self.serializeQuad(output, subject, member.k, member.v);
+        }
+    }
 
-        // Object
+    /// Write one quad per value in `object`, each followed by the quads of the
+    /// node it refers to, if any.
+    fn serializeQuad(self: *Self, output: *std.ArrayList(u8), subject: []const u8, predicate: []const u8, object: json.Value) SerializeError!void {
+        const boolean = "^^<http://www.w3.org/2001/XMLSchema#boolean>";
+        const double = "^^<http://www.w3.org/2001/XMLSchema#double>";
+        const integer = "^^<http://www.w3.org/2001/XMLSchema#integer>";
+
         switch (object) {
-            .str => |s| {
-                try output.append(self.allocator, '"');
-                try self.escapeNQuadsString(output, s);
-                try output.append(self.allocator, '"');
-            },
-            .bool => |b| {
-                try output.appendSlice(self.allocator, if (b) "\"true\"" else "\"false\"");
-                try output.appendSlice(self.allocator, "^^<http://www.w3.org/2001/XMLSchema#boolean>");
-            },
+            .null => {},
+            .str => |s| try self.writeLiteralQuad(output, subject, predicate, s, ""),
+            .bool => |b| try self.writeLiteralQuad(output, subject, predicate, if (b) "true" else "false", boolean),
             .num => |n| {
-                try output.append(self.allocator, '"');
-                try output.appendSlice(self.allocator, n.lexeme);
-                try output.append(self.allocator, '"');
-                if (std.mem.indexOf(u8, n.lexeme, ".") != null) {
-                    try output.appendSlice(self.allocator, "^^<http://www.w3.org/2001/XMLSchema#double>");
-                } else {
-                    try output.appendSlice(self.allocator, "^^<http://www.w3.org/2001/XMLSchema#integer>");
-                }
+                const is_double = std.mem.indexOfScalar(u8, n.lexeme, '.') != null;
+                try self.writeLiteralQuad(output, subject, predicate, n.lexeme, if (is_double) double else integer);
             },
+            .arr => |arr| for (arr) |item| try self.serializeQuad(output, subject, predicate, item),
             .obj => |obj| {
-                // Check for @value
                 for (obj) |member| {
                     if (std.mem.eql(u8, member.k, Keywords.value)) {
                         return self.serializeQuad(output, subject, predicate, member.v);
                     }
-                    if (std.mem.eql(u8, member.k, Keywords.id)) {
-                        if (member.v == .str) {
-                            if (std.mem.startsWith(u8, member.v.str, "_:")) {
-                                try output.appendSlice(self.allocator, member.v.str);
-                            } else {
-                                try output.append(self.allocator, '<');
-                                try output.appendSlice(self.allocator, member.v.str);
-                                try output.append(self.allocator, '>');
-                            }
-                            try output.appendSlice(self.allocator, " .\n");
-                            return;
-                        }
-                    }
                 }
-                return;
+                const label = try self.nodeLabel(obj);
+                defer self.allocator.free(label);
+                try self.writeSubjectAndPredicate(output, subject, predicate);
+                try self.writeNodeTerm(output, label);
+                try output.appendSlice(self.allocator, " .\n");
+                try self.serializeNode(output, label, obj);
             },
-            .arr => |arr| {
-                for (arr) |item| {
-                    try self.serializeQuad(output, subject, predicate, item);
-                }
-                return;
-            },
-            .null => return,
         }
+    }
 
+    /// `datatype` is `^^<...>` or empty.
+    fn writeLiteralQuad(
+        self: *Self,
+        output: *std.ArrayList(u8),
+        subject: []const u8,
+        predicate: []const u8,
+        value: []const u8,
+        datatype: []const u8,
+    ) SerializeError!void {
+        try self.writeSubjectAndPredicate(output, subject, predicate);
+        try output.append(self.allocator, '"');
+        try self.escapeNQuadsString(output, value);
+        try output.append(self.allocator, '"');
+        try output.appendSlice(self.allocator, datatype);
         try output.appendSlice(self.allocator, " .\n");
     }
 
+    fn writeSubjectAndPredicate(self: *Self, output: *std.ArrayList(u8), subject: []const u8, predicate: []const u8) SerializeError!void {
+        try self.writeNodeTerm(output, subject);
+        try output.append(self.allocator, ' ');
+        try self.writeIri(output, predicate);
+        try output.append(self.allocator, ' ');
+    }
+
+    /// Write a blank node label or an IRI.
+    fn writeNodeTerm(self: *Self, output: *std.ArrayList(u8), id: []const u8) SerializeError!void {
+        if (!std.mem.startsWith(u8, id, "_:")) return self.writeIri(output, id);
+        if (!isBlankNodeLabel(id)) return Error.InvalidBlankNodeLabel;
+        try output.appendSlice(self.allocator, id);
+    }
+
+    fn writeIri(self: *Self, output: *std.ArrayList(u8), iri: []const u8) SerializeError!void {
+        if (!isIriText(iri)) return Error.InvalidIri;
+        try output.append(self.allocator, '<');
+        try output.appendSlice(self.allocator, iri);
+        try output.append(self.allocator, '>');
+    }
+
+    /// Escape a literal as canonical N-Quads does: a short escape where there is
+    /// one, `\u00XX` for every other control character.
     fn escapeNQuadsString(self: *Self, output: *std.ArrayList(u8), s: []const u8) !void {
         for (s) |c| {
             switch (c) {
+                0x08 => try output.appendSlice(self.allocator, "\\b"),
+                '\t' => try output.appendSlice(self.allocator, "\\t"),
                 '\n' => try output.appendSlice(self.allocator, "\\n"),
+                0x0C => try output.appendSlice(self.allocator, "\\f"),
                 '\r' => try output.appendSlice(self.allocator, "\\r"),
                 '"' => try output.appendSlice(self.allocator, "\\\""),
                 '\\' => try output.appendSlice(self.allocator, "\\\\"),
+                0x00...0x07, 0x0B, 0x0E...0x1F, 0x7F => {
+                    const hex = "0123456789ABCDEF";
+                    try output.appendSlice(self.allocator, &.{ '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0xF] });
+                },
                 else => try output.append(self.allocator, c),
             }
         }
@@ -1564,6 +1592,39 @@ pub const Processor = struct {
 // =============================================================================
 // Helper Functions
 // =============================================================================
+
+/// Whether `iri` can stand between `<` and `>` in N-Quads (production IRIREF).
+fn isIriText(iri: []const u8) bool {
+    for (iri) |c| switch (c) {
+        0x00...0x20, '<', '>', '"', '{', '}', '|', '^', '`', '\\' => return false,
+        else => {},
+    };
+    return std.unicode.utf8ValidateSlice(iri);
+}
+
+/// Whether `label`, which starts with `_:`, is an N-Quads BLANK_NODE_LABEL:
+/// `_:` (PN_CHARS_U | [0-9]) ((PN_CHARS | '.')* PN_CHARS)?
+fn isBlankNodeLabel(label: []const u8) bool {
+    const name = label["_:".len..];
+    if (name.len == 0 or name[name.len - 1] == '.') return false;
+    const view = std.unicode.Utf8View.init(name) catch return false;
+    var iter = view.iterator();
+    var first = true;
+    while (iter.nextCodepoint()) |cp| : (first = false) {
+        const allowed = switch (cp) {
+            // PN_CHARS_U and digits
+            'A'...'Z', 'a'...'z', '0'...'9', '_', ':' => true,
+            0xC0...0xD6, 0xD8...0xF6, 0xF8...0x2FF, 0x370...0x37D, 0x37F...0x1FFF => true,
+            0x200C...0x200D, 0x2070...0x218F, 0x2C00...0x2FEF, 0x3001...0xD7FF => true,
+            0xF900...0xFDCF, 0xFDF0...0xFFFD, 0x10000...0xEFFFF => true,
+            // the rest of PN_CHARS, and '.'
+            '-', '.', 0xB7, 0x300...0x36F, 0x203F...0x2040 => !first,
+            else => false,
+        };
+        if (!allowed) return false;
+    }
+    return true;
+}
 
 fn freeValue(allocator: std.mem.Allocator, value: json.Value) void {
     switch (value) {
@@ -2682,4 +2743,105 @@ test "SONNY-8483: a remote array of contexts larger than the cache" {
     const result = try expand(arena.allocator(), .{ .obj = &doc_members }, .{ .document_loader = loadFromArrayLoader });
     try std.testing.expectEqual(@as(usize, 1), result.obj.len);
     try std.testing.expectEqual(@as(usize, 121), loader.getCacheStats().misses);
+}
+
+// =============================================================================
+// SONNY-8483: N-Quads output
+// =============================================================================
+
+/// Parse `text`, convert it and compare; a null `want` means any output.
+fn expectNQuads(text: []const u8, want: ?[]const u8) !void {
+    const allocator = std.testing.allocator;
+    var err = json.ParseError.init();
+    var doc = try json.parse(allocator, text, .{}, &err);
+    defer doc.deinit();
+    const got = try toNQuads(allocator, doc.root, .{});
+    defer allocator.free(got);
+    if (want) |w| try std.testing.expectEqualStrings(w, got);
+}
+
+test "SONNY-8483: an identifier cannot add quads" {
+    const invalid_iris = [_][]const u8{
+        \\{"@id":"http://a> <http://p> <http://o> .\n<http://evil","http://p":"x"}
+        ,
+        \\{"@id":"http://a","http://p> <http://o> .\n<http://evil> <http://q":"x"}
+        ,
+        \\{"@id":"http://a","http://p":{"@id":"http://o> .\n<http://evil> <http://q> <http://r"}}
+        ,
+        \\{"@id":"http://a","http://p":[{"@id":"http://a b"}]}
+        ,
+        \\{"@id":"http://a\\u003e","http://p":"x"}
+        ,
+    };
+    for (invalid_iris) |text| {
+        std.testing.expectError(Error.InvalidIri, expectNQuads(text, null)) catch |e| {
+            std.debug.print("document: {s}\n", .{text});
+            return e;
+        };
+    }
+    const invalid_labels = [_][]const u8{
+        \\{"@id":"_:b0 <http://p> <http://o> .\n_:b1","http://p":"x"}
+        ,
+        \\{"@id":"http://a","http://p":{"@id":"_:b0 .\n<http://evil> <http://q> _:b1"}}
+        ,
+        \\{"@id":"_:","http://p":"x"}
+        ,
+        \\{"@id":"_:-a","http://p":"x"}
+        ,
+        \\{"@id":"_:a.","http://p":"x"}
+        ,
+    };
+    for (invalid_labels) |text| {
+        std.testing.expectError(Error.InvalidBlankNodeLabel, expectNQuads(text, null)) catch |e| {
+            std.debug.print("document: {s}\n", .{text});
+            return e;
+        };
+    }
+}
+
+test "SONNY-8483: N-Quads literals are escaped" {
+    try expectNQuads(
+        \\{"@id":"http://a","http://p":"\" .\n\r\t\b\f\\\u0000\u001f\u007fé"}
+    ,
+        \\<http://a> <http://p> "\" .\n\r\t\b\f\\\u0000\u001F\u007Fé" .
+        \\
+    );
+    // A number built by a caller is not limited to number characters.
+    const allocator = std.testing.allocator;
+    var members = [_]json.Member{
+        .{ .k = "@id", .v = .{ .str = "http://a" } },
+        .{ .k = "http://p", .v = .{ .num = .{ .lexeme = "1\" .\n", .sign = 1, .digits = "1", .exp10 = 0 } } },
+    };
+    const got = try toNQuads(allocator, .{ .obj = &members }, .{});
+    defer allocator.free(got);
+    try std.testing.expectEqualStrings(
+        \\<http://a> <http://p> "1\" .\n"^^<http://www.w3.org/2001/XMLSchema#double> .
+        \\
+    , got);
+}
+
+test "SONNY-8483: distinct nodes get distinct blank node labels" {
+    // The document already uses _:b1, which must not be minted.
+    try expectNQuads(
+        \\[{"http://p":"1"},{"http://p":"2"},{"@id":"_:b1","http://p":"3"}]
+    ,
+        \\_:b0 <http://p> "1" .
+        \\_:b2 <http://p> "2" .
+        \\_:b1 <http://p> "3" .
+        \\
+    );
+}
+
+test "SONNY-8483: arrays and nested nodes give well-formed quads" {
+    try expectNQuads(
+        \\{"@id":"http://a","http://p":["1",{"@value":true},{"http://q":2},{"@id":"http://b","http://q":2.5}]}
+    ,
+        \\<http://a> <http://p> "1" .
+        \\<http://a> <http://p> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> .
+        \\<http://a> <http://p> _:b0 .
+        \\_:b0 <http://q> "2"^^<http://www.w3.org/2001/XMLSchema#integer> .
+        \\<http://a> <http://p> <http://b> .
+        \\<http://b> <http://q> "2.5"^^<http://www.w3.org/2001/XMLSchema#double> .
+        \\
+    );
 }
