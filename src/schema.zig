@@ -677,8 +677,11 @@ fn parseTypeKeyword(a: std.mem.Allocator, v: Value) !?[]const []const u8 {
 /// end the whole validation, through every nested context: inside `not`, `if`,
 /// `oneOf`, ... "could not tell" must never be read as "did not match".
 /// `validate` turns `DepthLimit` into an invalid report that names the limit
-/// and returns the other two to the caller.
-const ValidateError = error{ OutOfMemory, RegexLimit, DepthLimit };
+/// and returns the others to the caller.
+const ValidateError = error{ OutOfMemory, RegexLimit, ValidationLimit, DepthLimit };
+
+/// Steps for visiting one schema node with one value.
+const node_steps = 8;
 
 const ValidationContext = struct {
     allocator: std.mem.Allocator,
@@ -689,11 +692,13 @@ const ValidationContext = struct {
     /// Where `exceedDepth` leaves its error. Shared with nested contexts and
     /// owned by `validate`.
     limit: *?ValidationError,
+    /// What is left of `max_validation_steps`. Shared with nested contexts:
+    /// their number is what can grow out of proportion.
+    steps: *u64,
     opts: SchemaOptions,
     schema: *const CompiledSchema,
     evaluated_props: std.StringHashMap(void),
     evaluated_items: std.AutoHashMap(usize, void),
-    allocated_ptrs: std.ArrayList([]const u8),
     /// Cache for resolved $ref references - maps (ref, base_uri) to resolved node
     ref_cache: RefCache,
     /// Cache for resolved $dynamicRef references
@@ -731,17 +736,17 @@ const ValidationContext = struct {
         }
     };
 
-    fn init(a: std.mem.Allocator, sch: *const CompiledSchema, opts: SchemaOptions, limit: *?ValidationError) ValidationContext {
+    fn init(a: std.mem.Allocator, sch: *const CompiledSchema, opts: SchemaOptions, limit: *?ValidationError, steps: *u64) ValidationContext {
         return .{
             .allocator = a,
             .errors = .empty,
             .failed = false,
             .limit = limit,
+            .steps = steps,
             .opts = opts,
             .schema = sch,
             .evaluated_props = std.StringHashMap(void).init(a),
             .evaluated_items = std.AutoHashMap(usize, void).init(a),
-            .allocated_ptrs = .empty,
             .ref_cache = RefCache.init(a),
             .dynamic_ref_cache = RefCache.init(a),
         };
@@ -749,7 +754,7 @@ const ValidationContext = struct {
 
     /// A context for a subschema whose failures do not fail `self`.
     fn nested(self: *const ValidationContext) ValidationContext {
-        return init(self.allocator, self.schema, self.opts, self.limit);
+        return init(self.allocator, self.schema, self.opts, self.limit, self.steps);
     }
 
     fn deinit(self: *ValidationContext) void {
@@ -758,57 +763,192 @@ const ValidationContext = struct {
         self.errors.deinit(self.allocator);
         self.evaluated_props.deinit();
         self.evaluated_items.deinit();
-        for (self.allocated_ptrs.items) |ptr| {
-            self.allocator.free(ptr);
-        }
-        self.allocated_ptrs.deinit(self.allocator);
         self.ref_cache.deinit();
         self.dynamic_ref_cache.deinit();
     }
 
+    /// Account for `n` steps before taking them.
+    fn spend(self: *ValidationContext, n: u64) error{ValidationLimit}!void {
+        if (n > self.steps.*) {
+            self.steps.* = 0;
+            return error.ValidationLimit;
+        }
+        self.steps.* -= n;
+    }
+
+    /// Account for looking up every key of `obj` in a hash map.
+    fn spendKeys(self: *ValidationContext, obj: []const Member) error{ValidationLimit}!void {
+        for (obj) |m| try self.spend(1 + m.k.len / 64);
+    }
+
+    /// Account for copying what `other` evaluated.
+    fn spendMerge(self: *ValidationContext, other: *const ValidationContext) error{ValidationLimit}!void {
+        try self.spend(@as(u64, 2) * other.evaluated_props.count() + other.evaluated_items.count());
+        var keys = other.evaluated_props.keyIterator();
+        while (keys.next()) |key| try self.spend(key.len / 64);
+    }
+
+    /// Match `str` against `pattern` within both step limits.
+    fn matches(self: *ValidationContext, pattern: *const regex_mod.Regex, str: []const u8) ValidateError!bool {
+        try self.spend(pattern.setupSteps());
+        const max = @min(self.opts.regex_max_steps, self.steps.*);
+        var budget: regex_mod.Budget = .{ .remaining = @intCast(max) };
+        defer self.steps.* -= max - budget.remaining;
+        return pattern.matchWithin(str, &budget) catch |e| switch (e) {
+            error.RegexLimit => if (max < self.opts.regex_max_steps) error.ValidationLimit else error.RegexLimit,
+            error.OutOfMemory => error.OutOfMemory,
+        };
+    }
+
+    /// `Value.eql`, accounting for every comparison: that of two objects takes
+    /// up to the product of their sizes.
+    fn equal(self: *ValidationContext, a: Value, b: Value) error{ValidationLimit}!bool {
+        try self.spend(1);
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+        switch (a) {
+            .null, .bool => return a.eql(b),
+            .num => |n| {
+                try self.spend(@min(n.digits.len, b.num.digits.len) / 16);
+                return a.eql(b);
+            },
+            .str => |str| return self.equalStr(str, b.str),
+            .arr => |items| {
+                if (items.len != b.arr.len) return false;
+                for (items, b.arr) |x, y| if (!try self.equal(x, y)) return false;
+                return true;
+            },
+            .obj => |obj| {
+                if (obj.len != b.obj.len) return false;
+                for (obj) |m| {
+                    const other = try self.findMember(b.obj, m.k) orelse return false;
+                    if (!try self.equal(m.v, other)) return false;
+                }
+                return true;
+            },
+        }
+    }
+
+    fn equalStr(self: *ValidationContext, a: []const u8, b: []const u8) error{ValidationLimit}!bool {
+        if (a.len != b.len) return false;
+        try self.spend(a.len / 64);
+        return std.mem.eql(u8, a, b);
+    }
+
+    /// The value of the first member of `obj` with the key `key`.
+    fn findMember(self: *ValidationContext, obj: []const Member, key: []const u8) error{ValidationLimit}!?Value {
+        for (obj, 0..) |m, i| {
+            // Skipping a key costs less than a step.
+            if (i % 4 == 0) try self.spend(1);
+            if (try self.equalStr(m.k, key)) return m.v;
+        }
+        return null;
+    }
+
+    /// Whether two of `items` are equal. Only those with the same hash are
+    /// compared, so that a long array does not take the square of its length.
+    fn hasDuplicates(self: *ValidationContext, items: []const Value) ValidateError!bool {
+        const Entry = struct {
+            hash: u64,
+            value: Value,
+
+            fn lessThan(_: void, lhs: @This(), rhs: @This()) bool {
+                return lhs.hash < rhs.hash;
+            }
+        };
+        const entries = try self.allocator.alloc(Entry, items.len);
+        defer self.allocator.free(entries);
+        for (entries, items) |*entry, item| entry.* = .{ .hash = try self.hashValue(item), .value = item };
+        std.mem.sort(Entry, entries, {}, Entry.lessThan);
+        for (entries, 1..) |entry, next| {
+            for (entries[next..]) |other| {
+                if (other.hash != entry.hash) break;
+                if (try self.equal(entry.value, other.value)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// A hash that is the same for values that are equal per `Value.eql`.
+    fn hashValue(self: *ValidationContext, v: Value) error{ValidationLimit}!u64 {
+        // fips-exempt: non-security — finds candidates for a comparison.
+        var hasher = std.hash.Wyhash.init(@intFromEnum(std.meta.activeTag(v)));
+        try self.spend(2);
+        switch (v) {
+            .null => {},
+            .bool => |b| hasher.update(&.{@intFromBool(b)}),
+            .num => |n| {
+                try self.spend(n.digits.len / 64);
+                hasher.update(n.digits);
+                // Zero is equal to zero with any sign and exponent.
+                if (!std.mem.eql(u8, n.digits, "0")) {
+                    hasher.update(std.mem.asBytes(&n.exp10));
+                    hasher.update(std.mem.asBytes(&n.sign));
+                }
+            },
+            .str => |str| {
+                try self.spend(str.len / 64);
+                hasher.update(str);
+            },
+            .arr => |items| for (items) |item| hasher.update(std.mem.asBytes(&try self.hashValue(item))),
+            .obj => |obj| {
+                // The order of the members does not matter.
+                var sum: u64 = 0;
+                for (obj) |m| {
+                    try self.spend(m.k.len / 64);
+                    sum +%= std.hash.Wyhash.hash(try self.hashValue(m.v), m.k);
+                }
+                hasher.update(std.mem.asBytes(&sum));
+            },
+        }
+        return hasher.final();
+    }
+
     /// Get cached $ref resolution or compute and cache it
-    fn getCachedRef(self: *ValidationContext, ref: []const u8, base_uri: []const u8) error{OutOfMemory}!?*const SchemaNode {
+    fn getCachedRef(self: *ValidationContext, ref: []const u8, base_uri: []const u8) error{ OutOfMemory, ValidationLimit }!?*const SchemaNode {
         const key = RefCacheKey{ .ref = ref, .base_uri = base_uri };
+        try self.spend((ref.len + base_uri.len) / 64);
         if (self.ref_cache.get(key)) |cached| {
             return cached;
         }
 
         // Not cached - resolve and cache
+        try self.spend(ref.len + base_uri.len);
         const resolved = try resolveRef(self.allocator, self.schema, ref, base_uri);
         try self.ref_cache.put(key, resolved);
         return resolved;
     }
 
     /// Get cached $dynamicRef resolution or compute and cache it
-    fn getCachedDynamicRef(self: *ValidationContext, ref: []const u8, base_uri: []const u8) error{OutOfMemory}!?*const SchemaNode {
+    fn getCachedDynamicRef(self: *ValidationContext, ref: []const u8, base_uri: []const u8) error{ OutOfMemory, ValidationLimit }!?*const SchemaNode {
         const key = RefCacheKey{ .ref = ref, .base_uri = base_uri };
+        try self.spend((ref.len + base_uri.len) / 64);
         if (self.dynamic_ref_cache.get(key)) |cached| {
             return cached;
         }
 
         // Not cached - resolve and cache
+        try self.spend(ref.len + base_uri.len);
         const resolved = resolveDynamicRef(self.allocator, self.schema, ref, base_uri);
         try self.dynamic_ref_cache.put(key, resolved);
         return resolved;
     }
 
+    /// The pointer to a member of `base`, owned by the caller.
     fn allocPtr(self: *ValidationContext, base: []const u8, key: []const u8) ![]const u8 {
-        const ptr = try pointer.append(base, key, self.allocator);
-        errdefer self.allocator.free(ptr);
-        try self.allocated_ptrs.append(self.allocator, ptr);
-        return ptr;
+        try self.spend((base.len + key.len) / 16);
+        return pointer.append(base, key, self.allocator);
     }
 
+    /// The pointer to an item of `base`, owned by the caller.
     fn allocIdxPtr(self: *ValidationContext, base: []const u8, idx: usize) ![]const u8 {
-        const ptr = try pointer.appendIndex(base, idx, self.allocator);
-        errdefer self.allocator.free(ptr);
-        try self.allocated_ptrs.append(self.allocator, ptr);
-        return ptr;
+        try self.spend(base.len / 16);
+        return pointer.appendIndex(base, idx, self.allocator);
     }
 
     fn addError(self: *ValidationContext, inst_ptr: []const u8, schema_ptr: []const u8, keyword: []const u8, message: []const u8) !void {
         self.failed = true;
         if (self.errors.items.len >= self.opts.max_errors) return;
+        try self.spend(node_steps + (inst_ptr.len + schema_ptr.len) / 64);
 
         const err = try makeError(self.allocator, inst_ptr, schema_ptr, keyword, message);
         errdefer freeError(self.allocator, err);
@@ -861,16 +1001,19 @@ fn freeError(a: std.mem.Allocator, err: ValidationError) void {
 /// Returns `error.RegexLimit` when a pattern needs more than
 /// `opts.regex_max_steps` steps on a string of the instance: whether the
 /// instance is valid is then unknown, and the caller must not accept it.
+/// Returns `error.ValidationLimit` in the same way when the whole validation
+/// needs more than `opts.max_validation_steps` steps.
 /// Exceeding a depth limit gives an invalid report whose error names the limit.
 pub fn validate(a: std.mem.Allocator, sch: *const CompiledSchema, inst: Value, opts: SchemaOptions) !ValidationReport {
     var limit: ?ValidationError = null;
     defer if (limit) |err| freeError(a, err);
-    var ctx = ValidationContext.init(a, sch, opts, &limit);
+    var steps = opts.max_validation_steps;
+    var ctx = ValidationContext.init(a, sch, opts, &limit, &steps);
     errdefer ctx.deinit();
 
     validateNode(&ctx, inst, sch.root, "", 0, 0) catch |e| switch (e) {
         error.DepthLimit => try ctx.reportLimit(),
-        error.OutOfMemory, error.RegexLimit => |other| return other,
+        error.OutOfMemory, error.RegexLimit, error.ValidationLimit => |other| return other,
     };
 
     const errors = try ctx.errors.toOwnedSlice(a);
@@ -878,10 +1021,6 @@ pub fn validate(a: std.mem.Allocator, sch: *const CompiledSchema, inst: Value, o
     // Clean up ctx resources (except errors which is now owned by caller)
     ctx.evaluated_props.deinit();
     ctx.evaluated_items.deinit();
-    for (ctx.allocated_ptrs.items) |ptr| {
-        a.free(ptr);
-    }
-    ctx.allocated_ptrs.deinit(a);
     ctx.ref_cache.deinit();
     ctx.dynamic_ref_cache.deinit();
 
@@ -1239,6 +1378,8 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
         return ctx.exceedDepth(inst_ptr, node.location, "$ref", "RefDepthLimit: $ref depth exceeded max_ref_depth");
     }
 
+    try ctx.spend(node_steps);
+
     // Boolean schema
     if (node.is_bool_schema) {
         if (!node.bool_value) {
@@ -1264,6 +1405,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
     // Type validation
     if (node.schema_type) |types| {
         var type_valid = false;
+        try ctx.spend(types.len / 8);
         for (types) |t| {
             if (matchType(inst, t)) {
                 type_valid = true;
@@ -1277,7 +1419,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
 
     // Const validation
     if (node.const_val) |cv| {
-        if (!inst.eql(cv)) {
+        if (!try ctx.equal(inst, cv)) {
             try ctx.addError(inst_ptr, node.location, "const", "value mismatch");
         }
     }
@@ -1286,7 +1428,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
     if (node.enum_vals) |ev| {
         var found = false;
         for (ev) |e| {
-            if (inst.eql(e)) {
+            if (try ctx.equal(inst, e)) {
                 found = true;
                 break;
             }
@@ -1299,6 +1441,9 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
     // Number validations
     if (inst == .num) {
         const num = inst.num;
+        // A comparison ends at the last digit of either number; `multipleOf`
+        // divides digit by digit.
+        try ctx.spend(num.digits.len / if (node.multiple_of == null) @as(u64, 16) else 2);
 
         if (node.minimum) |min| {
             if (number_mod.compare(num, min) < 0) {
@@ -1339,6 +1484,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
         // only when a length keyword is present. The previous code walked the
         // string twice when both minLength and maxLength were set.
         if (node.min_length != null or node.max_length != null) {
+            try ctx.spend(str.len / 16);
             const len = countUtf8CodePoints(str);
             if (node.min_length) |min| {
                 if (len < min) {
@@ -1353,13 +1499,14 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
         }
 
         if (node.pattern) |pat| {
-            if (!try pat.match(str, ctx.opts.regex_max_steps)) {
+            if (!try ctx.matches(pat, str)) {
                 try ctx.addError(inst_ptr, node.location, "pattern", "does not match pattern");
             }
         }
 
         if (node.format) |fmt| {
             if (ctx.opts.format_assertion) {
+                try ctx.spend(str.len / 16);
                 if (!validateFormat(str, fmt, ctx.opts)) {
                     var msg_buf: [64]u8 = undefined;
                     const msg = std.fmt.bufPrint(&msg_buf, "must match format {s}", .{fmt}) catch "invalid format";
@@ -1386,13 +1533,8 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
         }
 
         if (node.unique_items) {
-            outer: for (arr, 0..) |item, i| {
-                for (arr[i + 1 ..]) |other| {
-                    if (item.eql(other)) {
-                        try ctx.addError(inst_ptr, node.location, "uniqueItems", "items not unique");
-                        break :outer;
-                    }
-                }
+            if (try ctx.hasDuplicates(arr)) {
+                try ctx.addError(inst_ptr, node.location, "uniqueItems", "items not unique");
             }
         }
 
@@ -1400,9 +1542,11 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
         var prefix_len: usize = 0;
         if (node.prefix_items) |prefix| {
             prefix_len = prefix.len;
+            try ctx.spend(prefix.len);
             for (prefix, 0..) |schema, i| {
                 if (i < arr.len) {
                     const item_ptr = try ctx.allocIdxPtr(inst_ptr, i);
+                    defer ctx.allocator.free(item_ptr);
                     try validateNode(ctx, arr[i], schema, item_ptr, depth, sdepth + 1);
                     try ctx.evaluated_items.put(i, {});
                 }
@@ -1414,6 +1558,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
             if (prefix_len < arr.len) {
                 for (arr[prefix_len..], prefix_len..) |item, i| {
                     const item_ptr = try ctx.allocIdxPtr(inst_ptr, i);
+                    defer ctx.allocator.free(item_ptr);
                     try validateNode(ctx, item, items_schema, item_ptr, depth, sdepth + 1);
                     try ctx.evaluated_items.put(i, {});
                 }
@@ -1463,15 +1608,9 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
 
         // Required
         if (node.required) |required| {
+            try ctx.spend(required.len);
             for (required) |req| {
-                var found = false;
-                for (obj) |m| {
-                    if (std.mem.eql(u8, m.k, req)) {
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) {
+                if (try ctx.findMember(obj, req) == null) {
                     try ctx.addError(inst_ptr, node.location, "required", "missing required property");
                 }
             }
@@ -1479,9 +1618,11 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
 
         // Properties
         if (node.properties) |properties| {
+            try ctx.spendKeys(obj);
             for (obj) |m| {
                 if (properties.get(m.k)) |prop_schema| {
                     const prop_ptr = try ctx.allocPtr(inst_ptr, m.k);
+                    defer ctx.allocator.free(prop_ptr);
                     try validateNode(ctx, m.v, prop_schema, prop_ptr, depth, sdepth + 1);
                     try ctx.evaluated_props.put(m.k, {});
                 }
@@ -1492,8 +1633,9 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
         if (node.pattern_properties) |patterns| {
             for (obj) |m| {
                 for (patterns) |pp| {
-                    if (try pp.pattern.match(m.k, ctx.opts.regex_max_steps)) {
+                    if (try ctx.matches(pp.pattern, m.k)) {
                         const prop_ptr = try ctx.allocPtr(inst_ptr, m.k);
+                        defer ctx.allocator.free(prop_ptr);
                         try validateNode(ctx, m.v, pp.schema, prop_ptr, depth, sdepth + 1);
                         try ctx.evaluated_props.put(m.k, {});
                     }
@@ -1503,6 +1645,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
 
         // Additional properties
         if (node.additional_properties) |ap_schema| {
+            try ctx.spendKeys(obj);
             for (obj) |m| {
                 var covered = false;
 
@@ -1512,7 +1655,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
 
                 if (!covered and node.pattern_properties != null) {
                     for (node.pattern_properties.?) |pp| {
-                        if (try pp.pattern.match(m.k, ctx.opts.regex_max_steps)) {
+                        if (try ctx.matches(pp.pattern, m.k)) {
                             covered = true;
                             break;
                         }
@@ -1521,6 +1664,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
 
                 if (!covered) {
                     const prop_ptr = try ctx.allocPtr(inst_ptr, m.k);
+                    defer ctx.allocator.free(prop_ptr);
                     try validateNode(ctx, m.v, ap_schema, prop_ptr, depth, sdepth + 1);
                     try ctx.evaluated_props.put(m.k, {});
                 }
@@ -1536,17 +1680,12 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
 
         // Dependent required
         if (node.dependent_required) |dep_req| {
+            try ctx.spendKeys(obj);
             for (obj) |m| {
                 if (dep_req.get(m.k)) |reqs| {
+                    try ctx.spend(reqs.len);
                     for (reqs) |req| {
-                        var found = false;
-                        for (obj) |m2| {
-                            if (std.mem.eql(u8, m2.k, req)) {
-                                found = true;
-                                break;
-                            }
-                        }
-                        if (!found) {
+                        if (try ctx.findMember(obj, req) == null) {
                             try ctx.addError(inst_ptr, node.location, "dependentRequired", "missing dependent property");
                         }
                     }
@@ -1556,6 +1695,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
 
         // Dependent schemas
         if (node.dependent_schemas) |dep_sch| {
+            try ctx.spendKeys(obj);
             for (obj) |m| {
                 if (dep_sch.get(m.k)) |schema| {
                     try validateNode(ctx, inst, schema, inst_ptr, depth, sdepth + 1);
@@ -1581,6 +1721,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
             if (!sub_ctx.failed) {
                 valid = true;
                 // Merge evaluated tracking from successful branch
+                try ctx.spendMerge(&sub_ctx);
                 var prop_it = sub_ctx.evaluated_props.keyIterator();
                 while (prop_it.next()) |key| {
                     try ctx.evaluated_props.put(key.*, {});
@@ -1612,6 +1753,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
                 valid_count += 1;
                 if (valid_count == 1) {
                     // Save evaluated tracking from first (and hopefully only) match
+                    try ctx.spendMerge(&sub_ctx);
                     var prop_it = sub_ctx.evaluated_props.keyIterator();
                     while (prop_it.next()) |key| {
                         try matching_props.put(key.*, {});
@@ -1655,6 +1797,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
         try validateNode(&sub_ctx, inst, if_sch, inst_ptr, depth, sdepth + 1);
 
         // Merge evaluated tracking from if branch (regardless of result)
+        try ctx.spendMerge(&sub_ctx);
         var prop_it = sub_ctx.evaluated_props.keyIterator();
         while (prop_it.next()) |key| {
             try ctx.evaluated_props.put(key.*, {});
@@ -1678,9 +1821,11 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
     // Unevaluated properties
     if (inst == .obj and node.unevaluated_properties != null) {
         const obj = inst.obj;
+        try ctx.spendKeys(obj);
         for (obj) |m| {
             if (!ctx.evaluated_props.contains(m.k)) {
                 const prop_ptr = try ctx.allocPtr(inst_ptr, m.k);
+                defer ctx.allocator.free(prop_ptr);
                 try validateNode(ctx, m.v, node.unevaluated_properties.?, prop_ptr, depth, sdepth + 1);
             }
         }
@@ -1689,9 +1834,11 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
     // Unevaluated items
     if (inst == .arr and node.unevaluated_items != null) {
         const arr = inst.arr;
+        try ctx.spend(arr.len);
         for (arr, 0..) |item, i| {
             if (!ctx.evaluated_items.contains(i)) {
                 const item_ptr = try ctx.allocIdxPtr(inst_ptr, i);
+                defer ctx.allocator.free(item_ptr);
                 try validateNode(ctx, item, node.unevaluated_items.?, item_ptr, depth, sdepth + 1);
             }
         }
@@ -2626,4 +2773,95 @@ test "SONNY-8483: running out of memory is an error, never a verdict" {
     try std.testing.checkAllAllocationFailures(allocator, validateRejects, .{ &compiled, Value{ .str = "x" } });
     var members = [_]Member{.{ .k = "k", .v = .{ .str = "y" } }};
     try std.testing.checkAllAllocationFailures(allocator, validateRejects, .{ &compiled, Value{ .obj = &members } });
+}
+
+test "SONNY-8483: nested contexts and references share one step budget" {
+    const a = std.testing.allocator;
+    // Every definition refers to the next one twice.
+    inline for (.{ "allOf", "anyOf", "oneOf" }) |keyword| {
+        var schema_json: std.Io.Writer.Allocating = .init(a);
+        defer schema_json.deinit();
+        const w = &schema_json.writer;
+        try w.writeAll("{\"not\":{\"$ref\":\"#/$defs/a0\"},\"$defs\":{");
+        for (0..18) |i| try w.print("\"a{d}\":{{\"" ++ keyword ++ "\":[{{\"$ref\":\"#/$defs/a{d}\"}},{{\"$ref\":\"#/$defs/a{d}\"}}]}},", .{ i, i + 1, i + 1 });
+        try w.writeAll("\"a18\":true}}");
+        const limited = verdict(schema_json.written(), .null, .{ .max_validation_steps = 1_000_000 });
+        try std.testing.expectError(error.ValidationLimit, limited);
+    }
+}
+
+test "SONNY-8483: the step budget covers the preparation of a match" {
+    var strings = [_]Value{.{ .str = "" }} ** 1000;
+    const schema_json =
+        \\{"items":{"pattern":"(a{1000}){50}"}}
+    ;
+    const limited = verdict(schema_json, .{ .arr = &strings }, .{ .max_validation_steps = 1_000_000 });
+    try std.testing.expectError(error.ValidationLimit, limited);
+    // The limit of a single match is still reported as such.
+    try std.testing.expectError(error.RegexLimit, verdict("{\"pattern\":\"a{50}\"}", .{ .str = "a" ** 40 }, .{ .regex_max_steps = 100 }));
+}
+
+test "SONNY-8483: the step budget covers comparisons" {
+    const a = std.testing.allocator;
+    var schema_json: std.Io.Writer.Allocating = .init(a);
+    defer schema_json.deinit();
+    const w = &schema_json.writer;
+    try w.writeAll("{\"items\":{\"enum\":[0");
+    for (0..2000) |i| try w.print(",\"{d}\"", .{i});
+    try w.writeAll("]}}");
+    var items = [_]Value{.{ .bool = true }} ** 2000;
+    const limited = verdict(schema_json.written(), .{ .arr = &items }, .{ .max_validation_steps = 1_000_000 });
+    try std.testing.expectError(error.ValidationLimit, limited);
+}
+
+test "SONNY-8483: ordinary large documents validate with the default options" {
+    const a = std.testing.allocator;
+    const schema_json =
+        \\{"type":"array","uniqueItems":true,"items":{"type":"object","required":["id","name","tags"],
+        \\"properties":{"id":{"type":"integer","minimum":0},"name":{"type":"string","maxLength":40,"pattern":"^[a-z]+ [0-9]+$"},
+        \\"tags":{"type":"array","items":{"enum":["a","b","c"]},"uniqueItems":true},"kind":{"anyOf":[{"const":"x"},{"const":"y"}]}},
+        \\"additionalProperties":false}}
+    ;
+    var instance: std.Io.Writer.Allocating = .init(a);
+    defer instance.deinit();
+    const w = &instance.writer;
+    // 100,000 objects would take a while in a debug build.
+    const count = 20_000;
+    for (0..count) |i| {
+        try w.print("{c}{{\"id\":{d},\"name\":\"name {d}\",\"tags\":[\"a\",\"c\"],\"kind\":\"y\"}}", .{ @as(u8, if (i == 0) '[' else ','), i, i });
+    }
+    try w.writeAll("]");
+    var err = json.ParseError.init();
+    var doc = try json.parse(a, instance.written(), .{}, &err);
+    defer doc.deinit();
+    // A fifth of the default, for a fifth of the objects
+    try std.testing.expect(try verdict(schema_json, doc.root, .{ .max_validation_steps = (SchemaOptions{}).max_validation_steps / 5 }));
+}
+
+test "SONNY-8483: unique items are compared by value" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { items: []const u8, unique: bool }{
+        .{ .items = "[1,2,\"1\",null,false,0,[],{},\"\"]", .unique = true },
+        .{ .items = "[{\"a\":1,\"b\":2},3,{\"b\":2,\"a\":1}]", .unique = false },
+        .{ .items = "[{\"a\":1,\"b\":2},{\"a\":2,\"b\":1}]", .unique = true },
+        .{ .items = "[0,1,-0.0e5]", .unique = false },
+        .{ .items = "[1.0,2,1]", .unique = false },
+        .{ .items = "[100,2,1e2]", .unique = false },
+        .{ .items = "[1,10,-1,0.1]", .unique = true },
+        .{ .items = "[[1,2],[2,1]]", .unique = true },
+        .{ .items = "[[1,[2]],[1,[2]]]", .unique = false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("items: {s}\n", .{case.items});
+        var err = json.ParseError.init();
+        var doc = try json.parse(a, case.items, .{}, &err);
+        defer doc.deinit();
+        // The pairwise comparison decides what is right.
+        var unique = true;
+        for (doc.root.arr, 1..) |x, next| for (doc.root.arr[next..]) |y| {
+            if (x.eql(y)) unique = false;
+        };
+        try std.testing.expectEqual(case.unique, unique);
+        try std.testing.expectEqual(unique, try verdict("{\"uniqueItems\":true}", doc.root, .{}));
+    }
 }
