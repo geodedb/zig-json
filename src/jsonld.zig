@@ -120,6 +120,10 @@ pub const Error = error{
     /// (no document loader configured, or the loader returned null). Raised
     /// instead of silently dropping the `@import`.
     ContextImportFailed,
+    /// A remote context document is not an object with an `@context` member, or
+    /// the one an `@import` refers to has another value in it than an object.
+    /// JSON-LD 1.1 calls it "invalid remote context".
+    InvalidRemoteContext,
     /// N-Quads output needs an IRI that contains a character N-Quads does not
     /// allow in one (a control character, a space or any of <>"{}|^`\).
     InvalidIri,
@@ -1060,12 +1064,29 @@ pub const Processor = struct {
     // =========================================================================
 
     fn processContext(self: *Self, active_context: *Context, local_context: json.Value, depth: u32) (Error || std.mem.Allocator.Error)!*Context {
-        return self.processContextPart(active_context, local_context, null, depth);
+        return self.processContextPart(active_context, local_context, .{}, depth);
+    }
+
+    /// Where a context comes from.
+    const ContextPart = struct {
+        /// The `@protected` of the context that imports this one, if it has
+        /// any; it takes precedence, as if both were one.
+        importing_protected: ?bool = null,
+        /// Whether it was loaded by its URL. The `@base` in such a context
+        /// does not apply to the document that refers to it.
+        remote: bool = false,
+    };
+
+    /// The context in a remote context document: the value of `@context`.
+    fn remoteContext(document: json.Value) Error!json.Value {
+        if (document != .obj) return Error.InvalidRemoteContext;
+        for (document.obj) |member| {
+            if (std.mem.eql(u8, member.k, Keywords.context)) return member.v;
+        }
+        return Error.InvalidRemoteContext;
     }
 
     /// `processContext` for a context that may be part of another one.
-    /// `importing_protected` is the `@protected` of the context that imports
-    /// this one, if it has any; it takes precedence, as if both were one.
     ///
     /// A term that is protected in `active_context` can only be defined again
     /// with the same definition. Property-scoped contexts, which JSON-LD 1.1
@@ -1074,7 +1095,7 @@ pub const Processor = struct {
         self: *Self,
         active_context: *Context,
         local_context: json.Value,
-        importing_protected: ?bool,
+        part: ContextPart,
         depth: u32,
     ) (Error || std.mem.Allocator.Error)!*Context {
         if (depth > self.options.max_depth) return Error.MaxDepthExceeded;
@@ -1122,7 +1143,7 @@ pub const Processor = struct {
                 const loader = self.options.document_loader orelse
                     return Error.ContextNotLoaded;
                 try self.spend(remote_context_cost, 0);
-                const loaded = loader(s) orelse return Error.ContextNotLoaded;
+                const loaded = try remoteContext(loader(s) orelse return Error.ContextNotLoaded);
 
                 const url_key = try self.allocator.dupe(u8, s);
                 var key_owned = true;
@@ -1147,13 +1168,16 @@ pub const Processor = struct {
                 // still targets `result`) frees the seed exactly once -- no
                 // double-free, because `result` is freed below ONLY on the
                 // success path where the errdefer never fires.
-                const processed = try self.processContextPart(result, loaded, importing_protected, depth + 1);
+                const processed = try self.processContextPart(result, loaded, .{
+                    .importing_protected = part.importing_protected,
+                    .remote = true,
+                }, depth + 1);
                 result.deinit();
                 self.allocator.destroy(result);
                 return processed;
             },
             .obj => |obj| {
-                var protected = importing_protected orelse try protectedMember(obj);
+                var protected = part.importing_protected orelse try protectedMember(obj);
 
                 // JSON-LD 1.1 @import (Section 4.1.2): resolve the referenced
                 // context and merge it BEFORE processing the rest of this
@@ -1176,8 +1200,9 @@ pub const Processor = struct {
                         const loader = self.options.document_loader orelse
                             return Error.ContextImportFailed;
                         try self.spend(remote_context_cost, 0);
-                        const imported = loader(import_url) orelse
-                            return Error.ContextImportFailed;
+                        const imported = try remoteContext(loader(import_url) orelse
+                            return Error.ContextImportFailed);
+                        if (imported != .obj) return Error.InvalidRemoteContext;
 
                         const url_key = try self.allocator.dupe(u8, import_url);
                         var key_owned = true;
@@ -1193,11 +1218,14 @@ pub const Processor = struct {
                         // Merge the imported context into `result` in place by
                         // processing it, then swapping the processed context's
                         // contents for `result`'s.
-                        const merged = try self.processContextPart(result, imported, protected, depth + 1);
+                        const merged = try self.processContextPart(result, imported, .{
+                            .importing_protected = protected,
+                            .remote = part.remote,
+                        }, depth + 1);
                         result.deinit();
                         result.* = merged.*;
                         self.allocator.destroy(merged);
-                        if (protected == null and imported == .obj) protected = try protectedMember(imported.obj);
+                        if (protected == null) protected = try protectedMember(imported.obj);
                     }
                 }
 
@@ -1214,7 +1242,7 @@ pub const Processor = struct {
                         continue;
                     } else if (std.mem.eql(u8, member.k, Keywords.base)) {
                         // Handle @base
-                        if (member.v == .str) {
+                        if (member.v == .str and !part.remote) {
                             try self.setText(&result.base, member.v.str);
                         }
                     } else if (std.mem.eql(u8, member.k, Keywords.vocab)) {
@@ -1261,7 +1289,7 @@ pub const Processor = struct {
                 // `current` (already freed seeds are no longer referenced).
                 var current = result;
                 for (arr) |ctx| {
-                    const processed = try self.processContextPart(current, ctx, importing_protected, depth + 1);
+                    const processed = try self.processContextPart(current, ctx, part, depth + 1);
                     // `processed` is now the live context; make the errdefer
                     // target it, then free the superseded `current`.
                     errdefer_target = processed;
@@ -2547,8 +2575,11 @@ test "ASR-009: deeply nested frame input returns MaxDepthExceeded (no crash)" {
 
 // Test document loader that always returns the SAME url it was asked for as a
 // string context, producing a self-referential context resolution cycle.
+var self_reference = [_]json.Member{.{ .k = "@context", .v = .null }};
+
 fn selfReferentialLoader(url: []const u8) ?json.Value {
-    return .{ .str = url };
+    self_reference[0].v = .{ .str = url };
+    return .{ .obj = &self_reference };
 }
 
 test "ASR-009: self-referential @context returns RecursiveContext (no infinite loop)" {
@@ -2599,9 +2630,11 @@ test "GAP-010: URL @context with no document loader returns ContextNotLoaded" {
 var import_ctx_members = [_]json.Member{
     .{ .k = "name", .v = .{ .str = "http://schema.org/name" } },
 };
+var import_document = [_]json.Member{.{ .k = "@context", .v = .{ .obj = &import_ctx_members } }};
+
 fn importLoader(url: []const u8) ?json.Value {
     if (std.mem.eql(u8, url, "https://example.org/base.jsonld")) {
-        return .{ .obj = &import_ctx_members };
+        return .{ .obj = &import_document };
     }
     return null;
 }
@@ -3057,14 +3090,17 @@ fn loadFromArrayLoader(url: []const u8) ?json.Value {
 /// `https://array` is an array of 120 context URLs; every other URL is a
 /// context with one term.
 fn fetchArrayContext(url: []const u8) RemoteContextLoader.FetchError![]const u8 {
-    if (!std.mem.eql(u8, url, "https://array")) return fetchTermContext(url);
+    if (!std.mem.eql(u8, url, "https://array")) {
+        return std.fmt.allocPrint(fetch_allocator, "{{\"@context\":{{\"term\":\"{s}#term\"}}}}", .{url}) catch
+            return error.NetworkError;
+    }
     var text: std.ArrayList(u8) = .empty;
     errdefer text.deinit(fetch_allocator);
     for (0..120) |i| {
-        text.print(fetch_allocator, "{s}\"https://ctx/{d}\"", .{ if (i == 0) "[" else ",", i }) catch
+        text.print(fetch_allocator, "{s}\"https://ctx/{d}\"", .{ if (i == 0) "{\"@context\":[" else ",", i }) catch
             return error.NetworkError;
     }
-    text.append(fetch_allocator, ']') catch return error.NetworkError;
+    text.appendSlice(fetch_allocator, "]}") catch return error.NetworkError;
     return text.toOwnedSlice(fetch_allocator) catch return error.NetworkError;
 }
 
@@ -3345,15 +3381,18 @@ test "SONNY-8483: nested contexts share one processing budget" {
 var doubling_loads: usize = 0;
 var doubling_names: [40][16]u8 = undefined;
 var doubling_arrays: [40][2]json.Value = undefined;
+var doubling_documents: [40][1]json.Member = undefined;
 
 /// `n:<i>` is an array that names `n:<i+1>` twice; `n:39` is an empty object.
 fn doublingLoader(url: []const u8) ?json.Value {
     doubling_loads += 1;
     const i = std.fmt.parseInt(usize, url["n:".len..], 10) catch return null;
-    if (i + 1 >= doubling_arrays.len) return .{ .obj = &.{} };
+    doubling_documents[i] = .{.{ .k = "@context", .v = .{ .obj = &.{} } }};
+    if (i + 1 >= doubling_arrays.len) return .{ .obj = &doubling_documents[i] };
     const name = std.fmt.bufPrint(&doubling_names[i], "n:{d}", .{i + 1}) catch return null;
     doubling_arrays[i] = .{ .{ .str = name }, .{ .str = name } };
-    return .{ .arr = &doubling_arrays[i] };
+    doubling_documents[i][0].v = .{ .arr = &doubling_arrays[i] };
+    return .{ .obj = &doubling_documents[i] };
 }
 
 test "SONNY-8483: remote contexts count towards the processing budget" {
@@ -3400,8 +3439,10 @@ var protected_import = [_]json.Member{
     .{ .k = "b", .v = .{ .str = "http://b" } },
 };
 
+var protected_document = [_]json.Member{.{ .k = "@context", .v = .{ .obj = &protected_import } }};
+
 fn protectedLoader(url: []const u8) ?json.Value {
-    return if (std.mem.eql(u8, url, "https://protected")) .{ .obj = &protected_import } else null;
+    return if (std.mem.eql(u8, url, "https://protected")) .{ .obj = &protected_document } else null;
 }
 
 /// Expand `{"@context": <contexts>, "a": "x"}`.
@@ -3622,4 +3663,52 @@ test "SONNY-8483: the loader limits the memory of evicted contexts" {
     loader.releaseEvicted();
     try loader.preloadContext("https://a.example/p", context);
     try std.testing.expect(loader.loadContext("https://a.example/again") != null);
+}
+
+var remote_document: json.Value = .null;
+
+fn remoteDocumentLoader(_: []const u8) ?json.Value {
+    return remote_document;
+}
+
+test "SONNY-8483: a remote context is the @context of its document" {
+    const allocator = std.testing.allocator;
+    const by_url = "\"https://c.example/\"";
+    const by_import = "{\"@import\":\"https://c.example/\"}";
+    const wrapped =
+        \\{"@context":{"a":"http://a.example/a","@base":"http://evil.example/"},"b":"http://a.example/b"}
+    ;
+    const cases = [_]struct { document: []const u8, context: []const u8, want: ?anyerror }{
+        .{ .document = wrapped, .context = by_url, .want = null },
+        .{ .document = wrapped, .context = by_import, .want = null },
+        .{ .document = "{\"@context\":[" ++ "{\"a\":\"http://a.example/a\"}]}", .context = by_url, .want = null },
+        // No context document
+        .{ .document = "{\"a\":\"http://a.example/a\"}", .context = by_url, .want = Error.InvalidRemoteContext },
+        .{ .document = "{\"a\":\"http://a.example/a\"}", .context = by_import, .want = Error.InvalidRemoteContext },
+        .{ .document = "[{\"@context\":{}}]", .context = by_url, .want = Error.InvalidRemoteContext },
+        .{ .document = "null", .context = by_url, .want = Error.InvalidRemoteContext },
+        // An import needs an object.
+        .{ .document = "{\"@context\":[{}]}", .context = by_import, .want = Error.InvalidRemoteContext },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("document: {s}, context: {s}\n", .{ case.document, case.context });
+        var err = json.ParseError.init();
+        var remote = try json.parse(allocator, case.document, .{}, &err);
+        defer remote.deinit();
+        remote_document = remote.root;
+        const text = try std.fmt.allocPrint(allocator, "{{\"@context\":{s},\"a\":\"x\",\"b\":\"x\"}}", .{case.context});
+        defer allocator.free(text);
+        var doc = try json.parse(allocator, text, .{}, &err);
+        defer doc.deinit();
+        const result = expand(allocator, doc.root, .{ .document_loader = remoteDocumentLoader });
+        if (case.want) |want| {
+            try std.testing.expectError(want, result);
+            continue;
+        }
+        const expanded = try result;
+        defer freeValue(allocator, expanded);
+        // Members next to @context are not part of the context.
+        try std.testing.expectEqualStrings("http://a.example/a", expanded.obj[0].k);
+        try std.testing.expectEqualStrings("b", expanded.obj[1].k);
+    }
 }
