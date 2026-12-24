@@ -368,7 +368,15 @@ pub const FormatValidator = struct {
 /// Schema compilation options
 pub const SchemaOptions = struct {
     draft: Draft = .draft2020_12,
+    /// Size of a schema, together with the external schemas it refers to, as
+    /// JSON without insignificant space. Compiling more fails with
+    /// `ErrorCode.SchemaLimit`.
     max_schema_bytes: usize = 8 * 1024 * 1024,
+    /// Work and memory for compiling a schema with its external schemas; about
+    /// one unit for each instruction of a pattern that is copied and each four
+    /// bytes that the result keeps. Compiling fails with
+    /// `ErrorCode.SchemaLimit` when it is used up.
+    max_schema_work: u64 = 32_000_000,
     max_ref_depth: u16 = 64,
     max_errors: u16 = 8,
     format_assertion: bool = true,
