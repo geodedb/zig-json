@@ -1061,7 +1061,7 @@ fn resolveRef(alloc: std.mem.Allocator, schema: *const CompiledSchema, ref: []co
         // JSON pointer reference (# followed by /)
         if (ref[1] == '/') {
             const json_ptr = ref[1..];
-            return resolvePointer(base_node, json_ptr);
+            return resolvePointer(alloc, base_node, json_ptr);
         }
 
         // Anchor reference (# followed by name)
@@ -1110,7 +1110,7 @@ fn resolveRef(alloc: std.mem.Allocator, schema: *const CompiledSchema, ref: []co
                 return base_node;
             } else if (frag[0] == '/') {
                 // JSON pointer within the referenced schema
-                return resolvePointer(base_node, frag);
+                return resolvePointer(alloc, base_node, frag);
             } else {
                 // Anchor reference
                 if (schema.anchors.get(resolved_ref)) |node| return node;
@@ -1166,176 +1166,95 @@ fn resolveDynamicRef(alloc: std.mem.Allocator, schema: *const CompiledSchema, re
 }
 
 /// Resolve a JSON pointer within a SchemaNode tree
-fn resolvePointer(root: *const SchemaNode, ptr: []const u8) ?*const SchemaNode {
+fn resolvePointer(alloc: std.mem.Allocator, root: *const SchemaNode, ptr: []const u8) error{OutOfMemory}!?*const SchemaNode {
     if (ptr.len == 0) return root;
     if (ptr[0] != '/') return null;
 
-    var current: *const SchemaNode = root;
-    var rest = ptr[1..]; // Skip leading /
+    // A decoded segment is never longer than the encoded one.
+    const buf = try alloc.alloc(u8, ptr.len);
+    defer alloc.free(buf);
 
-    // Handle edge case: path is just "/" meaning empty string segment
-    if (rest.len == 0) {
-        // This would be looking for key "" at root level - not valid for schema
-        return null;
+    var current = root;
+    var segments = std.mem.splitScalar(u8, ptr[1..], '/');
+    while (segments.next()) |segment| {
+        const keyword = decodePointerSegment(segment, buf);
+
+        // Keywords with one subschema
+        if (navigateSchema(current, keyword)) |node| {
+            current = node;
+            continue;
+        }
+
+        // Keywords with several, of which the next segment names one. The name
+        // can be empty.
+        const container = std.meta.stringToEnum(SchemaContainer, keyword) orelse return null;
+        const name = decodePointerSegment(segments.next() orelse return null, buf);
+        current = switch (container) {
+            .@"$defs" => if (current.defs) |defs| defs.get(name) else null,
+            .properties => if (current.properties) |props| props.get(name) else null,
+            .dependentSchemas => if (current.dependent_schemas) |schemas| schemas.get(name) else null,
+            .patternProperties => for (current.pattern_properties orelse &.{}) |pp| {
+                if (std.mem.eql(u8, pp.pattern.pattern, name)) break pp.schema;
+            } else null,
+            .prefixItems => nodeAt(current.prefix_items, name),
+            .allOf => nodeAt(current.all_of, name),
+            .anyOf => nodeAt(current.any_of, name),
+            .oneOf => nodeAt(current.one_of, name),
+        } orelse return null;
     }
-
-    while (true) {
-        // Find next segment (empty segments are valid - they represent "" keys)
-        const slash_pos = std.mem.indexOf(u8, rest, "/");
-        const segment = if (slash_pos) |pos| rest[0..pos] else rest;
-        const remaining = if (slash_pos) |pos| rest[pos + 1 ..] else "";
-        const has_more = slash_pos != null;
-
-        // Decode JSON pointer escapes (~0 -> ~, ~1 -> /)
-        var decoded_buf: [256]u8 = undefined;
-        const decoded = decodePointerSegment(segment, &decoded_buf) orelse return null;
-
-        // Handle container segments that need to look at next segment for the key
-        if (std.mem.eql(u8, decoded, "$defs")) {
-            // $defs requires a next segment (the key name, which can be empty "")
-            if (!has_more) return null;
-
-            const next_slash = std.mem.indexOf(u8, remaining, "/");
-            const def_name_seg = if (next_slash) |pos| remaining[0..pos] else remaining;
-            var def_name_buf: [256]u8 = undefined;
-            const def_name = decodePointerSegment(def_name_seg, &def_name_buf) orelse return null;
-
-            if (current.defs) |defs| {
-                current = defs.get(def_name) orelse return null;
-            } else {
-                return null;
-            }
-
-            // If there's more path after the key, continue; otherwise we're done
-            if (next_slash) |pos| {
-                rest = remaining[pos + 1 ..];
-                if (rest.len == 0) return current; // Path ended with /
-                continue;
-            } else {
-                return current;
-            }
-        }
-
-        if (std.mem.eql(u8, decoded, "properties")) {
-            if (!has_more) return null;
-
-            const next_slash = std.mem.indexOf(u8, remaining, "/");
-            const prop_name_seg = if (next_slash) |pos| remaining[0..pos] else remaining;
-            var prop_name_buf: [256]u8 = undefined;
-            const prop_name = decodePointerSegment(prop_name_seg, &prop_name_buf) orelse return null;
-
-            if (current.properties) |props| {
-                current = props.get(prop_name) orelse return null;
-            } else {
-                return null;
-            }
-
-            if (next_slash) |pos| {
-                rest = remaining[pos + 1 ..];
-                if (rest.len == 0) return current;
-                continue;
-            } else {
-                return current;
-            }
-        }
-
-        if (std.mem.eql(u8, decoded, "prefixItems")) {
-            if (!has_more) return null;
-
-            const next_slash = std.mem.indexOf(u8, remaining, "/");
-            const idx_seg = if (next_slash) |pos| remaining[0..pos] else remaining;
-            const idx = std.fmt.parseInt(usize, idx_seg, 10) catch return null;
-
-            if (current.prefix_items) |items| {
-                if (idx >= items.len) return null;
-                current = items[idx];
-            } else {
-                return null;
-            }
-
-            if (next_slash) |pos| {
-                rest = remaining[pos + 1 ..];
-                if (rest.len == 0) return current;
-                continue;
-            } else {
-                return current;
-            }
-        }
-
-        if (std.mem.eql(u8, decoded, "allOf") or std.mem.eql(u8, decoded, "anyOf") or std.mem.eql(u8, decoded, "oneOf")) {
-            if (!has_more) return null;
-
-            const next_slash = std.mem.indexOf(u8, remaining, "/");
-            const idx_seg = if (next_slash) |pos| remaining[0..pos] else remaining;
-            const idx = std.fmt.parseInt(usize, idx_seg, 10) catch return null;
-
-            const arr = if (std.mem.eql(u8, decoded, "allOf"))
-                current.all_of
-            else if (std.mem.eql(u8, decoded, "anyOf"))
-                current.any_of
-            else
-                current.one_of;
-
-            if (arr) |a| {
-                if (idx >= a.len) return null;
-                current = a[idx];
-            } else {
-                return null;
-            }
-
-            if (next_slash) |pos| {
-                rest = remaining[pos + 1 ..];
-                if (rest.len == 0) return current;
-                continue;
-            } else {
-                return current;
-            }
-        }
-
-        // Direct schema node references
-        current = navigateSchema(current, decoded) orelse return null;
-
-        // If no more segments, we're done
-        if (!has_more) return current;
-        rest = remaining;
-        if (rest.len == 0) return current;
-    }
+    return current;
 }
 
-fn decodePointerSegment(segment: []const u8, buf: []u8) ?[]const u8 {
-    var out_idx: usize = 0;
-    var i: usize = 0;
+/// Keywords whose value holds several subschemas
+const SchemaContainer = enum {
+    @"$defs",
+    properties,
+    dependentSchemas,
+    patternProperties,
+    prefixItems,
+    allOf,
+    anyOf,
+    oneOf,
+};
 
-    while (i < segment.len and out_idx < buf.len) {
-        if (i + 1 < segment.len and segment[i] == '~') {
-            if (segment[i + 1] == '0') {
-                buf[out_idx] = '~';
-                i += 2;
-            } else if (segment[i + 1] == '1') {
-                buf[out_idx] = '/';
-                i += 2;
-            } else {
-                buf[out_idx] = segment[i];
-                i += 1;
-            }
-        } else if (i + 2 < segment.len and segment[i] == '%') {
-            // Handle percent-encoding (e.g., %25 -> %)
-            const hex = segment[i + 1 ..][0..2];
-            buf[out_idx] = unicode.parseHex2(hex) orelse {
-                buf[out_idx] = segment[i];
-                i += 1;
-                out_idx += 1;
+/// The node at a JSON pointer array index: digits without leading zeros.
+fn nodeAt(nodes: ?[]*SchemaNode, index: []const u8) ?*SchemaNode {
+    const items = nodes orelse return null;
+    if (index.len == 0 or (index.len > 1 and index[0] == '0')) return null;
+    for (index) |c| if (!std.ascii.isDigit(c)) return null;
+    const i = std.fmt.parseInt(usize, index, 10) catch return null;
+    return if (i < items.len) items[i] else null;
+}
+
+/// Decode a segment of a JSON pointer in a URI fragment into `buf`, which must
+/// be at least as long: percent-encoding first, then `~1` (/) and `~0` (~).
+fn decodePointerSegment(segment: []const u8, buf: []u8) []const u8 {
+    var len: usize = 0;
+    var i: usize = 0;
+    while (i < segment.len) : (len += 1) {
+        if (segment[i] == '%' and i + 2 < segment.len) {
+            if (unicode.parseHex2(segment[i + 1 ..][0..2])) |byte| {
+                buf[len] = byte;
+                i += 3;
                 continue;
-            };
-            i += 3;
-        } else {
-            buf[out_idx] = segment[i];
-            i += 1;
+            }
         }
-        out_idx += 1;
+        buf[len] = segment[i];
+        i += 1;
     }
 
-    return buf[0..out_idx];
+    var out: usize = 0;
+    i = 0;
+    while (i < len) : (out += 1) {
+        if (buf[i] == '~' and i + 1 < len and (buf[i + 1] == '0' or buf[i + 1] == '1')) {
+            buf[out] = if (buf[i + 1] == '0') '~' else '/';
+            i += 2;
+        } else {
+            buf[out] = buf[i];
+            i += 1;
+        }
+    }
+    return buf[0..out];
 }
 
 fn navigateSchema(node: *const SchemaNode, segment: []const u8) ?*const SchemaNode {
@@ -2567,19 +2486,19 @@ test "fips-exempt annotation present on schema ref-cache Wyhash site" {
 
 test "SONNY-2768: pointer %XX decoding takes exactly two hex digits" {
     var buf: [16]u8 = undefined;
-    try std.testing.expectEqualStrings("a%b", decodePointerSegment("a%25b", &buf).?);
-    try std.testing.expectEqualStrings("aJb", decodePointerSegment("a%4ab", &buf).?);
+    try std.testing.expectEqualStrings("a%b", decodePointerSegment("a%25b", &buf));
+    try std.testing.expectEqualStrings("aJb", decodePointerSegment("a%4ab", &buf));
     // A sign or separator is not a hex digit, so the '%' stays literal.
-    try std.testing.expectEqualStrings("a%+1b", decodePointerSegment("a%+1b", &buf).?);
-    try std.testing.expectEqualStrings("a%_1b", decodePointerSegment("a%_1b", &buf).?);
-    try std.testing.expectEqualStrings("a%-0b", decodePointerSegment("a%-0b", &buf).?);
+    try std.testing.expectEqualStrings("a%+1b", decodePointerSegment("a%+1b", &buf));
+    try std.testing.expectEqualStrings("a%_1b", decodePointerSegment("a%_1b", &buf));
+    try std.testing.expectEqualStrings("a%-0b", decodePointerSegment("a%-0b", &buf));
 }
 
 test "SONNY-2780: percent escape at the end of a pointer segment" {
     var buf: [8]u8 = undefined;
-    try std.testing.expectEqualStrings("key/", decodePointerSegment("key%2F", &buf).?);
-    try std.testing.expectEqualStrings("%", decodePointerSegment("%25", &buf).?);
-    try std.testing.expectEqualStrings("%2", decodePointerSegment("%2", &buf).?);
+    try std.testing.expectEqualStrings("key/", decodePointerSegment("key%2F", &buf));
+    try std.testing.expectEqualStrings("%", decodePointerSegment("%25", &buf));
+    try std.testing.expectEqualStrings("%2", decodePointerSegment("%2", &buf));
 }
 
 // =============================================================================
@@ -2965,4 +2884,45 @@ test "SONNY-8483: a chain of external schemas is limited in number" {
     const resolver: Resolver = .{ .ctx = &unused, .resolve = Serve.resolve };
     try std.testing.expectEqual(.SchemaLimit, try compileCode(a, "{\"$ref\":\"https://a.example/0\"}", .{}, resolver));
     try std.testing.expectEqual(null, try compileCode(a, "{\"$ref\":\"https://a.example/1\"}", .{}, resolver));
+}
+
+test "SONNY-8483: pointers to long names are not truncated" {
+    const a = std.testing.allocator;
+    const long = "n" ** 300;
+    // The names agree in more than 256 bytes. "<long>" cut off is a name too.
+    const defs = "{\"$defs\":{\"" ++ long ++ "/a\":{\"type\":\"string\"},\"" ++ long ++ "/b\":{\"type\":\"null\"}," ++
+        "\"" ++ long[0..256] ++ "\":true},\"properties\":{\"" ++ long ++ "\":{\"type\":\"boolean\"}},\"$ref\":\"#";
+    const cases = [_]struct { ref: []const u8, accepts: Value }{
+        .{ .ref = "/$defs/" ++ long ++ "~1a", .accepts = .{ .str = "x" } },
+        .{ .ref = "/$defs/" ++ long ++ "%7E1b", .accepts = .null },
+        .{ .ref = "/properties/" ++ long, .accepts = .{ .bool = true } },
+    };
+    for (cases) |case| {
+        const schema_json = try std.fmt.allocPrint(a, "{s}{s}\"}}", .{ defs, case.ref });
+        defer a.free(schema_json);
+        for ([_]Value{ .null, .{ .str = "x" }, .{ .bool = true } }) |inst| {
+            try std.testing.expectEqual(inst.eql(case.accepts), try verdict(schema_json, inst, .{}));
+        }
+    }
+}
+
+test "SONNY-8483: pointers reach every keyword that holds schemas" {
+    const refs = [_][]const u8{
+        "/$defs/s",       "/properties/s",       "/patternProperties/%5Es~1", "/dependentSchemas/s",
+        "/prefixItems/1", "/$defs/deep/allOf/1", "/$defs/deep/anyOf/1",       "/$defs/deep/oneOf/1",
+        "/items",
+    };
+    for (refs) |ref| {
+        var buf: [1024]u8 = undefined;
+        // None of the keywords but $ref applies to a boolean.
+        const schema_json = try std.fmt.bufPrint(&buf,
+            \\{{"$ref":"#{s}","$defs":{{"s":{{"const":true}},"deep":{{"allOf":[true,{{"const":true}}],
+            \\"anyOf":[true,{{"const":true}}],"oneOf":[true,{{"const":true}}]}}}},"properties":{{"s":{{"const":true}}}},
+            \\"patternProperties":{{"^s/":{{"const":true}}}},"dependentSchemas":{{"s":{{"const":true}}}},
+            \\"prefixItems":[true,{{"const":true}}],"items":{{"const":true}}}}
+        , .{ref});
+        errdefer std.debug.print("ref: {s}\n", .{ref});
+        try std.testing.expect(!try verdict(schema_json, .{ .bool = false }, .{}));
+        try std.testing.expect(try verdict(schema_json, .{ .bool = true }, .{}));
+    }
 }

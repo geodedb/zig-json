@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `preloadContext` can return `CacheLimitExceeded` (SONNY-8483).
 - A pattern with a quantifier that follows nothing, such as `{2}`, is invalid
   (SONNY-8483).
+- JSON pointers in `$ref` can have names of any length (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
