@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   limit fails with `ErrorCode.SchemaLimit` (SONNY-8483).
 - `RemoteContextLoader` has the new field `max_retained_bytes`;
   `preloadContext` can return `CacheLimitExceeded` (SONNY-8483).
+- A pattern with a quantifier that follows nothing, such as `{2}`, is invalid
+  (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

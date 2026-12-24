@@ -521,10 +521,25 @@ const Parser = struct {
             '[' => return try self.parseCharClass(),
             '\\' => return try self.parseEscape(),
             '*', '+', '?' => return error.InvalidPattern, // quantifier with no atom
-            // Anything else is a literal, including a '{' that does not follow
-            // an atom.
+            // Anything else is a literal. That includes a '{' that does not
+            // follow an atom, unless it starts a quantifier (ECMA-262 Annex B).
+            '{' => if (self.atBounds())
+                return error.InvalidPattern
+            else
+                return try self.single(.{ .op = .literal, .c = try self.readCodePoint() }),
             else => return try self.single(.{ .op = .literal, .c = try self.readCodePoint() }),
         }
+    }
+
+    /// Whether `{n}`, `{n,}` or `{n,m}` comes next.
+    fn atBounds(self: *const Parser) bool {
+        const rest = self.pattern[self.pos + 1 ..];
+        const min_end = std.mem.indexOfNone(u8, rest, "0123456789") orelse return false;
+        if (min_end == 0) return false;
+        if (rest[min_end] != ',') return rest[min_end] == '}';
+        const max = rest[min_end + 1 ..];
+        const max_end = std.mem.indexOfNone(u8, max, "0123456789") orelse return false;
+        return max[max_end] == '}';
     }
 
     /// A fragment of one instruction.
@@ -1520,21 +1535,24 @@ test "SONNY-8483: {n,} has no upper limit" {
 test "SONNY-8483: unsupported or malformed patterns do not compile" {
     const patterns = [_][]const u8{
         // Unterminated or out-of-order classes.
-        "[abc",    "[",              "[^",          "[a-",    "[\\]",     "[z-a]",
+        "[abc",    "[",              "[^",          "[a-",       "[\\]",     "[z-a]",
         // Backreferences.
         "(a)\\1",  "[\\1]",          "\\k<n>",
         // Lookaround and named groups.
-             "a(?=b)", "a(?!b)",   "(?<=a)b",
+             "a(?=b)",    "a(?!b)",   "(?<=a)b",
         "(?<!a)b", "(?<n>a)",
         // Property escapes.
-               "\\p{L}",      "\\P{L}", "[\\p{L}]",
+               "\\p{L}",      "\\P{L}",    "[\\p{L}]",
         // Escapes without a meaning, or cut short.
         "\\a",
-        "\\z",     "\\_\\e",         "[\\B]",       "\\",     "\\x4",     "\\xg0",
-        "\\u004",  "\\u{}",          "\\u{110000}", "\\u{41", "\\c",      "\\c1",
+        "\\z",     "\\_\\e",         "[\\B]",       "\\",        "\\x4",     "\\xg0",
+        "\\u004",  "\\u{}",          "\\u{110000}", "\\u{41",    "\\c",      "\\c1",
         "\\01",    "\\u{0000000000",
         // Not UTF-8.
         "\xff",
+        // Quantifiers without an atom.
+               "^a{2}{3}$", "a*{2}",    "a+{2,}",
+        "a?{2,3}", "a??{2}",         "{2}",         "^{2}{3}",   "(|{1})",   "a**",
     };
     var accepted: usize = 0;
     for (patterns) |pattern| {
@@ -1560,6 +1578,24 @@ test "SONNY-8483: compiling classes is leak-clean under OOM" {
         compileAndMatch,
         .{@as([]const u8, "([\\D\\x41-z]{2,}|\\bx\\S){2,3}")},
     );
+}
+
+test "SONNY-8483: a brace that starts no quantifier is a literal" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { pattern: []const u8, input: []const u8 }{
+        .{ .pattern = "^(?:{[a-z]+})$", .input = "{abc}" },
+        .{ .pattern = "^(?:{})$", .input = "{}" },
+        .{ .pattern = "^(?:{,2})$", .input = "{,2}" },
+        .{ .pattern = "^(?:{2)$", .input = "{2" },
+        .{ .pattern = "^(?:{2,x})$", .input = "{2,x}" },
+        .{ .pattern = "^(?:a{2}){3}$", .input = "aaaaaa" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("pattern: {s}\n", .{case.pattern});
+        var re = try Regex.compile(case.pattern, a);
+        defer re.deinit(a);
+        try std.testing.expect(try re.match(case.input, 1000));
+    }
 }
 
 test "SONNY-8483: many alternatives compile in linear time and match" {
