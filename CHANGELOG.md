@@ -114,6 +114,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `encode` with `deterministic` always sorts `json.Value` objects, and
   `use_fmt_formatter` no longer cuts long text. `encodeToWriter` needs an
   allocator for both, see `EncodeOptions.scratch_allocator` (SONNY-8483).
+- The streaming encoder returns `InvalidState` for a value without a key in an
+  object, a key without a value and a second value at the top level
+  (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
