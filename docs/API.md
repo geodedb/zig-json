@@ -881,7 +881,8 @@ var iter = json.AsyncIterator.init(allocator, .{});
 defer iter.deinit();
 try iter.addInput("[1, 2, 3]");
 
-while (iter.next()) |value| {
+// Invalid input is `error.ParseFailed`; `iter.parser.last_error` has the details.
+while (try iter.next()) |value| {
     // `value` belongs to the iterator.
     std.debug.print("{s}\n", .{value.num.lexeme});
 }
