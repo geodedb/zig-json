@@ -107,6 +107,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   match a field, the last one counts (SONNY-8483).
 - `unmarshal` reads integers in any notation, such as `1.0`, and fails for
   numbers that are too large for the float type (SONNY-8483).
+- Parallel functions that are called from a predicate of a parallel function work
+  sequentially (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
