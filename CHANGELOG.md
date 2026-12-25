@@ -88,6 +88,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `toUnix`, `toUnixMs`, `toSeconds` and `toMs` return the nearest `i64`, and
   `Duration.fromIso8601` reads negative durations (SONNY-8483).
 - `UnixTimestamp` and `UnixTimestampMs` give normalized numbers (SONNY-8483).
+- All writers write numbers as JSON, whatever notation they were read in; NaN
+  and the infinities in a `Value` fail with `InvalidNumber`. Invalid UTF-8 in
+  strings is written as U+FFFD (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
