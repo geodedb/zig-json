@@ -845,12 +845,27 @@ const MergedNode = struct {
 /// A context by its IRIs, for compacting. Borrows from the context.
 const InverseContext = struct {
     context: *const Context,
-    /// The first term with each IRI
+    /// The best term with each IRI, see `isBetter`
     terms: string_map.MapUnmanaged([]const u8) = .empty,
-    /// The terms that are prefixes
+    /// The terms that are prefixes. Those that make an IRI shortest come first.
     prefixes: std.ArrayList(Prefix) = .empty,
 
-    const Prefix = struct { term: []const u8, iri: []const u8 };
+    const Prefix = struct {
+        term: []const u8,
+        iri: []const u8,
+
+        fn lessThan(_: void, a: Prefix, b: Prefix) bool {
+            const a_len = a.term.len + b.iri.len;
+            const b_len = b.term.len + a.iri.len;
+            return if (a_len != b_len) a_len < b_len else isBetter(a.term, b.term);
+        }
+    };
+
+    /// Whether to use `term` rather than `other`: the shorter one, or else the
+    /// lexicographically least.
+    fn isBetter(term: []const u8, other: []const u8) bool {
+        return if (term.len != other.len) term.len < other.len else std.mem.lessThan(u8, term, other);
+    }
 
     fn init(a: std.mem.Allocator, context: *const Context) std.mem.Allocator.Error!InverseContext {
         var self: InverseContext = .{ .context = context };
@@ -864,8 +879,9 @@ const InverseContext = struct {
             // A value of such a term would not keep its meaning.
             if (!entry.value_ptr.keepsValues()) continue;
             const slot = self.terms.getOrPutAssumeCapacity(iri);
-            if (!slot.found_existing) slot.value_ptr.* = term;
+            if (!slot.found_existing or isBetter(term, slot.value_ptr.*)) slot.value_ptr.* = term;
         }
+        std.mem.sort(Prefix, self.prefixes.items, {}, Prefix.lessThan);
         return self;
     }
 
@@ -2133,8 +2149,25 @@ pub const Processor = struct {
         }
         try graph.ensureTotalCapacity(self.allocator, node_map.count());
 
-        var iter = node_map.valueIterator();
-        while (iter.next()) |node| graph.appendAssumeCapacity(try node.take(self.allocator));
+        // Sorted, because the order of the map differs from process to process.
+        const Entry = struct {
+            label: []const u8,
+            node: *MergedNode,
+
+            fn lessThan(_: void, a: @This(), b: @This()) bool {
+                return std.mem.lessThan(u8, a.label, b.label);
+            }
+        };
+        const entries = try self.allocator.alloc(Entry, node_map.count());
+        defer self.allocator.free(entries);
+        var iter = node_map.iterator();
+        for (entries) |*entry| {
+            const node = iter.next().?;
+            try self.spend(1, node.key_ptr.len);
+            entry.* = .{ .label = node.key_ptr.*, .node = node.value_ptr };
+        }
+        std.mem.sort(Entry, entries, {}, Entry.lessThan);
+        for (entries) |entry| graph.appendAssumeCapacity(try entry.node.take(self.allocator));
 
         const result = try self.wrapGraph(&graph);
 
@@ -5129,4 +5162,31 @@ test "SONNY-8483: members that are neither a term nor an IRI are dropped" {
         try expectOutput(.expand, case.document, "null", .{}, case.want);
     }
     try expectOutput(.compact, "{\"p\":1,\"http://q\":2}", "{\"p\":\"http://p\"}", .{}, "{\"http://q\":2}");
+}
+
+test "SONNY-8483: the output does not depend on the order of a map" {
+    const a = std.testing.allocator;
+    // Of several terms or prefixes, the shortest, then the first in the alphabet
+    try expectOutput(.compact, "{\"http://s/n\":1}",
+        \\{"title":"http://s/n","named":"http://s/n","name":"http://s/n","nama":"http://s/n","label":"http://s/m","namb":"http://s/n"}
+    , .{}, "{\"nama\":1}");
+    try expectOutput(.compact, "{\"http://s/a/n\":1,\"@id\":\"http://s/a/n\"}",
+        \\{"sb":"http://s/a/","sa":"http://s/a/","sc":"http://s/a/","s":"http://s/","longer":"http://s/a/","sd":"http://s/a/"}
+    , .{}, "{\"sa:n\":1,\"@id\":\"sa:n\"}");
+
+    // Nodes are sorted by their identifiers.
+    var input: std.Io.Writer.Allocating = .init(a);
+    defer input.deinit();
+    var want: std.Io.Writer.Allocating = .init(a);
+    defer want.deinit();
+    try input.writer.writeByte('[');
+    try want.writer.writeAll("{\"@graph\":[");
+    for (0..40) |i| {
+        const comma = if (i > 0) "," else "";
+        try input.writer.print("{s}{{\"@id\":\"http://a/{d}\",\"http://p\":{d}}}", .{ comma, 10 + i * 7 % 40, i });
+        try want.writer.print("{s}{{\"@id\":\"http://a/{d}\",\"http://p\":{d}}}", .{ comma, 10 + i, i * 23 % 40 });
+    }
+    try input.writer.writeByte(']');
+    try want.writer.writeAll("]}");
+    try expectOutput(.flatten, input.written(), "null", .{}, want.written());
 }

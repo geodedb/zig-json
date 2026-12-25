@@ -97,12 +97,12 @@ pub const SchemaNode = struct {
     min_properties: ?u64 = null,
     max_properties: ?u64 = null,
     required: ?[]const []const u8 = null,
-    properties: ?string_map.Map(*SchemaNode) = null,
+    properties: ?string_map.OrderedMap(*SchemaNode) = null,
     pattern_properties: ?[]PatternProperty = null,
     additional_properties: ?*SchemaNode = null,
     property_names: ?*SchemaNode = null,
     dependent_required: ?string_map.Map([]const []const u8) = null,
-    dependent_schemas: ?string_map.Map(*SchemaNode) = null,
+    dependent_schemas: ?string_map.OrderedMap(*SchemaNode) = null,
 
     all_of: ?[]*SchemaNode = null,
     any_of: ?[]*SchemaNode = null,
@@ -115,9 +115,9 @@ pub const SchemaNode = struct {
     unevaluated_items: ?*SchemaNode = null,
     unevaluated_properties: ?*SchemaNode = null,
 
-    defs: ?string_map.Map(*SchemaNode) = null,
+    defs: ?string_map.OrderedMap(*SchemaNode) = null,
     /// The former name of `$defs`, which draft 2020-12 still reserves for it
-    definitions: ?string_map.Map(*SchemaNode) = null,
+    definitions: ?string_map.OrderedMap(*SchemaNode) = null,
 
     is_bool_schema: bool = false,
     bool_value: bool = true,
@@ -354,9 +354,8 @@ fn visitChildren(node: *const SchemaNode, comptime visit: anytype, args: anytype
             ?*SchemaNode => if (value) |child| try @call(.auto, visit, .{child} ++ args),
             ?[]*SchemaNode => for (value orelse &.{}) |child| try @call(.auto, visit, .{child} ++ args),
             ?[]PatternProperty => for (value orelse &.{}) |pp| try @call(.auto, visit, .{pp.schema} ++ args),
-            ?string_map.Map(*SchemaNode) => if (value) |children| {
-                var it = children.valueIterator();
-                while (it.next()) |child| try @call(.auto, visit, .{child.*} ++ args);
+            ?string_map.OrderedMap(*SchemaNode) => if (value) |children| {
+                for (children.values()) |child| try @call(.auto, visit, .{child} ++ args);
             },
             else => {},
         }
@@ -560,10 +559,10 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, limits: *Co
                     }
                 } else if (std.mem.eql(u8, m.k, "properties")) {
                     if (m.v == .obj) {
-                        var props = string_map.Map(*SchemaNode).init(a);
+                        var props: string_map.OrderedMap(*SchemaNode) = .empty;
                         for (m.v.obj) |prop| {
                             const loc = try std.fmt.allocPrint(a, "{s}/properties/{s}", .{ location, prop.k });
-                            try props.put(try a.dupe(u8, prop.k), try compileNode(a, prop.v, loc, limits, err, sdepth + 1));
+                            try props.put(a, try a.dupe(u8, prop.k), try compileNode(a, prop.v, loc, limits, err, sdepth + 1));
                         }
                         node.properties = props;
                     }
@@ -607,10 +606,10 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, limits: *Co
                     }
                 } else if (std.mem.eql(u8, m.k, "dependentSchemas")) {
                     if (m.v == .obj) {
-                        var dep_sch = string_map.Map(*SchemaNode).init(a);
+                        var dep_sch: string_map.OrderedMap(*SchemaNode) = .empty;
                         for (m.v.obj) |dep| {
                             const loc = try pointer.append(location, dep.k, a);
-                            try dep_sch.put(try a.dupe(u8, dep.k), try compileNode(a, dep.v, loc, limits, err, sdepth + 1));
+                            try dep_sch.put(a, try a.dupe(u8, dep.k), try compileNode(a, dep.v, loc, limits, err, sdepth + 1));
                         }
                         node.dependent_schemas = dep_sch;
                     }
@@ -661,10 +660,10 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, limits: *Co
                     node.unevaluated_properties = try compileNode(a, m.v, loc, limits, err, sdepth + 1);
                 } else if (std.mem.eql(u8, m.k, "$defs") or std.mem.eql(u8, m.k, "definitions")) {
                     if (m.v == .obj) {
-                        var defs = string_map.Map(*SchemaNode).init(a);
+                        var defs: string_map.OrderedMap(*SchemaNode) = .empty;
                         for (m.v.obj) |def| {
                             const loc = try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ location, m.k, def.k });
-                            try defs.put(try a.dupe(u8, def.k), try compileNode(a, def.v, loc, limits, err, sdepth + 1));
+                            try defs.put(a, try a.dupe(u8, def.k), try compileNode(a, def.v, loc, limits, err, sdepth + 1));
                         }
                         if (m.k[0] == '$') node.defs = defs else node.definitions = defs;
                     }
@@ -3199,4 +3198,27 @@ test "SONNY-8483: a long bound is read once" {
         .{ "{\"items\":{\"maximum\":" ++ digits ++ ",\"exclusiveMaximum\":" ++ digits ++ "}}", true },
         .{ "{\"items\":{\"minimum\":" ++ digits ++ "}}", false },
     }) |case| try std.testing.expectEqual(case[1], try verdict(case[0], .{ .arr = items }, .{}));
+}
+
+test "SONNY-8483: external schemas are fetched in the order of the references" {
+    const a = std.testing.allocator;
+    const Serve = struct {
+        var next: usize = 0;
+        fn resolve(_: *anyopaque, uri: []const u8, alloc: std.mem.Allocator) anyerror![]const u8 {
+            if (next != try std.fmt.parseInt(usize, uri["http://e/".len..], 10)) return error.WrongOrder;
+            next += 1;
+            return alloc.dupe(u8, "true");
+        }
+    };
+    const resolver: Resolver = .{ .ctx = @ptrCast(@constCast(&{})), .resolve = Serve.resolve };
+    var schema_json: std.Io.Writer.Allocating = .init(a);
+    defer schema_json.deinit();
+    const w = &schema_json.writer;
+    for ([_][]const u8{ "{\"properties\":{", "},\"dependentSchemas\":{", "},\"$defs\":{", "},\"definitions\":{" }, 0..) |start, i| {
+        try w.writeAll(start);
+        for (0..30) |j| try w.print("{s}\"d{d}\":{{\"$ref\":\"http://e/{d}\"}}", .{ if (j > 0) "," else "", j * 7 % 30, i * 30 + j });
+    }
+    try w.writeAll("}}");
+    try std.testing.expectEqual(null, try compileCode(a, schema_json.written(), .{}, resolver));
+    try std.testing.expectEqual(120, Serve.next);
 }
