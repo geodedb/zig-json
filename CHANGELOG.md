@@ -83,6 +83,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ExpansionUnsupported` (SONNY-8483).
 - `AsyncParser.tryRecover` limits the errors in one document: to 64 in one of
   256 KiB or more, and to more in a smaller one (SONNY-8483).
+- `unevaluatedProperties` and `unevaluatedItems` take into account what
+  subschemas for the same value have evaluated, and nothing else (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
