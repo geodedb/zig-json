@@ -73,11 +73,12 @@ pub const SchemaNode = struct {
     const_val: ?Value = null,
     enum_vals: ?[]Value = null,
 
-    minimum: ?Number = null,
-    maximum: ?Number = null,
-    exclusive_minimum: ?Number = null,
-    exclusive_maximum: ?Number = null,
-    multiple_of: ?Number = null,
+    // Finding the parts of a number takes time linear in its length.
+    minimum: ?number_mod.Parts = null,
+    maximum: ?number_mod.Parts = null,
+    exclusive_minimum: ?number_mod.Parts = null,
+    exclusive_maximum: ?number_mod.Parts = null,
+    multiple_of: ?number_mod.Parts = null,
 
     min_length: ?u64 = null,
     max_length: ?u64 = null,
@@ -501,8 +502,8 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, limits: *Co
                 } else if (std.mem.eql(u8, m.k, "multipleOf")) {
                     if (m.v == .num) {
                         node.multiple_of = try parseNumberKeyword(m.v.num, err);
-                        if (number_mod.split(m.v.num).sign <= 0) return invalidSchema(err);
-                        if (!number_mod.isDivisor(m.v.num)) return schemaLimit(err);
+                        if (node.multiple_of.?.sign <= 0) return invalidSchema(err);
+                        if (!number_mod.isDivisor(node.multiple_of.?)) return schemaLimit(err);
                     }
                 } else if (std.mem.eql(u8, m.k, "minLength")) {
                     if (m.v == .num) node.min_length = try parseIntKeyword(m.v.num, err);
@@ -696,9 +697,10 @@ fn regexCompileError(e: error{ InvalidPattern, OutOfMemory, WorkLimit }, err: *P
 }
 
 /// JSON5 and CBOR have numbers that are not finite. They are no bounds.
-fn parseNumberKeyword(n: Number, err: *ParseError) error{JsonParse}!Number {
-    if (number_mod.split(n).kind != .finite) return invalidSchema(err);
-    return n;
+fn parseNumberKeyword(n: Number, err: *ParseError) error{JsonParse}!number_mod.Parts {
+    const parts = number_mod.split(n);
+    if (parts.kind != .finite) return invalidSchema(err);
+    return parts;
 }
 
 /// Whether the value of a keyword has the type the keyword needs. Ignoring one
@@ -1212,6 +1214,13 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
         try validateNode(ctx, inst, ref_node, inst_ptr, evaluated, depth + 1, sdepth + 1);
     }
 
+    const number: ?number_mod.Parts = if (inst == .num) blk: {
+        // Read once here, and up to four times by the comparisons below.
+        // `multipleOf` divides digit by digit.
+        try ctx.spend(inst.num.digits.len / if (node.multiple_of == null) @as(u64, 4) else 2);
+        break :blk number_mod.split(inst.num);
+    } else null;
+
     // Type validation
     if (node.schema_type) |types| {
         const type_valid = switch (inst) {
@@ -1220,11 +1229,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
             .str => types.contains(.string),
             .arr => types.contains(.array),
             .obj => types.contains(.object),
-            .num => |num| types.contains(.number) or integer: {
-                if (!types.contains(.integer)) break :integer false;
-                try ctx.spend(num.digits.len / 16);
-                break :integer number_mod.isInteger(num);
-            },
+            .num => types.contains(.number) or (types.contains(.integer) and number.?.isInteger()),
         };
         if (!type_valid) {
             try ctx.addError(inst_ptr, node.location, "type", "type mismatch");
@@ -1253,40 +1258,36 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
     }
 
     // Number validations
-    if (inst == .num) {
-        const num = inst.num;
-        // A comparison ends at the last digit of either number; `multipleOf`
-        // divides digit by digit.
-        try ctx.spend(num.digits.len / if (node.multiple_of == null) @as(u64, 16) else 2);
+    if (number) |num| {
         // Infinity and NaN fail every numeric keyword.
-        const finite = number_mod.split(num).kind == .finite;
+        const finite = num.kind == .finite;
 
         if (node.minimum) |min| {
-            if (!finite or number_mod.compare(num, min) < 0) {
+            if (!finite or number_mod.compareParts(num, min) < 0) {
                 try ctx.addError(inst_ptr, node.location, "minimum", "must be >= minimum");
             }
         }
 
         if (node.maximum) |max| {
-            if (!finite or number_mod.compare(num, max) > 0) {
+            if (!finite or number_mod.compareParts(num, max) > 0) {
                 try ctx.addError(inst_ptr, node.location, "maximum", "exceeds maximum");
             }
         }
 
         if (node.exclusive_minimum) |min| {
-            if (!finite or number_mod.compare(num, min) <= 0) {
+            if (!finite or number_mod.compareParts(num, min) <= 0) {
                 try ctx.addError(inst_ptr, node.location, "exclusiveMinimum", "must be > exclusiveMinimum");
             }
         }
 
         if (node.exclusive_maximum) |max| {
-            if (!finite or number_mod.compare(num, max) >= 0) {
+            if (!finite or number_mod.compareParts(num, max) >= 0) {
                 try ctx.addError(inst_ptr, node.location, "exclusiveMaximum", "must be < exclusiveMaximum");
             }
         }
 
         if (node.multiple_of) |mult| {
-            if (!number_mod.isMultipleOf(num, mult)) {
+            if (!number_mod.isMultipleOfParts(num, mult)) {
                 try ctx.addError(inst_ptr, node.location, "multipleOf", "not a multiple");
             }
         }
@@ -3169,4 +3170,33 @@ test "SONNY-8483: unevaluated keywords see what was evaluated in the same place"
         defer inst.deinit();
         try std.testing.expectEqual(want, try verdict(schema_json, inst.root, .{}));
     }
+}
+
+test "SONNY-8483: comparing numbers is accounted for by both lengths" {
+    const a = std.testing.allocator;
+    // A long number and 1,000 short ones, whichever side they are on
+    const long = "1" ** 100_000;
+    const short = "[" ++ "1," ** 1000 ++ "2]";
+    const small: SchemaOptions = .{ .max_validation_steps = 100_000 };
+    var err = json.ParseError.init();
+    var number = try json.parse(a, long, .{}, &err);
+    defer number.deinit();
+    var numbers = try json.parse(a, short, .{}, &err);
+    defer numbers.deinit();
+    try std.testing.expectError(error.ValidationLimit, verdict("{\"enum\":" ++ short ++ "}", number.root, small));
+    try std.testing.expectError(error.ValidationLimit, verdict("{\"items\":{\"const\":" ++ long ++ "}}", numbers.root, small));
+}
+
+test "SONNY-8483: a long bound is read once" {
+    const a = std.testing.allocator;
+    // 200,000 items: reading the million digits for each would take minutes.
+    const items = try a.alloc(Value, 200_000);
+    defer a.free(items);
+    @memset(items, .{ .num = .{ .lexeme = "0", .digits = "0", .sign = 1, .exp10 = 0 } });
+    const digits = "1" ** 1_000_000;
+    for ([_]struct { []const u8, bool }{
+        .{ "{\"items\":{\"minimum\":-" ++ digits ++ ",\"exclusiveMinimum\":-" ++ digits ++ "}}", true },
+        .{ "{\"items\":{\"maximum\":" ++ digits ++ ",\"exclusiveMaximum\":" ++ digits ++ "}}", true },
+        .{ "{\"items\":{\"minimum\":" ++ digits ++ "}}", false },
+    }) |case| try std.testing.expectEqual(case[1], try verdict(case[0], .{ .arr = items }, .{}));
 }

@@ -157,11 +157,17 @@ pub const Parts = struct {
         return self.int.len + self.frac.len;
     }
 
+    /// Whether there is no fractional part
+    pub fn isInteger(self: Parts) bool {
+        return self.kind == .finite and self.exp >= 0;
+    }
+
     fn at(self: Parts, i: usize) u8 {
         return if (i < self.int.len) self.int[i] else self.frac[i - self.int.len];
     }
 };
 
+/// Reads all of `n.digits`.
 pub fn split(n: Number) Parts {
     var text = n.digits;
     if (text.len > 0 and text[0] == '-') text = text[1..];
@@ -201,8 +207,7 @@ pub fn split(n: Number) Parts {
 
 /// Check if a number represents an integer (no fractional part)
 pub fn isInteger(n: Number) bool {
-    const parts = split(n);
-    return parts.kind == .finite and parts.exp >= 0;
+    return split(n).isInteger();
 }
 
 /// Compare two numbers: returns -1 if a < b, 0 if a == b, 1 if a > b
@@ -210,8 +215,11 @@ pub fn isInteger(n: Number) bool {
 /// Infinity is above and -Infinity below every other number. NaN is equal to
 /// itself and above Infinity, so that there is an order at all.
 pub fn compare(a: Number, b: Number) i32 {
-    const pa = split(a);
-    const pb = split(b);
+    return compareParts(split(a), split(b));
+}
+
+/// `compare`, which reads no more digits than the shorter number has
+pub fn compareParts(pa: Parts, pb: Parts) i32 {
     const order = std.math.order(rank(pa), rank(pb));
     if (order != .eq) return if (order == .lt) -1 else 1;
     if (pa.kind != .finite or pa.sign == 0) return 0;
@@ -237,15 +245,18 @@ fn rank(parts: Parts) i32 {
 }
 
 /// Whether `isMultipleOf` can divide by `n`: its digits must fit in a u64.
-pub fn isDivisor(n: Number) bool {
-    return stringToU64(split(n)) != null;
+pub fn isDivisor(n: Parts) bool {
+    return stringToU64(n) != null;
 }
 
 /// Check if n is a multiple of div (n mod div == 0). False for a `div` that is
 /// not a divisor (see `isDivisor`).
 pub fn isMultipleOf(n: Number, div: Number) bool {
-    const pn = split(n);
-    const pd = split(div);
+    return isMultipleOfParts(split(n), split(div));
+}
+
+/// `isMultipleOf` for numbers that are split already
+pub fn isMultipleOfParts(pn: Parts, pd: Parts) bool {
     if (pn.kind != .finite or pd.kind != .finite) return false;
 
     // Division by zero

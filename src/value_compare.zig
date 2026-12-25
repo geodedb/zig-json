@@ -25,7 +25,8 @@ pub fn eql(budget: anytype, a: Value, b: Value) BudgetError(@TypeOf(budget))!boo
     switch (a) {
         .null, .bool => return a.eql(b),
         .num => |n| {
-            try budget.step(@min(n.digits.len, b.num.digits.len) / 16);
+            // `Value.eql` reads both to the end.
+            try budget.step(n.digits.len / 16 + b.num.digits.len / 16);
             return a.eql(b);
         },
         .str => |str| return eqlStr(budget, str, b.str),
@@ -70,7 +71,7 @@ pub fn hash(budget: anytype, v: Value) BudgetError(@TypeOf(budget))!u64 {
         .null => {},
         .bool => |b| hasher.update(&.{@intFromBool(b)}),
         .num => |n| {
-            try budget.step(n.digits.len / 64);
+            try budget.step(n.digits.len / 16);
             const parts = number_mod.split(n);
             hasher.update(parts.int);
             hasher.update(parts.frac);
