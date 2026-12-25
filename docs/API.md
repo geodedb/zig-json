@@ -920,11 +920,11 @@ features, such as `@reverse`, `@nest`, `@json` and index containers, fail with
 var loader = json.jsonld_mod.RemoteContextLoader.init(allocator);
 defer loader.deinit();
 
-// Preload contexts
+// Preload contexts: documents of the form {"@context": ...}
 try loader.preloadContext("https://schema.org/", schema_org_context);
 
-// Load with caching
-const ctx = try loader.loadContext("https://schema.org/");
+// Load with caching; null if the context is not available
+const ctx = loader.loadContext("https://schema.org/");
 ```
 
 ---
