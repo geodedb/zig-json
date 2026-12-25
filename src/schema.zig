@@ -816,8 +816,7 @@ const ValidationContext = struct {
     schema: *const CompiledSchema,
     /// The innermost resource, whose entry is on the stack of `validateNode`
     scope: ?*const Scope,
-    evaluated_props: string_map.Map(void),
-    evaluated_items: std.AutoHashMap(usize, void),
+
     fn init(a: std.mem.Allocator, sch: *const CompiledSchema, opts: SchemaOptions, steps: *u64, scratch: *regex_mod.Scratch) ValidationContext {
         return .{
             .allocator = a,
@@ -828,8 +827,6 @@ const ValidationContext = struct {
             .opts = opts,
             .schema = sch,
             .scope = null,
-            .evaluated_props = string_map.Map(void).init(a),
-            .evaluated_items = std.AutoHashMap(usize, void).init(a),
         };
     }
 
@@ -845,8 +842,6 @@ const ValidationContext = struct {
         // Free error strings
         for (self.errors.items) |err| freeError(self.allocator, err);
         self.errors.deinit(self.allocator);
-        self.evaluated_props.deinit();
-        self.evaluated_items.deinit();
     }
 
     /// Account for `n` steps before taking them.
@@ -864,13 +859,6 @@ const ValidationContext = struct {
     /// Account for looking up every key of `obj` in a hash map.
     fn spendKeys(self: *ValidationContext, obj: []const Member) error{ValidationLimit}!void {
         for (obj) |m| try self.spend(1 + m.k.len / 64);
-    }
-
-    /// Account for copying what `other` evaluated.
-    fn spendMerge(self: *ValidationContext, other: *const ValidationContext) error{ValidationLimit}!void {
-        try self.spend(@as(u64, 2) * other.evaluated_props.count() + other.evaluated_items.count());
-        var keys = other.evaluated_props.keyIterator();
-        while (keys.next()) |key| try self.spend(key.len / 64);
     }
 
     /// Match `str` against `pattern` within both step limits.
@@ -970,13 +958,9 @@ pub fn validate(a: std.mem.Allocator, sch: *const CompiledSchema, inst: Value, o
     var ctx = ValidationContext.init(a, sch, opts, &steps, &scratch);
     errdefer ctx.deinit();
 
-    try validateNode(&ctx, inst, sch.root, "", 0, 0);
+    try validateNode(&ctx, inst, sch.root, "", null, 0, 0);
 
     const errors = try ctx.errors.toOwnedSlice(a);
-
-    // Clean up ctx resources (except errors which is now owned by caller)
-    ctx.evaluated_props.deinit();
-    ctx.evaluated_items.deinit();
 
     // Sort errors deterministically
     std.mem.sort(ValidationError, errors, {}, struct {
@@ -1155,7 +1139,13 @@ fn navigateSchema(node: *const SchemaNode, segment: []const u8) ?*const SchemaNo
     return null;
 }
 
-fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, inst_ptr: []const u8, depth: u16, sdepth: u16) ValidateError!void {
+/// The members or items of one value that a schema has evaluated, by index
+const Evaluated = std.DynamicBitSetUnmanaged;
+
+/// Validate `inst` against `node`. If it is valid, what `node` has evaluated of
+/// it is added to `outer`, which belongs to the schema around `node` for the
+/// same value. Null if there is none, or it does not need to know.
+fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, inst_ptr: []const u8, outer_evaluated: ?*Evaluated, depth: u16, sdepth: u16) ValidateError!void {
     // Defense-in-depth (NQUAL): bound the TOTAL structural recursion depth
     // (every nested validateNode call -- structural keywords AND $ref hops)
     // separately from the `$ref`-only `depth` counter. A caller that hand-builds
@@ -1186,9 +1176,27 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
         ctx.scope = &scope;
     };
 
+    // What this schema and those in the same place have evaluated. Not what
+    // others have: `outer_evaluated` is only written to.
+    const size = switch (inst) {
+        .arr => |arr| arr.len,
+        .obj => |obj| obj.len,
+        else => 0,
+    };
+    var evaluated_set: Evaluated = .{};
+    defer evaluated_set.deinit(ctx.allocator);
+    var evaluated: ?*Evaluated = null;
+    if (size > 0 and (outer_evaluated != null or node.unevaluated_items != null or node.unevaluated_properties != null)) {
+        try ctx.spend(size / 256);
+        evaluated_set = try .initEmpty(ctx.allocator, size);
+        evaluated = &evaluated_set;
+    }
+    const failed_before = ctx.failed;
+    ctx.failed = false;
+
     if (node.ref != null) {
         const ref_node = node.ref_node orelse return error.RefUnresolved;
-        try validateNode(ctx, inst, ref_node, inst_ptr, depth + 1, sdepth + 1);
+        try validateNode(ctx, inst, ref_node, inst_ptr, evaluated, depth + 1, sdepth + 1);
     }
 
     if (node.dynamic_ref != null) {
@@ -1201,7 +1209,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
                 ref_node = entered.resource.dynamic_anchors.get(name) orelse ref_node;
             }
         }
-        try validateNode(ctx, inst, ref_node, inst_ptr, depth + 1, sdepth + 1);
+        try validateNode(ctx, inst, ref_node, inst_ptr, evaluated, depth + 1, sdepth + 1);
     }
 
     // Type validation
@@ -1355,8 +1363,8 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
                 if (i < arr.len) {
                     const item_ptr = try ctx.allocIdxPtr(inst_ptr, i);
                     defer ctx.allocator.free(item_ptr);
-                    try validateNode(ctx, arr[i], schema, item_ptr, depth, sdepth + 1);
-                    try ctx.evaluated_items.put(i, {});
+                    try validateNode(ctx, arr[i], schema, item_ptr, null, depth, sdepth + 1);
+                    if (evaluated) |set| set.set(i);
                 }
             }
         }
@@ -1367,8 +1375,8 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
                 for (arr[prefix_len..], prefix_len..) |item, i| {
                     const item_ptr = try ctx.allocIdxPtr(inst_ptr, i);
                     defer ctx.allocator.free(item_ptr);
-                    try validateNode(ctx, item, items_schema, item_ptr, depth, sdepth + 1);
-                    try ctx.evaluated_items.put(i, {});
+                    try validateNode(ctx, item, items_schema, item_ptr, null, depth, sdepth + 1);
+                    if (evaluated) |set| set.set(i);
                 }
             }
         }
@@ -1379,10 +1387,10 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
             for (arr, 0..) |item, i| {
                 var sub_ctx = try ctx.nested();
                 defer sub_ctx.deinit();
-                try validateNode(&sub_ctx, item, contains_schema, "", depth, sdepth + 1);
+                try validateNode(&sub_ctx, item, contains_schema, "", null, depth, sdepth + 1);
                 if (!sub_ctx.failed) {
                     count += 1;
-                    try ctx.evaluated_items.put(i, {});
+                    if (evaluated) |set| set.set(i);
                 }
             }
 
@@ -1427,25 +1435,25 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
         // Properties
         if (node.properties) |properties| {
             try ctx.spendKeys(obj);
-            for (obj) |m| {
+            for (obj, 0..) |m, i| {
                 if (properties.get(m.k)) |prop_schema| {
                     const prop_ptr = try ctx.allocPtr(inst_ptr, m.k);
                     defer ctx.allocator.free(prop_ptr);
-                    try validateNode(ctx, m.v, prop_schema, prop_ptr, depth, sdepth + 1);
-                    try ctx.evaluated_props.put(m.k, {});
+                    try validateNode(ctx, m.v, prop_schema, prop_ptr, null, depth, sdepth + 1);
+                    if (evaluated) |set| set.set(i);
                 }
             }
         }
 
         // Pattern properties
         if (node.pattern_properties) |patterns| {
-            for (obj) |m| {
+            for (obj, 0..) |m, i| {
                 for (patterns) |pp| {
                     if (try ctx.matches(pp.pattern, m.k)) {
                         const prop_ptr = try ctx.allocPtr(inst_ptr, m.k);
                         defer ctx.allocator.free(prop_ptr);
-                        try validateNode(ctx, m.v, pp.schema, prop_ptr, depth, sdepth + 1);
-                        try ctx.evaluated_props.put(m.k, {});
+                        try validateNode(ctx, m.v, pp.schema, prop_ptr, null, depth, sdepth + 1);
+                        if (evaluated) |set| set.set(i);
                     }
                 }
             }
@@ -1454,7 +1462,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
         // Additional properties
         if (node.additional_properties) |ap_schema| {
             try ctx.spendKeys(obj);
-            for (obj) |m| {
+            for (obj, 0..) |m, i| {
                 var covered = false;
 
                 if (node.properties) |props| {
@@ -1473,8 +1481,8 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
                 if (!covered) {
                     const prop_ptr = try ctx.allocPtr(inst_ptr, m.k);
                     defer ctx.allocator.free(prop_ptr);
-                    try validateNode(ctx, m.v, ap_schema, prop_ptr, depth, sdepth + 1);
-                    try ctx.evaluated_props.put(m.k, {});
+                    try validateNode(ctx, m.v, ap_schema, prop_ptr, null, depth, sdepth + 1);
+                    if (evaluated) |set| set.set(i);
                 }
             }
         }
@@ -1482,7 +1490,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
         // Property names
         if (node.property_names) |pn_schema| {
             for (obj) |m| {
-                try validateNode(ctx, .{ .str = m.k }, pn_schema, inst_ptr, depth, sdepth + 1);
+                try validateNode(ctx, .{ .str = m.k }, pn_schema, inst_ptr, null, depth, sdepth + 1);
             }
         }
 
@@ -1506,7 +1514,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
             try ctx.spendKeys(obj);
             for (obj) |m| {
                 if (dep_sch.get(m.k)) |schema| {
-                    try validateNode(ctx, inst, schema, inst_ptr, depth, sdepth + 1);
+                    try validateNode(ctx, inst, schema, inst_ptr, evaluated, depth, sdepth + 1);
                 }
             }
         }
@@ -1515,29 +1523,19 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
     // allOf
     if (node.all_of) |schemas| {
         for (schemas) |schema| {
-            try validateNode(ctx, inst, schema, inst_ptr, depth, sdepth + 1);
+            try validateNode(ctx, inst, schema, inst_ptr, evaluated, depth, sdepth + 1);
         }
     }
 
-    // anyOf - must collect annotations from ALL matching branches
+    // anyOf - every matching branch counts for `evaluated`
     if (node.any_of) |schemas| {
         var valid = false;
         for (schemas) |schema| {
             var sub_ctx = try ctx.nested();
             defer sub_ctx.deinit();
-            try validateNode(&sub_ctx, inst, schema, inst_ptr, depth, sdepth + 1);
+            try validateNode(&sub_ctx, inst, schema, inst_ptr, evaluated, depth, sdepth + 1);
             if (!sub_ctx.failed) {
                 valid = true;
-                // Merge evaluated tracking from successful branch
-                try ctx.spendMerge(&sub_ctx);
-                var prop_it = sub_ctx.evaluated_props.keyIterator();
-                while (prop_it.next()) |key| {
-                    try ctx.evaluated_props.put(key.*, {});
-                }
-                var item_it = sub_ctx.evaluated_items.keyIterator();
-                while (item_it.next()) |key| {
-                    try ctx.evaluated_items.put(key.*, {});
-                }
             }
         }
         if (!valid) {
@@ -1545,45 +1543,18 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
         }
     }
 
-    // oneOf - must collect annotations from the single matching branch
+    // oneOf
     if (node.one_of) |schemas| {
         var valid_count: usize = 0;
-        var matching_props = string_map.Map(void).init(ctx.allocator);
-        defer matching_props.deinit();
-        var matching_items = std.AutoHashMap(usize, void).init(ctx.allocator);
-        defer matching_items.deinit();
-
         for (schemas) |schema| {
             var sub_ctx = try ctx.nested();
             defer sub_ctx.deinit();
-            try validateNode(&sub_ctx, inst, schema, inst_ptr, depth, sdepth + 1);
+            try validateNode(&sub_ctx, inst, schema, inst_ptr, evaluated, depth, sdepth + 1);
             if (!sub_ctx.failed) {
                 valid_count += 1;
-                if (valid_count == 1) {
-                    // Save evaluated tracking from first (and hopefully only) match
-                    try ctx.spendMerge(&sub_ctx);
-                    var prop_it = sub_ctx.evaluated_props.keyIterator();
-                    while (prop_it.next()) |key| {
-                        try matching_props.put(key.*, {});
-                    }
-                    var item_it = sub_ctx.evaluated_items.keyIterator();
-                    while (item_it.next()) |key| {
-                        try matching_items.put(key.*, {});
-                    }
-                }
             }
         }
-        if (valid_count == 1) {
-            // Merge evaluated tracking from the single matching branch
-            var prop_it = matching_props.keyIterator();
-            while (prop_it.next()) |key| {
-                try ctx.evaluated_props.put(key.*, {});
-            }
-            var item_it = matching_items.keyIterator();
-            while (item_it.next()) |key| {
-                try ctx.evaluated_items.put(key.*, {});
-            }
-        } else {
+        if (valid_count != 1) {
             try ctx.addError(inst_ptr, node.location, "oneOf", "must match exactly one");
         }
     }
@@ -1592,36 +1563,25 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
     if (node.not) |not_schema| {
         var sub_ctx = try ctx.nested();
         defer sub_ctx.deinit();
-        try validateNode(&sub_ctx, inst, not_schema, inst_ptr, depth, sdepth + 1);
+        try validateNode(&sub_ctx, inst, not_schema, inst_ptr, null, depth, sdepth + 1);
         if (!sub_ctx.failed) {
             try ctx.addError(inst_ptr, node.location, "not", "must not match");
         }
     }
 
-    // if/then/else - must collect annotations from if and the executed branch
+    // if/then/else
     if (node.if_schema) |if_sch| {
         var sub_ctx = try ctx.nested();
         defer sub_ctx.deinit();
-        try validateNode(&sub_ctx, inst, if_sch, inst_ptr, depth, sdepth + 1);
-
-        // Merge evaluated tracking from if branch (regardless of result)
-        try ctx.spendMerge(&sub_ctx);
-        var prop_it = sub_ctx.evaluated_props.keyIterator();
-        while (prop_it.next()) |key| {
-            try ctx.evaluated_props.put(key.*, {});
-        }
-        var item_it = sub_ctx.evaluated_items.keyIterator();
-        while (item_it.next()) |key| {
-            try ctx.evaluated_items.put(key.*, {});
-        }
+        try validateNode(&sub_ctx, inst, if_sch, inst_ptr, evaluated, depth, sdepth + 1);
 
         if (!sub_ctx.failed) {
             if (node.then_schema) |then_sch| {
-                try validateNode(ctx, inst, then_sch, inst_ptr, depth, sdepth + 1);
+                try validateNode(ctx, inst, then_sch, inst_ptr, evaluated, depth, sdepth + 1);
             }
         } else {
             if (node.else_schema) |else_sch| {
-                try validateNode(ctx, inst, else_sch, inst_ptr, depth, sdepth + 1);
+                try validateNode(ctx, inst, else_sch, inst_ptr, evaluated, depth, sdepth + 1);
             }
         }
     }
@@ -1629,12 +1589,13 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
     // Unevaluated properties
     if (inst == .obj and node.unevaluated_properties != null) {
         const obj = inst.obj;
-        try ctx.spendKeys(obj);
-        for (obj) |m| {
-            if (!ctx.evaluated_props.contains(m.k)) {
+        try ctx.spend(obj.len);
+        for (obj, 0..) |m, i| {
+            if (!evaluated_set.isSet(i)) {
+                evaluated_set.set(i);
                 const prop_ptr = try ctx.allocPtr(inst_ptr, m.k);
                 defer ctx.allocator.free(prop_ptr);
-                try validateNode(ctx, m.v, node.unevaluated_properties.?, prop_ptr, depth, sdepth + 1);
+                try validateNode(ctx, m.v, node.unevaluated_properties.?, prop_ptr, null, depth, sdepth + 1);
             }
         }
     }
@@ -1644,13 +1605,20 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
         const arr = inst.arr;
         try ctx.spend(arr.len);
         for (arr, 0..) |item, i| {
-            if (!ctx.evaluated_items.contains(i)) {
+            if (!evaluated_set.isSet(i)) {
+                evaluated_set.set(i);
                 const item_ptr = try ctx.allocIdxPtr(inst_ptr, i);
                 defer ctx.allocator.free(item_ptr);
-                try validateNode(ctx, item, node.unevaluated_items.?, item_ptr, depth, sdepth + 1);
+                try validateNode(ctx, item, node.unevaluated_items.?, item_ptr, null, depth, sdepth + 1);
             }
         }
     }
+
+    if (outer_evaluated) |outer_set| if (evaluated != null and !ctx.failed) {
+        try ctx.spend(size / 256);
+        outer_set.setUnion(evaluated_set);
+    };
+    ctx.failed = ctx.failed or failed_before;
 }
 
 /// Count UTF-8 code points in a string (for JSON Schema minLength/maxLength)
@@ -3151,5 +3119,54 @@ test "SONNY-8483: a keyword with a value it cannot have makes the schema invalid
     }) |schema_json| {
         errdefer std.debug.print("{s}\n", .{schema_json});
         try std.testing.expectEqual(@as(?json.ErrorCode, null), try compileCode(a, schema_json, .{}, null));
+    }
+}
+
+test "SONNY-8483: unevaluated keywords see what was evaluated in the same place" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { []const u8, []const u8, bool }{
+        // The members of a value are not those of the object around it,
+        .{ "{\"properties\":{\"p\":{\"properties\":{\"x\":{}}}},\"unevaluatedProperties\":false}", "{\"p\":{\"x\":1},\"x\":1}", false },
+        .{ "{\"properties\":{\"p\":{\"properties\":{\"x\":{}}}},\"unevaluatedProperties\":false}", "{\"p\":{\"x\":1}}", true },
+        .{ "{\"patternProperties\":{\"^p\":{\"additionalProperties\":true}},\"unevaluatedProperties\":false}", "{\"p\":{\"x\":1},\"x\":1}", false },
+        .{ "{\"prefixItems\":[{\"items\":{}}],\"unevaluatedItems\":false}", "[[1,2],1]", false },
+        .{ "{\"prefixItems\":[{\"items\":{}}],\"unevaluatedItems\":false}", "[[1,2]]", true },
+        .{ "{\"contains\":{\"items\":{}},\"unevaluatedItems\":false}", "[[1,2],[3]]", true },
+        // nor the other way round.
+        .{ "{\"properties\":{\"x\":true,\"p\":{\"unevaluatedProperties\":false}}}", "{\"x\":1,\"p\":{\"x\":1}}", false },
+        .{ "{\"items\":{\"unevaluatedItems\":false}}", "[[],[1]]", false },
+        // A subschema does not see its neighbours or the schema around it,
+        .{ "{\"allOf\":[{\"properties\":{\"x\":true}},{\"unevaluatedProperties\":false}]}", "{\"x\":1}", false },
+        .{ "{\"properties\":{\"x\":true},\"allOf\":[{\"unevaluatedProperties\":false}]}", "{\"x\":1}", false },
+        .{ "{\"properties\":{\"x\":true},\"$ref\":\"#/$defs/r\",\"$defs\":{\"r\":{\"unevaluatedProperties\":false}}}", "{\"x\":1}", false },
+        .{ "{\"prefixItems\":[true],\"dependentSchemas\":{},\"allOf\":[{\"unevaluatedItems\":false}]}", "[1]", false },
+        // which sees the subschema.
+        .{ "{\"allOf\":[{\"properties\":{\"x\":true}}],\"unevaluatedProperties\":false}", "{\"x\":1}", true },
+        .{ "{\"$ref\":\"#/$defs/r\",\"$defs\":{\"r\":{\"properties\":{\"x\":true}}},\"unevaluatedProperties\":false}", "{\"x\":1}", true },
+        .{ "{\"dependentSchemas\":{\"x\":{\"properties\":{\"x\":true,\"y\":true}}},\"unevaluatedProperties\":false}", "{\"x\":1,\"y\":1}", true },
+        .{ "{\"allOf\":[{\"unevaluatedProperties\":true}],\"unevaluatedProperties\":false}", "{\"x\":1}", true },
+        .{ "{\"allOf\":[{\"unevaluatedItems\":true}],\"unevaluatedItems\":false}", "[1]", true },
+        // Only schemas that match count.
+        .{ "{\"anyOf\":[{\"properties\":{\"x\":true},\"required\":[\"y\"]},{\"properties\":{\"z\":true}}],\"unevaluatedProperties\":false}", "{\"x\":1}", false },
+        .{ "{\"anyOf\":[{\"properties\":{\"x\":true}},{\"properties\":{\"z\":true}}],\"unevaluatedProperties\":false}", "{\"x\":1,\"z\":1}", true },
+        .{ "{\"oneOf\":[{\"properties\":{\"x\":true},\"required\":[\"x\"]},{\"required\":[\"z\"]}],\"unevaluatedProperties\":false}", "{\"x\":1}", true },
+        .{ "{\"oneOf\":[{\"properties\":{\"x\":true},\"required\":[\"y\"]},true],\"unevaluatedProperties\":false}", "{\"x\":1}", false },
+        .{ "{\"if\":{\"properties\":{\"x\":true},\"required\":[\"y\"]},\"unevaluatedProperties\":false}", "{\"x\":1}", false },
+        .{ "{\"if\":{\"properties\":{\"x\":true},\"required\":[\"y\"]},\"else\":{\"properties\":{\"x\":true}},\"unevaluatedProperties\":false}", "{\"x\":1}", true },
+        .{ "{\"if\":{\"properties\":{\"x\":true}},\"then\":{\"properties\":{\"y\":true}},\"unevaluatedProperties\":false}", "{\"x\":1,\"y\":1}", true },
+        .{ "{\"not\":{\"not\":{\"properties\":{\"x\":true}}},\"unevaluatedProperties\":false}", "{\"x\":1}", false },
+        // A name is not a value.
+        .{ "{\"propertyNames\":{\"properties\":{\"x\":true}},\"unevaluatedProperties\":false}", "{\"x\":1}", false },
+        // Many members
+        .{ "{\"allOf\":[{\"items\":true}],\"unevaluatedItems\":false}", "[" ++ "0," ** 200 ++ "0]", true },
+        .{ "{\"allOf\":[{\"contains\":{\"const\":0}}],\"unevaluatedItems\":false}", "[" ++ "0," ** 200 ++ "1]", false },
+    };
+    for (cases) |case| {
+        const schema_json, const text, const want = case;
+        errdefer std.debug.print("schema: {s}\ninstance: {s}\n", .{ schema_json, text });
+        var err = json.ParseError.init();
+        var inst = try json.parse(a, text, .{}, &err);
+        defer inst.deinit();
+        try std.testing.expectEqual(want, try verdict(schema_json, inst.root, .{}));
     }
 }

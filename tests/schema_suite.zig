@@ -7,6 +7,9 @@ const json = @import("json");
 
 const suite_path = "testdata/JSON-Schema-Test-Suite/tests/draft2020-12/";
 const metaschema_path = "testdata/metaschema/";
+/// What the suite expects to be served at `remotes_uri`
+const remotes_path = "testdata/JSON-Schema-Test-Suite/remotes/";
+const remotes_uri = "http://localhost:1234/";
 
 // Test result tracking
 const Tally = struct {
@@ -69,6 +72,10 @@ const MetaschemaResolver = struct {
                 const io = std.Io.Threaded.global_single_threaded.io();
                 return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(10 * 1024 * 1024)) catch return error.FileNotFound;
             }
+        }
+        if (std.mem.cutPrefix(u8, uri_str, remotes_uri)) |name| {
+            var path_buf: [512]u8 = undefined;
+            return readTestFile(a, try std.fmt.bufPrint(&path_buf, "{s}{s}", .{ remotes_path, name }));
         }
         return error.UnknownUri;
     }
@@ -421,6 +428,26 @@ test "schema suite: ref" {
 
 test "schema suite: anchor" {
     try runTestFile(std.testing.allocator, "anchor.json");
+}
+
+test "schema suite: dynamicRef" {
+    try runTestFile(std.testing.allocator, "dynamicRef.json");
+}
+
+test "schema suite: refRemote" {
+    try runTestFile(std.testing.allocator, "refRemote.json");
+}
+
+// ============================================================
+// Test Suite - Unevaluated Locations
+// ============================================================
+
+test "schema suite: unevaluatedItems" {
+    try runTestFile(std.testing.allocator, "unevaluatedItems.json");
+}
+
+test "schema suite: unevaluatedProperties" {
+    try runTestFile(std.testing.allocator, "unevaluatedProperties.json");
 }
 
 // ============================================================
