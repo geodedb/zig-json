@@ -470,6 +470,7 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, limits: *Co
         },
         .obj => |obj| {
             for (obj) |m| {
+                if (!hasKeywordType(m)) return invalidSchema(err);
                 if (std.mem.eql(u8, m.k, "$id")) {
                     if (m.v == .str) node.id = try a.dupe(u8, m.v.str);
                 } else if (std.mem.eql(u8, m.k, "$anchor")) {
@@ -477,10 +478,8 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, limits: *Co
                 } else if (std.mem.eql(u8, m.k, "$dynamicAnchor")) {
                     if (m.v == .str) node.dynamic_anchor = try a.dupe(u8, m.v.str);
                 } else if (std.mem.eql(u8, m.k, "$ref")) {
-                    if (m.v != .str) return invalidSchema(err);
                     node.ref = try a.dupe(u8, m.v.str);
                 } else if (std.mem.eql(u8, m.k, "$dynamicRef")) {
-                    if (m.v != .str) return invalidSchema(err);
                     node.dynamic_ref = try a.dupe(u8, m.v.str);
                 } else if (std.mem.eql(u8, m.k, "$recursiveRef")) {
                     // Draft 2019-09. Ignoring it would accept what it rejects.
@@ -502,6 +501,7 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, limits: *Co
                 } else if (std.mem.eql(u8, m.k, "multipleOf")) {
                     if (m.v == .num) {
                         node.multiple_of = try parseNumberKeyword(m.v.num, err);
+                        if (number_mod.split(m.v.num).sign <= 0) return invalidSchema(err);
                         if (!number_mod.isDivisor(m.v.num)) return schemaLimit(err);
                     }
                 } else if (std.mem.eql(u8, m.k, "minLength")) {
@@ -701,22 +701,59 @@ fn parseNumberKeyword(n: Number, err: *ParseError) error{JsonParse}!Number {
     return n;
 }
 
+/// Whether the value of a keyword has the type the keyword needs. Ignoring one
+/// that has another type would accept what the schema is meant to reject. True
+/// for what is no keyword, and for keywords that `compileNode` checks itself.
+fn hasKeywordType(m: Member) bool {
+    const Type = enum { string, number, boolean, array, object, strings, lists_of_strings };
+    const types = std.StaticStringMap(Type).initComptime(.{
+        .{ "$id", .string },                         .{ "$anchor", .string },
+        .{ "$dynamicAnchor", .string },              .{ "$ref", .string },
+        .{ "$dynamicRef", .string },                 .{ "pattern", .string },
+        .{ "format", .string },                      .{ "minimum", .number },
+        .{ "maximum", .number },                     .{ "exclusiveMinimum", .number },
+        .{ "exclusiveMaximum", .number },            .{ "multipleOf", .number },
+        .{ "minLength", .number },                   .{ "maxLength", .number },
+        .{ "minItems", .number },                    .{ "maxItems", .number },
+        .{ "minContains", .number },                 .{ "maxContains", .number },
+        .{ "minProperties", .number },               .{ "maxProperties", .number },
+        .{ "uniqueItems", .boolean },                .{ "enum", .array },
+        .{ "prefixItems", .array },                  .{ "allOf", .array },
+        .{ "anyOf", .array },                        .{ "oneOf", .array },
+        .{ "properties", .object },                  .{ "patternProperties", .object },
+        .{ "dependentSchemas", .object },            .{ "$defs", .object },
+        .{ "definitions", .object },                 .{ "required", .strings },
+        .{ "dependentRequired", .lists_of_strings },
+    });
+    return switch (types.get(m.k) orelse return true) {
+        .string => m.v == .str,
+        .number => m.v == .num,
+        .boolean => m.v == .bool,
+        .array => m.v == .arr,
+        .object => m.v == .obj,
+        .strings => isListOfStrings(m.v),
+        .lists_of_strings => m.v == .obj and for (m.v.obj) |dep| {
+            if (!isListOfStrings(dep.v)) break false;
+        } else true,
+    };
+}
+
+fn isListOfStrings(v: Value) bool {
+    if (v != .arr) return false;
+    for (v.arr) |item| if (item != .str) return false;
+    return true;
+}
+
 /// Parse a JSON Schema numeric keyword that must be a non-negative integer
 /// (minItems, maxItems, minLength, maxLength, minProperties, maxProperties,
 /// minContains, maxContains).
 ///
 /// The value is a normalized `Number` (sign * digits * 10^exp10), so the
-/// magnitude implied by `exp10` MUST be honored: `1e2` is 100, not 1. A value
-/// that is negative or fractional is not a valid
-/// non-negative integer for these keywords; rather than silently coercing it to
-/// a wrong bound (the old behavior returned 0, turning the constraint into a
-/// no-op or an incorrect limit), we return `null` so the caller leaves the
-/// keyword unset and the constraint is simply not applied.
-fn parseIntKeyword(n: Number, err: *ParseError) error{JsonParse}!?u64 {
+/// magnitude implied by `exp10` MUST be honored: `1e2` is 100, not 1. Negative
+/// and fractional values make the schema invalid.
+fn parseIntKeyword(n: Number, err: *ParseError) error{JsonParse}!u64 {
     const parts = number_mod.split(n);
-    if (parts.kind != .finite) return invalidSchema(err);
-    // Negative values and fractional ones (e.g. 1.5) are not valid bounds.
-    if (parts.sign < 0 or parts.exp < 0) return null;
+    if (parts.kind != .finite or parts.sign < 0 or parts.exp < 0) return invalidSchema(err);
 
     // Build the integer magnitude. No string or array is as long as
     // the largest u64, so that it stands for everything above it.
@@ -2076,29 +2113,12 @@ test "QUAL-015: minLength as 1e1 enforces a bound of 10" {
 }
 
 // QUAL-015: a fractional integer keyword (e.g. minItems:1.5) is not a valid
-// non-negative integer. parseIntKeyword returns null so the keyword is left
-// unset (constraint not applied) rather than silently becoming a wrong bound.
-test "QUAL-015: fractional integer keyword is ignored (not a wrong bound)" {
-    const allocator = std.testing.allocator;
-
-    const schema_json = "{\"minItems\":1.5}";
-    var err = json.ParseError.init();
-    var schema_doc = try json.parse(allocator, schema_json, .{}, &err);
-    defer schema_doc.deinit();
-
-    var compiled = try compile(allocator, &schema_doc, .{}, null, &err);
-    defer compiled.deinit();
-
-    // The keyword is unset, so even an empty array validates (no false bound).
-    try std.testing.expect(compiled.root.min_items == null);
-
-    const inst_json = "[]";
-    var inst_doc = try json.parse(allocator, inst_json, .{}, &err);
-    defer inst_doc.deinit();
-
-    const result = try validate(allocator, &compiled, inst_doc.root, .{});
-    defer freeReport(allocator, result);
-    try std.testing.expect(result.ok);
+// non-negative integer, and must not become a wrong bound or none.
+test "QUAL-015: fractional integer keyword is an error (not a wrong bound)" {
+    try std.testing.expectEqual(
+        @as(?json.ErrorCode, .SchemaInvalid),
+        try compileCode(std.testing.allocator, "{\"minItems\":1.5}", .{}, null),
+    );
 }
 
 // QUAL-015: a plain (no-exponent) integer keyword still parses exactly as before.
@@ -3076,4 +3096,60 @@ test "SONNY-8483: a divisor above 64 bits is a limit" {
     const a = std.testing.allocator;
     try std.testing.expectEqual(.SchemaLimit, try compileCode(a, "{\"multipleOf\":123456789012345678901234567890}", .{}, null));
     try std.testing.expectEqual(null, try compileCode(a, "{\"multipleOf\":1e30}", .{}, null));
+}
+
+test "SONNY-8483: a keyword with a value it cannot have makes the schema invalid" {
+    const a = std.testing.allocator;
+    // Counts are integers that are not negative, however they are written.
+    for ([_][]const u8{
+        "minLength",   "maxLength",   "minItems",      "maxItems",
+        "minContains", "maxContains", "minProperties", "maxProperties",
+    }) |keyword| {
+        for ([_]struct { []const u8, ?json.ErrorCode }{
+            .{ "-1", .SchemaInvalid },    .{ "1.5", .SchemaInvalid },   .{ "1e-1", .SchemaInvalid },
+            .{ "-1e30", .SchemaInvalid }, .{ "\"1\"", .SchemaInvalid }, .{ "null", .SchemaInvalid },
+            .{ "0", null },               .{ "-0", null },              .{ "0.0", null },
+            .{ "2.0", null },             .{ "10e-1", null },           .{ "1e2", null },
+            .{ "1e30", null },
+        }) |case| {
+            const value, const want = case;
+            errdefer std.debug.print("{s}: {s}\n", .{ keyword, value });
+            const schema_json = try std.fmt.allocPrint(a, "{{\"{s}\":{s}}}", .{ keyword, value });
+            defer a.free(schema_json);
+            try std.testing.expectEqual(want, try compileCode(a, schema_json, .{}, null));
+        }
+    }
+
+    for ([_][]const u8{
+        "{\"minimum\":\"1\"}",                         "{\"maximum\":null}",
+        "{\"exclusiveMinimum\":true}",                 "{\"exclusiveMaximum\":false}",
+        "{\"multipleOf\":\"2\"}",                      "{\"multipleOf\":0}",
+        "{\"multipleOf\":-2}",                         "{\"enum\":\"a\"}",
+        "{\"uniqueItems\":\"true\"}",                  "{\"uniqueItems\":1}",
+        "{\"pattern\":1}",                             "{\"format\":[]}",
+        "{\"required\":\"a\"}",                        "{\"required\":true}",
+        "{\"required\":[\"a\",1]}",                    "{\"properties\":[]}",
+        "{\"patternProperties\":[]}",                  "{\"dependentRequired\":[]}",
+        "{\"dependentRequired\":{\"a\":\"b\"}}",       "{\"dependentRequired\":{\"a\":[1]}}",
+        "{\"dependentSchemas\":[]}",                   "{\"prefixItems\":{}}",
+        "{\"allOf\":{}}",                              "{\"anyOf\":{}}",
+        "{\"oneOf\":true}",                            "{\"$defs\":[]}",
+        "{\"definitions\":1}",                         "{\"$id\":1}",
+        "{\"$anchor\":1}",                             "{\"$dynamicAnchor\":{}}",
+        "{\"properties\":{\"a\":{\"maxLength\":-1}}}",
+    }) |schema_json| {
+        errdefer std.debug.print("{s}\n", .{schema_json});
+        try std.testing.expectEqual(@as(?json.ErrorCode, .SchemaInvalid), try compileCode(a, schema_json, .{}, null));
+    }
+
+    // What is no keyword stays without a meaning, also as the name of a property.
+    for ([_][]const u8{
+        "{\"title\":1,\"minimumLength\":-1}",
+        "{\"properties\":{\"required\":{\"type\":\"string\"},\"maxLength\":true}}",
+        "{\"const\":{\"maxLength\":-1},\"enum\":[{\"required\":1}],\"default\":{\"pattern\":2}}",
+        "{\"dependentRequired\":{\"a\":[]},\"required\":[],\"multipleOf\":0.5}",
+    }) |schema_json| {
+        errdefer std.debug.print("{s}\n", .{schema_json});
+        try std.testing.expectEqual(@as(?json.ErrorCode, null), try compileCode(a, schema_json, .{}, null));
+    }
 }

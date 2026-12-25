@@ -75,6 +75,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is in. Without a base it fails with `InvalidIri` (SONNY-8483).
 - The examples in `docs/EXAMPLES.md` compile, which `zig build test-examples`
   checks (SONNY-8483).
+- `compileSchema` fails with `ErrorCode.SchemaInvalid` for keywords whose value
+  has the wrong type, for counts that are negative or no integers, and for a
+  `multipleOf` that is not above zero (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

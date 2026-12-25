@@ -449,6 +449,10 @@ const s = try ts.format(allocator);
 
 ### `compileSchema`
 
+A keyword with a value it cannot have, such as `"maxLength": -1` or
+`"required": "name"`, makes the schema invalid (`ErrorCode.SchemaInvalid`).
+Unknown keywords are ignored.
+
 ```zig
 pub fn compileSchema(
     allocator: std.mem.Allocator,
