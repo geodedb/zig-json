@@ -62,6 +62,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   invalid report, and can return `RefUnresolved`. A pattern above a limit of the
   engine fails to compile with `ErrorCode.SchemaLimit`, and `regex_max_steps`
   applies to every 256 bytes of a string (SONNY-8483).
+- Large objects are read in time linear in their members, whatever their names
+  (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

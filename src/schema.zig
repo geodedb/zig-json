@@ -10,6 +10,7 @@
 //! - Unevaluated vocabulary keywords (unevaluatedItems, unevaluatedProperties)
 
 const std = @import("std");
+const string_map = @import("string_map.zig");
 const json = @import("json.zig");
 const pointer = @import("pointer.zig");
 const regex_mod = @import("regex_ecma262.zig");
@@ -66,7 +67,7 @@ pub const SchemaNode = struct {
     /// The nearest ancestor with an $id, or else the root
     resource: ?*const SchemaNode = null,
     /// The nodes of a resource with a $dynamicAnchor, by name
-    dynamic_anchors: std.StringHashMapUnmanaged(*const SchemaNode) = .empty,
+    dynamic_anchors: string_map.MapUnmanaged(*const SchemaNode) = .empty,
 
     schema_type: ?std.EnumSet(TypeName) = null,
     const_val: ?Value = null,
@@ -95,12 +96,12 @@ pub const SchemaNode = struct {
     min_properties: ?u64 = null,
     max_properties: ?u64 = null,
     required: ?[]const []const u8 = null,
-    properties: ?std.StringHashMap(*SchemaNode) = null,
+    properties: ?string_map.Map(*SchemaNode) = null,
     pattern_properties: ?[]PatternProperty = null,
     additional_properties: ?*SchemaNode = null,
     property_names: ?*SchemaNode = null,
-    dependent_required: ?std.StringHashMap([]const []const u8) = null,
-    dependent_schemas: ?std.StringHashMap(*SchemaNode) = null,
+    dependent_required: ?string_map.Map([]const []const u8) = null,
+    dependent_schemas: ?string_map.Map(*SchemaNode) = null,
 
     all_of: ?[]*SchemaNode = null,
     any_of: ?[]*SchemaNode = null,
@@ -113,9 +114,9 @@ pub const SchemaNode = struct {
     unevaluated_items: ?*SchemaNode = null,
     unevaluated_properties: ?*SchemaNode = null,
 
-    defs: ?std.StringHashMap(*SchemaNode) = null,
+    defs: ?string_map.Map(*SchemaNode) = null,
     /// The former name of `$defs`, which draft 2020-12 still reserves for it
-    definitions: ?std.StringHashMap(*SchemaNode) = null,
+    definitions: ?string_map.Map(*SchemaNode) = null,
 
     is_bool_schema: bool = false,
     bool_value: bool = true,
@@ -205,9 +206,9 @@ pub fn compile(a: std.mem.Allocator, doc: *const Document, opts: SchemaOptions, 
     try limits.spendValue(doc.root, 0, err);
     const root = try compileNode(alloc, doc.root, "", &limits, err, 0);
 
-    var anchors = std.StringHashMap(*SchemaNode).init(alloc);
-    var dynamic_anchors = std.StringHashMap(*SchemaNode).init(alloc);
-    var id_registry = std.StringHashMap(*SchemaNode).init(alloc);
+    var anchors = string_map.Map(*SchemaNode).init(alloc);
+    var dynamic_anchors = string_map.Map(*SchemaNode).init(alloc);
+    var id_registry = string_map.Map(*SchemaNode).init(alloc);
 
     // Without an $id, the schema is known by the empty URI only.
     try id_registry.put("", root);
@@ -216,7 +217,7 @@ pub fn compile(a: std.mem.Allocator, doc: *const Document, opts: SchemaOptions, 
     try collectIdentifiers(root, alloc, "", root, &limits, err, &anchors, &dynamic_anchors, &id_registry);
 
     // Fetch external schemas if there is a resolver
-    var fetched = std.StringHashMap(void).init(alloc);
+    var fetched = string_map.Map(void).init(alloc);
     if (resolver) |r| {
         try resolveExternalRefs(root, alloc, r, &limits, err, &anchors, &dynamic_anchors, &id_registry, &fetched);
         var next: usize = 0;
@@ -251,10 +252,10 @@ fn resolveExternalRef(
     resolver: Resolver,
     limits: *CompileLimits,
     err: *ParseError,
-    anchors: *std.StringHashMap(*SchemaNode),
-    dynamic_anchors: *std.StringHashMap(*SchemaNode),
-    id_registry: *std.StringHashMap(*SchemaNode),
-    fetched: *std.StringHashMap(void),
+    anchors: *string_map.Map(*SchemaNode),
+    dynamic_anchors: *string_map.Map(*SchemaNode),
+    id_registry: *string_map.Map(*SchemaNode),
+    fetched: *string_map.Map(void),
 ) CompileError!void {
     try limits.spend(ref.len + base_uri.len, err);
     const resolved_ref = try resolveRefUri(alloc, ref, base_uri) orelse return;
@@ -305,10 +306,10 @@ fn resolveExternalRefs(
     resolver: ?Resolver,
     limits: *CompileLimits,
     err: *ParseError,
-    anchors: *std.StringHashMap(*SchemaNode),
-    dynamic_anchors: *std.StringHashMap(*SchemaNode),
-    id_registry: *std.StringHashMap(*SchemaNode),
-    fetched: *std.StringHashMap(void),
+    anchors: *string_map.Map(*SchemaNode),
+    dynamic_anchors: *string_map.Map(*SchemaNode),
+    id_registry: *string_map.Map(*SchemaNode),
+    fetched: *string_map.Map(void),
 ) CompileError!void {
     if (resolver) |r| {
         for ([_]?[]const u8{ node.ref, node.dynamic_ref }) |maybe_ref| {
@@ -352,7 +353,7 @@ fn visitChildren(node: *const SchemaNode, comptime visit: anytype, args: anytype
             ?*SchemaNode => if (value) |child| try @call(.auto, visit, .{child} ++ args),
             ?[]*SchemaNode => for (value orelse &.{}) |child| try @call(.auto, visit, .{child} ++ args),
             ?[]PatternProperty => for (value orelse &.{}) |pp| try @call(.auto, visit, .{pp.schema} ++ args),
-            ?std.StringHashMap(*SchemaNode) => if (value) |children| {
+            ?string_map.Map(*SchemaNode) => if (value) |children| {
                 var it = children.valueIterator();
                 while (it.next()) |child| try @call(.auto, visit, .{child.*} ++ args);
             },
@@ -369,9 +370,9 @@ fn collectIdentifiers(
     resource: *SchemaNode,
     limits: *CompileLimits,
     err: *ParseError,
-    anchors: *std.StringHashMap(*SchemaNode),
-    dynamic_anchors: *std.StringHashMap(*SchemaNode),
-    id_registry: *std.StringHashMap(*SchemaNode),
+    anchors: *string_map.Map(*SchemaNode),
+    dynamic_anchors: *string_map.Map(*SchemaNode),
+    id_registry: *string_map.Map(*SchemaNode),
 ) CompileError!void {
     // Determine the new base URI for this node
     var current_base = base_uri;
@@ -414,7 +415,7 @@ fn collectIdentifiers(
 
 /// Make `uri` lead to `node`. A schema in which it leads to another one is
 /// invalid: neither may take the place of the other.
-fn register(registry: *std.StringHashMap(*SchemaNode), uri: []const u8, node: *SchemaNode, err: *ParseError) CompileError!void {
+fn register(registry: *string_map.Map(*SchemaNode), uri: []const u8, node: *SchemaNode, err: *ParseError) CompileError!void {
     const entry = try registry.getOrPut(uri);
     if (entry.found_existing and entry.value_ptr.* != node) return invalidSchema(err);
     entry.value_ptr.* = node;
@@ -555,7 +556,7 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, limits: *Co
                     }
                 } else if (std.mem.eql(u8, m.k, "properties")) {
                     if (m.v == .obj) {
-                        var props = std.StringHashMap(*SchemaNode).init(a);
+                        var props = string_map.Map(*SchemaNode).init(a);
                         for (m.v.obj) |prop| {
                             const loc = try std.fmt.allocPrint(a, "{s}/properties/{s}", .{ location, prop.k });
                             try props.put(try a.dupe(u8, prop.k), try compileNode(a, prop.v, loc, limits, err, sdepth + 1));
@@ -588,7 +589,7 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, limits: *Co
                     node.property_names = try compileNode(a, m.v, loc, limits, err, sdepth + 1);
                 } else if (std.mem.eql(u8, m.k, "dependentRequired")) {
                     if (m.v == .obj) {
-                        var dep_req = std.StringHashMap([]const []const u8).init(a);
+                        var dep_req = string_map.Map([]const []const u8).init(a);
                         for (m.v.obj) |dep| {
                             if (dep.v == .arr) {
                                 var reqs: std.ArrayList([]const u8) = .empty;
@@ -602,7 +603,7 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, limits: *Co
                     }
                 } else if (std.mem.eql(u8, m.k, "dependentSchemas")) {
                     if (m.v == .obj) {
-                        var dep_sch = std.StringHashMap(*SchemaNode).init(a);
+                        var dep_sch = string_map.Map(*SchemaNode).init(a);
                         for (m.v.obj) |dep| {
                             const loc = try pointer.append(location, dep.k, a);
                             try dep_sch.put(try a.dupe(u8, dep.k), try compileNode(a, dep.v, loc, limits, err, sdepth + 1));
@@ -656,7 +657,7 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, limits: *Co
                     node.unevaluated_properties = try compileNode(a, m.v, loc, limits, err, sdepth + 1);
                 } else if (std.mem.eql(u8, m.k, "$defs") or std.mem.eql(u8, m.k, "definitions")) {
                     if (m.v == .obj) {
-                        var defs = std.StringHashMap(*SchemaNode).init(a);
+                        var defs = string_map.Map(*SchemaNode).init(a);
                         for (m.v.obj) |def| {
                             const loc = try std.fmt.allocPrint(a, "{s}/{s}/{s}", .{ location, m.k, def.k });
                             try defs.put(try a.dupe(u8, def.k), try compileNode(a, def.v, loc, limits, err, sdepth + 1));
@@ -774,7 +775,7 @@ const ValidationContext = struct {
     schema: *const CompiledSchema,
     /// The innermost resource, whose entry is on the stack of `validateNode`
     scope: ?*const Scope,
-    evaluated_props: std.StringHashMap(void),
+    evaluated_props: string_map.Map(void),
     evaluated_items: std.AutoHashMap(usize, void),
     fn init(a: std.mem.Allocator, sch: *const CompiledSchema, opts: SchemaOptions, steps: *u64, scratch: *regex_mod.Scratch) ValidationContext {
         return .{
@@ -786,7 +787,7 @@ const ValidationContext = struct {
             .opts = opts,
             .schema = sch,
             .scope = null,
-            .evaluated_props = std.StringHashMap(void).init(a),
+            .evaluated_props = string_map.Map(void).init(a),
             .evaluated_items = std.AutoHashMap(usize, void).init(a),
         };
     }
@@ -1506,7 +1507,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
     // oneOf - must collect annotations from the single matching branch
     if (node.one_of) |schemas| {
         var valid_count: usize = 0;
-        var matching_props = std.StringHashMap(void).init(ctx.allocator);
+        var matching_props = string_map.Map(void).init(ctx.allocator);
         defer matching_props.deinit();
         var matching_items = std.AutoHashMap(usize, void).init(ctx.allocator);
         defer matching_items.deinit();
