@@ -89,6 +89,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compared (SONNY-8483).
 - `AsyncParser.tryRecover` removes the whole object member with an error,
   including its name, or the whole array item (SONNY-8483).
+- `ldFlatten` sorts nodes by their identifiers. `ldCompact` prefers the
+  shortest term or prefix, then the lexicographically least. `compileSchema`
+  fetches external schemas in the order of the references (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

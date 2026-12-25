@@ -24,6 +24,20 @@ pub fn MapUnmanaged(comptime V: type) type {
     return std.HashMapUnmanaged([]const u8, V, ProcessContext, std.hash_map.default_max_load_percentage);
 }
 
+/// `MapUnmanaged` that keeps the order in which its keys were added. Wherever the
+/// order can be seen from outside, it must not differ from process to process.
+pub fn OrderedMap(comptime V: type) type {
+    return std.ArrayHashMapUnmanaged([]const u8, V, struct {
+        pub fn hash(_: @This(), str: []const u8) u32 {
+            return @truncate((ProcessContext{}).hash(str));
+        }
+
+        pub fn eql(_: @This(), a: []const u8, b: []const u8, _: usize) bool {
+            return std.mem.eql(u8, a, b);
+        }
+    }, true);
+}
+
 const ProcessContext = struct {
     var key: Key = undefined;
     var state: std.atomic.Value(enum(u8) { empty, writing, ready }) = .init(.empty);
