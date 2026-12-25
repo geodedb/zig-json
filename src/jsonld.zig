@@ -2076,6 +2076,7 @@ pub const Processor = struct {
         if (self.options.compact_iris) {
             for (context.prefixes.items) |prefix| {
                 if (!std.mem.startsWith(u8, iri, prefix.iri)) continue;
+                try self.spend(1, prefix.term.len + 1 + iri.len - prefix.iri.len);
                 const short = try std.mem.concat(self.allocator, u8, &.{ prefix.term, ":", iri[prefix.iri.len..] });
                 errdefer self.allocator.free(short);
                 if (try self.standsFor(context.context, short, iri, place)) return short;
@@ -5189,4 +5190,27 @@ test "SONNY-8483: the output does not depend on the order of a map" {
     try input.writer.writeByte(']');
     try want.writer.writeAll("]}");
     try expectOutput(.flatten, input.written(), "null", .{}, want.written());
+}
+
+test "SONNY-8483: compaction accounts for every prefix it tries" {
+    const a = std.testing.allocator;
+    var context: std.Io.Writer.Allocating = .init(a);
+    defer context.deinit();
+    var document: std.Io.Writer.Allocating = .init(a);
+    defer document.deinit();
+    // No prefix can shorten these names: `p0://0` is an IRI itself.
+    for (0..300) |i| {
+        const start: u8 = if (i == 0) '{' else ',';
+        try context.writer.print("{c}\"p{d}\":\"http://x/\"", .{ start, i });
+        try document.writer.print("{c}\"http://x///{d}\":1", .{ start, i });
+    }
+    try context.writer.writeByte('}');
+    try document.writer.writeByte('}');
+    var err = json.ParseError.init();
+    var ctx = try json.parse(a, context.written(), .{}, &err);
+    defer ctx.deinit();
+    var doc = try json.parse(a, document.written(), .{}, &err);
+    defer doc.deinit();
+    try std.testing.expectError(Error.ProcessingLimitExceeded, compact(a, doc.root, ctx.root, .{ .max_operations = 50_000 }));
+    freeValue(a, try compact(a, doc.root, ctx.root, .{}));
 }
