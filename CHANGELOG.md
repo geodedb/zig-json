@@ -111,6 +111,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sequentially (SONNY-8483).
 - JSON Pointers can address members with the name `""`, and array indexes with a
   sign or a leading zero are not found (SONNY-8483).
+- `encode` with `deterministic` always sorts `json.Value` objects, and
+  `use_fmt_formatter` no longer cuts long text. `encodeToWriter` needs an
+  allocator for both, see `EncodeOptions.scratch_allocator` (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

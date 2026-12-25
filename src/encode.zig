@@ -75,6 +75,11 @@ pub const EncodeOptions = struct {
     escape_slash: bool = false,
     /// Allocator for custom marshalers (optional, required only if using jsonMarshal)
     allocator: ?std.mem.Allocator = null,
+    /// Allocator for sorting and formatting. `encode` sets it to its own; if
+    /// neither this nor `allocator` is set, `encodeToWriter` returns
+    /// `error.AllocatorRequired` for `json.Value` objects to be sorted, and
+    /// `error.NoSpaceLeft` for formatted text above 4096 bytes.
+    scratch_allocator: ?std.mem.Allocator = null,
     /// Sort object keys alphabetically for deterministic output
     deterministic: bool = false,
     /// Encode all numbers as JSON strings (global setting)
@@ -112,7 +117,9 @@ pub const pretty_tab: EncodeOptions = .{ .indent = "\t" };
 pub fn encode(allocator: std.mem.Allocator, value: anytype, options: EncodeOptions) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
     errdefer aw.deinit();
-    try encodeToWriter(&aw.writer, value, options);
+    var encode_options = options;
+    if (options.scratch_allocator == null) encode_options.scratch_allocator = allocator;
+    try encodeToWriter(&aw.writer, value, encode_options);
     return aw.toOwnedSlice();
 }
 
@@ -416,10 +423,15 @@ fn encodeStringContents(writer: anytype, s: []const u8, options: EncodeOptions) 
 
 /// Encode a value using its std.fmt.Formatter (format method) as a JSON string
 fn encodeFmtFormatter(writer: anytype, value: anytype, options: EncodeOptions) !void {
+    if (options.allocator orelse options.scratch_allocator) |allocator| {
+        const text = try std.fmt.allocPrint(allocator, "{f}", .{value});
+        defer allocator.free(text);
+        return encodeString(writer, text, options);
+    }
     // Use a buffer to capture format output, then escape it
     var buf: [4096]u8 = undefined;
     var fmt_writer: std.Io.Writer = .fixed(&buf);
-    value.format(&fmt_writer) catch {};
+    value.format(&fmt_writer) catch return error.NoSpaceLeft;
     try encodeString(writer, fmt_writer.buffered(), options);
 }
 
@@ -916,8 +928,8 @@ fn encodeJsonValue(writer: anytype, v: Value, options: EncodeOptions, depth: usi
             try writer.writeByte('{');
 
             // For deterministic output, sort members by key
-            if (options.deterministic and options.allocator != null and obj.len > 0) {
-                const alloc = options.allocator.?;
+            if (options.deterministic and obj.len > 1) {
+                const alloc = options.allocator orelse options.scratch_allocator orelse return error.AllocatorRequired;
                 // Create sorted index array
                 var indices = try alloc.alloc(usize, obj.len);
                 defer alloc.free(indices);
@@ -3351,4 +3363,32 @@ test "toValue frees everything when memory runs out" {
 test "toValue of an enum value without a name" {
     const Level = enum(u8) { low = 1, _ };
     try expectSameAsParsed([_]Level{ .low, @enumFromInt(90) }, .{});
+}
+
+test "encode sorts objects without an allocator in the options" {
+    const allocator = std.testing.allocator;
+    var members = [_]Member{ .{ .k = "b", .v = .null }, .{ .k = "a", .v = .null } };
+    const text = try encode(allocator, Value{ .obj = &members }, .{ .deterministic = true });
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("{\"a\":null,\"b\":null}", text);
+
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    try std.testing.expectError(error.AllocatorRequired, encodeToWriter(&aw.writer, Value{ .obj = &members }, .{ .deterministic = true }));
+}
+
+test "encode writes formatted text of any length" {
+    const allocator = std.testing.allocator;
+    const Long = struct {
+        pub fn format(_: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            try writer.splatByteAll('x', 5000);
+        }
+    };
+    const text = try encode(allocator, Long{}, .{ .use_fmt_formatter = true });
+    defer allocator.free(text);
+    try std.testing.expectEqual(5002, text.len);
+
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    try std.testing.expectError(error.NoSpaceLeft, encodeToWriter(&aw.writer, Long{}, .{ .use_fmt_formatter = true }));
 }
