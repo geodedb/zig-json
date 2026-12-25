@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const json = @import("json.zig");
+const KeySet = @import("string_map.zig").KeySet;
 const unicode = @import("unicode.zig");
 const number_mod = @import("number.zig");
 const simd = @import("simd.zig");
@@ -41,6 +42,7 @@ const Parser = struct {
     arena: std.heap.ArenaAllocator,
     node_count: u32,
     depth: u16,
+    keys: KeySet,
     err: *ParseError,
 
     fn init(a: std.mem.Allocator, input: []const u8, opts: ParseOptions, err: *ParseError) Parser {
@@ -53,6 +55,7 @@ const Parser = struct {
             .arena = std.heap.ArenaAllocator.init(a),
             .node_count = 0,
             .depth = 0,
+            .keys = .{},
             .err = err,
         };
     }
@@ -860,14 +863,10 @@ const Parser = struct {
         var members: std.ArrayList(Member) = .empty;
         errdefer members.deinit(self.alloc());
 
-        // Duplicate-key detection (PERF-0003): for small objects we scan the
-        // already-collected members linearly (no allocation). Only once an
-        // object grows past LINEAR_DEDUP_THRESHOLD do we build a hash map for
-        // O(1) lookups. The map is only ever constructed when unique_keys is on
-        // and the object is large, so the common case (small objects, default
-        // options) allocates no per-object dedup table in the arena.
-        var keys: ?std.StringHashMap(void) = null;
-        defer if (keys) |*k| k.deinit();
+        // Duplicate-key detection (PERF-0003): small objects are searched, large
+        // ones get a hash map.
+        var keys: KeySet.Object = .{};
+        defer keys.deinit(self.alloc());
 
         self.skipWhitespace();
 
@@ -897,32 +896,9 @@ const Parser = struct {
                 }
             };
 
-            if (self.opts.unique_keys) {
-                if (keys) |*k| {
-                    // Large object: use the hash map.
-                    if (k.contains(key)) {
-                        self.setError(.DuplicateKey);
-                        return error.JsonParse;
-                    }
-                    try k.put(key, {});
-                } else {
-                    // Small object: linear scan over already-collected keys.
-                    for (members.items) |m| {
-                        if (std.mem.eql(u8, m.k, key)) {
-                            self.setError(.DuplicateKey);
-                            return error.JsonParse;
-                        }
-                    }
-                    // Promote to a hash map once we exceed the small-object size,
-                    // seeding it with all keys collected so far.
-                    if (members.items.len >= LINEAR_DEDUP_THRESHOLD) {
-                        var map = std.StringHashMap(void).init(self.alloc());
-                        try map.ensureTotalCapacity(@intCast(members.items.len + 1));
-                        for (members.items) |m| map.putAssumeCapacity(m.k, {});
-                        try map.put(key, {});
-                        keys = map;
-                    }
-                }
+            if (self.opts.unique_keys and !try keys.add(&self.keys, self.alloc(), members.items, key)) {
+                self.setError(.DuplicateKey);
+                return error.JsonParse;
             }
 
             self.skipWhitespace();

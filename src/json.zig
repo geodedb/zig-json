@@ -18,6 +18,7 @@
 //! parse path. See `simd_mod` and the SIMD re-exports below.
 
 const std = @import("std");
+const string_map = @import("string_map.zig");
 
 pub const parser = @import("parser.zig");
 pub const emitter = @import("emitter.zig");
@@ -410,10 +411,10 @@ pub const CompiledSchema = struct {
     arena: std.heap.ArenaAllocator,
     root: *schema_mod.SchemaNode,
     base_uri: []const u8,
-    anchors: std.StringHashMap(*schema_mod.SchemaNode),
-    dynamic_anchors: std.StringHashMap(*schema_mod.SchemaNode),
+    anchors: string_map.Map(*schema_mod.SchemaNode),
+    dynamic_anchors: string_map.Map(*schema_mod.SchemaNode),
     /// Registry mapping $id URIs to SchemaNodes for reference resolution
-    id_registry: std.StringHashMap(*schema_mod.SchemaNode),
+    id_registry: string_map.Map(*schema_mod.SchemaNode),
     /// External schema resolver for remote refs
     resolver: ?Resolver = null,
     /// Schema options used for compilation
@@ -757,6 +758,7 @@ test {
     _ = jsonpath_mod;
     _ = simd_mod;
     _ = async_mod;
+    _ = string_map;
     _ = jsonld_mod;
     _ = cbor_mod;
     _ = parallel;

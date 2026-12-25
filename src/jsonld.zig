@@ -16,6 +16,7 @@
 //! - N-Quads serialization
 
 const std = @import("std");
+const string_map = @import("string_map.zig");
 const json = @import("json.zig");
 const number_mod = @import("number.zig");
 const uri_mod = @import("uri");
@@ -220,7 +221,7 @@ pub const Options = struct {
 pub const RemoteContextLoader = struct {
     allocator: std.mem.Allocator,
     /// Cache of loaded contexts
-    cache: std.StringHashMap(CacheEntry),
+    cache: string_map.Map(CacheEntry),
     /// User-provided HTTP fetch function
     fetch_fn: ?*const fn ([]const u8) FetchError![]const u8,
     /// Maximum cache entries
@@ -267,7 +268,7 @@ pub const RemoteContextLoader = struct {
     pub fn init(allocator: std.mem.Allocator) Self {
         return .{
             .allocator = allocator,
-            .cache = std.StringHashMap(CacheEntry).init(allocator),
+            .cache = string_map.Map(CacheEntry).init(allocator),
             .fetch_fn = null,
             .max_cache_size = 100,
             .cache_hits = 0,
@@ -434,7 +435,7 @@ fn staticLoader(url: []const u8) ?json.Value {
 pub const Context = struct {
     allocator: std.mem.Allocator,
     /// Term definitions
-    terms: std.StringHashMap(TermDefinition),
+    terms: string_map.Map(TermDefinition),
     /// Base IRI
     base: ?[]const u8,
     /// Vocabulary mapping
@@ -451,7 +452,7 @@ pub const Context = struct {
     pub fn init(allocator: std.mem.Allocator) Context {
         return .{
             .allocator = allocator,
-            .terms = std.StringHashMap(TermDefinition).init(allocator),
+            .terms = string_map.Map(TermDefinition).init(allocator),
             .base = null,
             .vocab = null,
             .language = null,
@@ -675,7 +676,7 @@ const MergedNode = struct {
     value: json.Value,
     members: std.ArrayList(Member) = .empty,
     /// Position of each key in `members`
-    keys: std.StringHashMapUnmanaged(u32) = .empty,
+    keys: string_map.MapUnmanaged(u32) = .empty,
     /// The last of the `seen` values with each `valueHash`
     hashes: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     seen: std.ArrayList(Seen) = .empty,
@@ -833,7 +834,7 @@ const MergedNode = struct {
 /// A context by its IRIs, for compacting. Borrows from the context.
 const InverseContext = struct {
     /// The first term with each IRI
-    terms: std.StringHashMapUnmanaged([]const u8) = .empty,
+    terms: string_map.MapUnmanaged([]const u8) = .empty,
     /// The terms that are prefixes
     prefixes: std.ArrayList(Prefix) = .empty,
 
@@ -874,10 +875,10 @@ pub const Processor = struct {
     /// `processContext` to detect resolution cycles (a loader returning a
     /// self-referential or mutually-referential context) and fail with
     /// `error.RecursiveContext` instead of looping forever.
-    resolving_contexts: std.StringHashMap(void),
+    resolving_contexts: string_map.Map(void),
     /// Blank node labels of the document being processed, borrowed from it.
     /// `generateBlankNodeId` does not mint any of these. Empty between calls.
-    reserved_labels: std.StringHashMap(void),
+    reserved_labels: string_map.Map(void),
     /// What is left of `Options.max_operations` for the current call.
     operations_left: u64,
 
@@ -892,8 +893,8 @@ pub const Processor = struct {
             .options = options,
             .active_context = Context.init(allocator),
             .blank_node_counter = 0,
-            .resolving_contexts = std.StringHashMap(void).init(allocator),
-            .reserved_labels = std.StringHashMap(void).init(allocator),
+            .resolving_contexts = string_map.Map(void).init(allocator),
+            .reserved_labels = string_map.Map(void).init(allocator),
             .operations_left = options.max_operations,
         };
     }
@@ -1281,8 +1282,8 @@ pub const Processor = struct {
                 var pending: PendingTerms = .{
                     .previous = active_context,
                     .protected = protected orelse false,
-                    .definitions = std.StringHashMap(json.Value).init(self.allocator),
-                    .defined = std.StringHashMap(bool).init(self.allocator),
+                    .definitions = string_map.Map(json.Value).init(self.allocator),
+                    .defined = string_map.Map(bool).init(self.allocator),
                 };
                 defer pending.definitions.deinit();
                 defer pending.defined.deinit();
@@ -1384,9 +1385,9 @@ pub const Processor = struct {
         previous: *const Context,
         /// The `@protected` of the context
         protected: bool,
-        definitions: std.StringHashMap(json.Value),
+        definitions: string_map.Map(json.Value),
         /// False while the definition of a term is being processed
-        defined: std.StringHashMap(bool),
+        defined: string_map.Map(bool),
     };
 
     /// Define `term` in `context`, if `pending` has a definition for it.
@@ -1731,7 +1732,7 @@ pub const Processor = struct {
         defer freeValue(self.allocator, expanded);
 
         // Generate node map
-        var node_map = std.StringHashMap(MergedNode).init(self.allocator);
+        var node_map = string_map.Map(MergedNode).init(self.allocator);
         defer {
             var iter = node_map.iterator();
             while (iter.next()) |entry| {
@@ -1785,7 +1786,7 @@ pub const Processor = struct {
     fn generateNodeMap(
         self: *Self,
         element: json.Value,
-        node_map: *std.StringHashMap(MergedNode),
+        node_map: *string_map.Map(MergedNode),
         active_graph: ?[]const u8,
         depth: u32,
     ) (Error || std.mem.Allocator.Error)!void {
