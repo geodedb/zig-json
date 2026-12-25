@@ -668,12 +668,12 @@ defer allocator.free(json_output);
 ### Streaming CBOR Decoder
 
 ```zig
-var decoder = json.cbor_mod.StreamingDecoder.init(allocator);
+var decoder = json.cbor_mod.StreamingDecoder.init(allocator, .{});
 defer decoder.deinit();
 
 // Feed CBOR data incrementally
 for (chunks) |chunk| {
-    try decoder.feed(chunk);
+    try decoder.addData(chunk);
 
     while (true) {
         const result = decoder.decodeNext();
@@ -685,7 +685,6 @@ for (chunks) |chunk| {
                 std.debug.print("Decoded: {s}\n", .{output});
             },
             .need_data => break,
-            .done => break,
             .err => |e| return e,
         }
     }

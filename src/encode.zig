@@ -459,7 +459,7 @@ pub const float_lexeme_buf_len = std.fmt.float.bufferSize(.decimal, f64);
 /// "{d}" into this same 347-byte bound), the result is byte-for-byte that text,
 /// which this library has always emitted (3.25 -> "3.25", 2.0 -> "2",
 /// floatMax(f64) -> its 309 digits). Consumers depend on that spelling:
-/// diffPatch compares numbers by lexeme, cborEncode encodes an integral lexeme
+/// stringify writes the lexeme, cborEncode encodes an integral lexeme
 /// as a CBOR integer, and docs/EXAMPLES.md documents it.
 ///
 /// Scientific fallback: only f80/f128 (and comptime_float, which is f128)
@@ -1045,7 +1045,7 @@ fn toValueInternal(allocator: std.mem.Allocator, value: anytype, options: Encode
             // 326), so the old fixed 32-byte buffer panicked (`catch
             // unreachable` on NoSpaceLeft) for large or tiny magnitudes.
             // Rendering every float as "{e}" instead would change every
-            // lexeme (1.0 -> "1e0"), which diffPatch, cborEncode and the
+            // lexeme (1.0 -> "1e0"), which stringify, cborEncode and the
             // documented output all observe. So take the lexeme from
             // renderFloatLexeme, the formatter encodeFloat uses. toValue(x)
             // then spells x exactly as encode(x) does: unchanged for every
@@ -1864,9 +1864,8 @@ test "SONNY-2405 float: docs/EXAMPLES.md custom marshaler output is unchanged" {
     try std.testing.expectEqualStrings("[1,2,3]", out);
 }
 
-// diffPatch compares numbers by lexeme (patch.zig valuesEqual), so a toValue
-// float spelled differently from the parsed text shows up as a spurious
-// "replace".
+// diffPatch compares numbers by value, so toValue must give the value that the
+// parser reads from the text.
 test "SONNY-2405 float: diffPatch sees no change between parsed JSON and toValue of the same floats" {
     const a = std.testing.allocator;
     const Rec = struct { x: f64, n: i32 };
