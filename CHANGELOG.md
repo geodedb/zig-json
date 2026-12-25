@@ -119,6 +119,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (SONNY-8483).
 - `debugReport` writes control characters from the instance as `\uXXXX`
   (SONNY-8483).
+- `generateSchema` describes tagged unions as objects with the variant as their
+  member, which is what `encode` writes, and supports integers of any size
+  (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
