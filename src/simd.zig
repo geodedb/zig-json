@@ -754,14 +754,14 @@ pub const SimdParser = struct {
 
                 if (scan_result.is_escape) {
                     // Found backslash - need to handle escape
-                    self.pos = abs_pos + 2; // skip backslash and escaped char
-                    self.col += 2;
-
+                    const escape = self.input[abs_pos + 1 ..];
+                    if (escape.len == 0) return error.UnterminatedString;
                     // Handle \u escape specially (4 more hex chars)
-                    if (abs_pos + 1 < self.input.len and self.input[abs_pos + 1] == 'u') {
-                        self.pos += 4;
-                        self.col += 4;
-                    }
+                    const len: u32 = if (escape[0] == 'u') 5 else 1;
+                    if (escape.len < len) return error.UnterminatedString;
+                    for (escape[1..len]) |c| if (!std.ascii.isHex(c)) return error.InvalidString;
+                    self.pos = abs_pos + 1 + len;
+                    self.col += 1 + len;
                 } else {
                     // Found closing quote
                     self.pos = abs_pos + 1;
@@ -1081,4 +1081,17 @@ test "getFeatures race-free under concurrent first use" {
         try std.testing.expectEqual(expected.has_simd, r.has_simd);
         try std.testing.expectEqual(expected.recommended_width, r.recommended_width);
     }
+}
+
+test "SONNY-8483: the end of an escape is not after the end of the input" {
+    for ([_][]const u8{ "\"\\", "\"\\u", "\"\\u12", "\"\\u\"", "\"\\u12\"3\"" }) |input| {
+        errdefer std.debug.print("input: {s}\n", .{input});
+        var parser = SimdParser.init(input, .{});
+        if (parser.scanString()) |_| return error.TestUnexpectedResult else |_| {}
+        try std.testing.expect(parser.pos <= input.len);
+        _ = parser.scanNumber();
+        _ = parser.validateUtf8();
+    }
+    var parser = SimdParser.init("\"\\u0041\\\"\" ", .{});
+    try std.testing.expectEqualStrings("\\u0041\\\"", try parser.scanString());
 }

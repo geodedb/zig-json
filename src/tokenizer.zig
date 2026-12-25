@@ -16,6 +16,7 @@
 const std = @import("std");
 const unicode = @import("unicode.zig");
 const json = @import("json.zig");
+const KeySet = @import("string_map.zig").KeySet;
 const number_mod = @import("number.zig");
 
 /// Token types returned by the tokenizer
@@ -87,6 +88,8 @@ pub const Tokenizer = struct {
     string_buffer: std.ArrayList(u8),
     /// Peeked token (if any)
     peeked: ?Token,
+    /// For the objects that `readValue` reads
+    keys: KeySet = .{},
 
     /// Initialize a new tokenizer
     pub fn init(allocator: std.mem.Allocator, input: []const u8, opts: TokenizerOptions) Tokenizer {
@@ -182,19 +185,22 @@ pub const Tokenizer = struct {
 
         switch (token.type) {
             .object_start, .array_start => {
-                // Track total nesting depth with a single iterative counter
-                // (no recursion) so deeply nested input cannot overflow the
-                // counter or the call stack. Enforce opts.max_depth.
-                var depth: usize = 1;
-                if (depth > self.opts.max_depth) return error.DepthLimit;
-                while (depth > 0) {
-                    const t = try self.next();
+                // Iterative (no recursion) so deeply nested input cannot
+                // overflow the call stack. Enforce opts.max_depth.
+                var open: std.ArrayList(TokenType) = .empty;
+                defer open.deinit(self.allocator);
+                var t = token;
+                while (true) : (t = try self.next()) {
                     switch (t.type) {
                         .object_start, .array_start => {
-                            depth += 1;
-                            if (depth > self.opts.max_depth) return error.DepthLimit;
+                            if (open.items.len >= self.opts.max_depth) return error.DepthLimit;
+                            try open.append(self.allocator, t.type);
                         },
-                        .object_end, .array_end => depth -= 1,
+                        .object_end, .array_end => {
+                            const start: TokenType = if (t.type == .object_end) .object_start else .array_start;
+                            if (open.pop() != start) return error.UnexpectedToken;
+                            if (open.items.len == 0) break;
+                        },
                         .eof => return error.UnexpectedEof,
                         else => {},
                     }
@@ -593,6 +599,7 @@ fn readArray(tokenizer: *Tokenizer, depth: usize) TokenizerError!json.Value {
         const next_token = try tokenizer.peek();
         if (next_token.type == .comma) {
             _ = try tokenizer.next(); // consume comma
+            if ((try tokenizer.peek()).type == .array_end) return error.UnexpectedToken;
         } else if (next_token.type != .array_end) {
             return error.UnexpectedToken;
         }
@@ -605,6 +612,8 @@ fn readArray(tokenizer: *Tokenizer, depth: usize) TokenizerError!json.Value {
 fn readObject(tokenizer: *Tokenizer, depth: usize) TokenizerError!json.Value {
     if (depth > tokenizer.opts.max_depth) return error.DepthLimit;
 
+    var keys: KeySet.Object = .{};
+    defer keys.deinit(tokenizer.allocator);
     var members: std.ArrayList(json.Member) = .empty;
     // Free both the container spine AND any members already parsed (key + value)
     // if we return early on a malformed input.
@@ -633,6 +642,14 @@ fn readObject(tokenizer: *Tokenizer, depth: usize) TokenizerError!json.Value {
         // with an iteration-scoped errdefer (which would double-free once the
         // member is owned by the function-level errdefer below).
         const key = tokenizer.allocator.dupe(u8, key_token.bytes) catch return error.OutOfMemory;
+        const is_new = keys.add(&tokenizer.keys, tokenizer.allocator, members.items, key) catch |err| {
+            tokenizer.allocator.free(key);
+            return err;
+        };
+        if (!is_new) {
+            tokenizer.allocator.free(key);
+            return error.UnexpectedToken;
+        }
 
         // Read colon
         const colon_token = tokenizer.next() catch |err| {
@@ -659,6 +676,7 @@ fn readObject(tokenizer: *Tokenizer, depth: usize) TokenizerError!json.Value {
         const next_token = try tokenizer.peek();
         if (next_token.type == .comma) {
             _ = try tokenizer.next(); // consume comma
+            if ((try tokenizer.peek()).type == .object_end) return error.UnexpectedToken;
         } else if (next_token.type != .object_end) {
             return error.UnexpectedToken;
         }
@@ -1243,6 +1261,8 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
         number_buffer: std.ArrayList(u8),
         /// Peeked token
         peeked: ?Token,
+        /// For the objects that `readValue` reads
+        keys: KeySet = .{},
         /// End of stream reached
         eof_reached: bool,
 
@@ -1346,19 +1366,22 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
 
             switch (token.type) {
                 .object_start, .array_start => {
-                    // Track total nesting depth with a single iterative counter
-                    // (no recursion) so deeply nested input cannot overflow the
-                    // counter or the call stack. Enforce opts.max_depth.
-                    var depth: usize = 1;
-                    if (depth > self.opts.max_depth) return error.DepthLimit;
-                    while (depth > 0) {
-                        const t = try self.next();
+                    // Iterative (no recursion) so deeply nested input cannot
+                    // overflow the call stack. Enforce opts.max_depth.
+                    var open: std.ArrayList(TokenType) = .empty;
+                    defer open.deinit(self.allocator);
+                    var t = token;
+                    while (true) : (t = try self.next()) {
                         switch (t.type) {
                             .object_start, .array_start => {
-                                depth += 1;
-                                if (depth > self.opts.max_depth) return error.DepthLimit;
+                                if (open.items.len >= self.opts.max_depth) return error.DepthLimit;
+                                try open.append(self.allocator, t.type);
                             },
-                            .object_end, .array_end => depth -= 1,
+                            .object_end, .array_end => {
+                                const start: TokenType = if (t.type == .object_end) .object_start else .array_start;
+                                if (open.pop() != start) return error.UnexpectedToken;
+                                if (open.items.len == 0) break;
+                            },
                             .eof => return error.UnexpectedEof,
                             else => {},
                         }
@@ -1673,6 +1696,7 @@ fn readArrayFromReader(tokenizer: anytype, depth: usize) ReaderTokenizerError!js
         const next_token = try tokenizer.peek();
         if (next_token.type == .comma) {
             _ = try tokenizer.next();
+            if ((try tokenizer.peek()).type == .array_end) return error.UnexpectedToken;
         } else if (next_token.type != .array_end) {
             return error.UnexpectedToken;
         }
@@ -1685,6 +1709,8 @@ fn readArrayFromReader(tokenizer: anytype, depth: usize) ReaderTokenizerError!js
 fn readObjectFromReader(tokenizer: anytype, depth: usize) ReaderTokenizerError!json.Value {
     if (depth > tokenizer.opts.max_depth) return error.DepthLimit;
 
+    var keys: KeySet.Object = .{};
+    defer keys.deinit(tokenizer.allocator);
     var members: std.ArrayList(json.Member) = .empty;
     // Free the spine AND any already-parsed members (key + value) on error.
     errdefer {
@@ -1709,6 +1735,14 @@ fn readObjectFromReader(tokenizer: anytype, depth: usize) ReaderTokenizerError!j
         // transfers to members.append (avoids double-free with the
         // function-level errdefer above).
         const key = tokenizer.allocator.dupe(u8, key_token.bytes) catch return error.OutOfMemory;
+        const is_new = keys.add(&tokenizer.keys, tokenizer.allocator, members.items, key) catch |err| {
+            tokenizer.allocator.free(key);
+            return err;
+        };
+        if (!is_new) {
+            tokenizer.allocator.free(key);
+            return error.UnexpectedToken;
+        }
 
         const colon_token = tokenizer.next() catch |err| {
             tokenizer.allocator.free(key);
@@ -1733,6 +1767,7 @@ fn readObjectFromReader(tokenizer: anytype, depth: usize) ReaderTokenizerError!j
         const next_token = try tokenizer.peek();
         if (next_token.type == .comma) {
             _ = try tokenizer.next();
+            if ((try tokenizer.peek()).type == .object_end) return error.UnexpectedToken;
         } else if (next_token.type != .object_end) {
             return error.UnexpectedToken;
         }
@@ -2192,6 +2227,56 @@ test "SONNY-8483: the reader tokenizer limits the length of numbers" {
             try std.testing.expectEqualStrings(text, (try tokenizer.next()).bytes);
         } else {
             try std.testing.expectError(error.InvalidNumber, tokenizer.next());
+        }
+    }
+}
+
+test "SONNY-8483: the tokenizers accept what the main parser accepts" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { []const u8, bool }{
+        .{ "[1,]", false },
+        .{ "{\"a\":1,}", false },
+        .{ "[[],[1,]]", false },
+        .{ "{\"a\":1,\"b\":2,\"a\":3}", false },
+        .{ "[1,2]", true },
+        .{ "{\"a\":1,\"b\":{\"a\":1}}", true },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("input: {s}\n", .{case[0]});
+        var tokenizer = Tokenizer.init(a, case[0], .{});
+        defer tokenizer.deinit();
+        var reader: std.Io.Reader = .fixed(case[0]);
+        var from_reader = try ReaderTokenizer(*std.Io.Reader).init(a, &reader, .{});
+        defer from_reader.deinit();
+        if (case[1]) {
+            freeValue(a, try readValue(&tokenizer));
+            freeValue(a, try readValueFromReader(&from_reader));
+        } else {
+            try std.testing.expectError(error.UnexpectedToken, readValue(&tokenizer));
+            try std.testing.expectError(error.UnexpectedToken, readValueFromReader(&from_reader));
+        }
+    }
+}
+
+test "SONNY-8483: skipValue matches brackets" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { []const u8, bool }{
+        .{ "[}", false },        .{ "{]", false },          .{ "[{]}", false },
+        .{ "[[1,{}],2]", true }, .{ "{\"a\":[{}]}", true },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("input: {s}\n", .{case[0]});
+        var tokenizer = Tokenizer.init(a, case[0], .{});
+        defer tokenizer.deinit();
+        var reader: std.Io.Reader = .fixed(case[0]);
+        var from_reader = try ReaderTokenizer(*std.Io.Reader).init(a, &reader, .{});
+        defer from_reader.deinit();
+        if (case[1]) {
+            try tokenizer.skipValue();
+            try from_reader.skipValue();
+        } else {
+            try std.testing.expectError(error.UnexpectedToken, tokenizer.skipValue());
+            try std.testing.expectError(error.UnexpectedToken, from_reader.skipValue());
         }
     }
 }

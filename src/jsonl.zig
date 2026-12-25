@@ -67,7 +67,8 @@ pub fn parseAll(
 
             // Parse the line
             var parse_err = ParseError.init();
-            const doc = parser.parse(alloc, line, options.parse_options, &parse_err) catch {
+            const doc = parser.parse(alloc, line, options.parse_options, &parse_err) catch |e| {
+                if (e == error.OutOfMemory) return error.OutOfMemory;
                 err_out.line_number = line_number;
                 err_out.parse_error = parse_err;
                 return error.ParseError;
@@ -83,7 +84,8 @@ pub fn parseAll(
         const line = input[start..];
         if (line.len > 0 and !(line.len == 1 and line[0] == '\r')) {
             var parse_err = ParseError.init();
-            const doc = parser.parse(alloc, line, options.parse_options, &parse_err) catch {
+            const doc = parser.parse(alloc, line, options.parse_options, &parse_err) catch |e| {
+                if (e == error.OutOfMemory) return error.OutOfMemory;
                 err_out.line_number = line_number;
                 err_out.parse_error = parse_err;
                 return error.ParseError;
@@ -147,7 +149,8 @@ pub const Iterator = struct {
 
             // Parse the line
             var parse_err = ParseError.init();
-            const doc = parser.parse(self.allocator, line, self.options.parse_options, &parse_err) catch {
+            const doc = parser.parse(self.allocator, line, self.options.parse_options, &parse_err) catch |e| {
+                if (e == error.OutOfMemory) return error.OutOfMemory;
                 err_out.line_number = current_line;
                 err_out.parse_error = parse_err;
                 return error.ParseError;
@@ -239,4 +242,20 @@ test "jsonl with CRLF" {
     defer doc.deinit();
 
     try std.testing.expectEqual(@as(usize, 2), doc.root.arr.len);
+}
+
+test "SONNY-8483: running out of memory is not a syntax error" {
+    const check = struct {
+        fn run(a: std.mem.Allocator, input: []const u8) !void {
+            var err: JsonlError = undefined;
+            var doc = try parseAll(a, input, .{}, &err);
+            doc.deinit();
+            var iter = Iterator.init(a, input, .{});
+            while (try iter.next(&err)) |doc_const| {
+                var line = doc_const;
+                line.deinit();
+            }
+        }
+    }.run;
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, check, .{"[1,\"a\\n\"]\n{\"a\":[1]}"});
 }

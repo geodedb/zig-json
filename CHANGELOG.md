@@ -64,6 +64,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   applies to every 256 bytes of a string (SONNY-8483).
 - Large objects are read in time linear in their members, whatever their names
   (SONNY-8483).
+- The tokenizers refuse trailing commas, repeated names and mismatched brackets,
+  and JSON5 a comment that does not end. `parseJsonl` and its iterator return
+  `OutOfMemory`. Integer keywords of a schema can exceed 64 bits; a `multipleOf`
+  with more digits than that fails with `ErrorCode.SchemaLimit` (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

@@ -2394,7 +2394,7 @@ const QuadWriter = struct {
             if (def.unsupported or def.reverse) return Error.NQuadsUnsupported;
             const iri = def.iri orelse return null;
             if (Keywords.isKeyword(iri) and !Keywords.isValidKeyword(iri)) return Error.NQuadsUnsupported;
-            return .{ .iri = iri, .def = def };
+            return .{ .iri = try self.checkLabel(iri), .def = def };
         }
         if (Keywords.isKeyword(name)) {
             return if (Keywords.isValidKeyword(name)) .{ .iri = name } else Error.NQuadsUnsupported;
@@ -2412,6 +2412,7 @@ const QuadWriter = struct {
             if (ctx.terms.get(name)) |def| {
                 const iri = def.iri orelse return Error.InvalidIri;
                 if (Keywords.isKeyword(iri)) return Error.NQuadsUnsupported;
+                _ = try self.checkLabel(iri);
                 return if (std.mem.startsWith(u8, iri, "_:") or hasScheme(iri)) iri else Error.InvalidIri;
             }
         }
@@ -2429,6 +2430,13 @@ const QuadWriter = struct {
         return try resolveIri(self.a, base, name) orelse Error.InvalidIri;
     }
 
+    /// Refuse a blank node label that a context has made and the document does
+    /// not contain: a new label could be the same.
+    fn checkLabel(self: QuadWriter, iri: []const u8) Error![]const u8 {
+        if (std.mem.startsWith(u8, iri, "_:") and !self.p.reserved_labels.contains(iri)) return Error.NQuadsUnsupported;
+        return iri;
+    }
+
     /// Expand `name` if it has a prefix or is an IRI or a blank node label.
     fn expandCompact(self: QuadWriter, name: []const u8, ctx: *const Context) WriteError!?[]const u8 {
         if (std.mem.startsWith(u8, name, "_:")) return name;
@@ -2436,7 +2444,7 @@ const QuadWriter = struct {
             if (ctx.terms.get(parts.prefix)) |def| {
                 if (def.prefix and def.iri != null) {
                     try self.p.spend(0, def.iri.?.len);
-                    return try std.mem.concat(self.a, u8, &.{ def.iri.?, parts.suffix });
+                    return try self.checkLabel(try std.mem.concat(self.a, u8, &.{ def.iri.?, parts.suffix }));
                 }
             }
         }
@@ -4382,4 +4390,13 @@ test "SONNY-8483: a frame accounts for the values it skips" {
         freeValue(a, framed);
         return error.TestUnexpectedResult;
     } else |err| try std.testing.expectEqual(Error.ProcessingLimitExceeded, err);
+}
+
+test "SONNY-8483: a label from a context does not name another node" {
+    try std.testing.expectError(Error.NQuadsUnsupported, expectNQuads(
+        \\{"@context":{"x":{"@id":"_:b","@prefix":true}},"http://p":[{"http://q":"new"},{"@id":"x:1","http://q":"named"}]}
+    , null));
+    try expectNQuads(
+        \\{"@context":{"T":"_:b0"},"@type":"T"}
+    , "_:b1 <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> _:b0 .\n");
 }
