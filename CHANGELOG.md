@@ -101,6 +101,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `IoError` after its reader has failed (SONNY-8483).
 - `max_operations` accounts for the prefixes that compaction tries
   (SONNY-8483).
+- Line and column numbers stop at the largest `u32` (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

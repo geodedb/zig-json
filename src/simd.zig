@@ -699,10 +699,10 @@ pub const SimdParser = struct {
         // Update line/col for skipped characters
         for (self.input[self.pos..][0..skip_count]) |c| {
             if (c == '\n') {
-                self.line += 1;
+                self.line +|= 1;
                 self.col = 1;
             } else {
-                self.col += 1;
+                self.col +|= 1;
             }
         }
         self.pos += skip_count;
@@ -732,7 +732,7 @@ pub const SimdParser = struct {
         }
 
         self.pos += 1; // skip opening quote
-        self.col += 1;
+        self.col +|= 1;
         const start = self.pos;
 
         while (self.pos < self.input.len) {
@@ -745,10 +745,10 @@ pub const SimdParser = struct {
                 // Update position tracking for skipped content
                 for (self.input[self.pos..abs_pos]) |c| {
                     if (c == '\n') {
-                        self.line += 1;
+                        self.line +|= 1;
                         self.col = 1;
                     } else {
-                        self.col += 1;
+                        self.col +|= 1;
                     }
                 }
 
@@ -761,11 +761,11 @@ pub const SimdParser = struct {
                     if (escape.len < len) return error.UnterminatedString;
                     for (escape[1..len]) |c| if (!std.ascii.isHex(c)) return error.InvalidString;
                     self.pos = abs_pos + 1 + len;
-                    self.col += 1 + len;
+                    self.col +|= 1 + len;
                 } else {
                     // Found closing quote
                     self.pos = abs_pos + 1;
-                    self.col += 1;
+                    self.col +|= 1;
                     return self.input[start..abs_pos];
                 }
             } else {
@@ -784,7 +784,7 @@ pub const SimdParser = struct {
         const end_offset = scanNumberSIMD(remaining);
 
         self.pos += end_offset;
-        self.col += @intCast(end_offset);
+        self.col +|= std.math.lossyCast(u32, end_offset);
 
         return self.input[start .. start + end_offset];
     }
@@ -1094,4 +1094,21 @@ test "SONNY-8483: the end of an escape is not after the end of the input" {
     }
     var parser = SimdParser.init("\"\\u0041\\\"\" ", .{});
     try std.testing.expectEqualStrings("\\u0041\\\"", try parser.scanString());
+}
+
+test "SONNY-8483: the SIMD parser counts lines and columns up to the largest number" {
+    const max = std.math.maxInt(u32);
+    var parser = SimdParser.init(" \n  \"a\nb\\n\\u0041\"", .{});
+    parser.line = max;
+    parser.col = max;
+    parser.skipWhitespace();
+    try std.testing.expectEqual(max, parser.line);
+    parser.col = max;
+    _ = try parser.scanString();
+    try std.testing.expectEqual(max, parser.line);
+
+    var number = SimdParser.init("12345", .{});
+    number.col = max;
+    try std.testing.expectEqualStrings("12345", number.scanNumber());
+    try std.testing.expectEqual(max, number.col);
 }

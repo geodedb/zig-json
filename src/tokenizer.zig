@@ -233,11 +233,11 @@ pub const Tokenizer = struct {
             switch (c) {
                 ' ', '\t', '\r' => {
                     self.pos += 1;
-                    self.col += 1;
+                    self.col +|= 1;
                 },
                 '\n' => {
                     self.pos += 1;
-                    self.line += 1;
+                    self.line +|= 1;
                     self.col = 1;
                 },
                 else => break,
@@ -248,10 +248,10 @@ pub const Tokenizer = struct {
     fn advance(self: *Tokenizer) void {
         if (self.pos < self.input.len) {
             if (self.input[self.pos] == '\n') {
-                self.line += 1;
+                self.line +|= 1;
                 self.col = 1;
             } else {
-                self.col += 1;
+                self.col +|= 1;
             }
             self.pos += 1;
         }
@@ -319,7 +319,7 @@ pub const Tokenizer = struct {
 
                 self.string_buffer.appendSlice(self.allocator, seq) catch return error.OutOfMemory;
                 self.pos += seq_len;
-                self.col += 1;
+                self.col +|= 1;
             } else {
                 self.string_buffer.append(self.allocator, c) catch return error.OutOfMemory;
                 self.advance();
@@ -337,7 +337,7 @@ pub const Tokenizer = struct {
         const hex = self.input[self.pos..][0..4];
         const cp1 = unicode.parseHex4(hex) orelse return error.InvalidEscape;
         self.pos += 4;
-        self.col += 4;
+        self.col +|= 4;
 
         // Check for surrogate pair
         if (cp1 >= 0xD800 and cp1 <= 0xDBFF) {
@@ -347,12 +347,12 @@ pub const Tokenizer = struct {
                 return error.InvalidSurrogate;
             }
             self.pos += 2;
-            self.col += 2;
+            self.col +|= 2;
 
             const hex2 = self.input[self.pos..][0..4];
             const cp2 = unicode.parseHex4(hex2) orelse return error.InvalidEscape;
             self.pos += 4;
-            self.col += 4;
+            self.col +|= 4;
 
             if (cp2 < 0xDC00 or cp2 > 0xDFFF) {
                 return error.InvalidSurrogate;
@@ -384,7 +384,7 @@ pub const Tokenizer = struct {
             return error.UnexpectedToken;
         }
         self.pos += 4;
-        self.col += 4;
+        self.col +|= 4;
         return Token{
             .type = .true_literal,
             .bytes = "true",
@@ -400,7 +400,7 @@ pub const Tokenizer = struct {
             return error.UnexpectedToken;
         }
         self.pos += 5;
-        self.col += 5;
+        self.col +|= 5;
         return Token{
             .type = .false_literal,
             .bytes = "false",
@@ -416,7 +416,7 @@ pub const Tokenizer = struct {
             return error.UnexpectedToken;
         }
         self.pos += 4;
-        self.col += 4;
+        self.col +|= 4;
         return Token{
             .type = .null_literal,
             .bytes = "null",
@@ -1431,10 +1431,10 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
             if (self.buf_pos < self.buf_len) {
                 const c = self.read_buffer[self.buf_pos];
                 if (c == '\n') {
-                    self.line += 1;
+                    self.line +|= 1;
                     self.col = 1;
                 } else {
-                    self.col += 1;
+                    self.col +|= 1;
                 }
                 self.buf_pos += 1;
                 self.total_read += 1;
@@ -2341,5 +2341,26 @@ test "SONNY-8483: the reader tokenizer uses what has arrived" {
         defer freeValue(a, string);
         try std.testing.expectEqualStrings("a", string.str);
         try std.testing.expectError(error.IoError, tokenizer.next());
+    }
+}
+
+test "SONNY-8483: line and column numbers stop at the largest one" {
+    const max = std.math.maxInt(u32);
+    const a = std.testing.allocator;
+    for ([_][]const u8{ " \n 1", "\"a\n\"", "\"\\n\"", "\"\\u0041\"", "\n\n12" }) |input| {
+        var tokenizer = Tokenizer.init(a, input, .{});
+        defer tokenizer.deinit();
+        tokenizer.line = max;
+        tokenizer.col = max;
+        _ = tokenizer.next() catch {};
+        try std.testing.expectEqual(max, tokenizer.line);
+
+        var reader: std.Io.Reader = .fixed(input);
+        var from_reader = try ReaderTokenizer(*std.Io.Reader).init(a, &reader, .{});
+        defer from_reader.deinit();
+        from_reader.line = max;
+        from_reader.col = max;
+        _ = from_reader.next() catch {};
+        try std.testing.expectEqual(max, from_reader.line);
     }
 }
