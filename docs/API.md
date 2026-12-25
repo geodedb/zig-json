@@ -491,7 +491,8 @@ defer schema_doc.deinit();
 var compiled = try json.compileSchema(allocator, &schema_doc, .{}, null, &err);
 defer compiled.deinit();
 
-const report = try json.validate(allocator, &compiled, instance, .{});
+var report = try json.validate(allocator, &compiled, instance, .{});
+defer report.deinit(allocator);
 if (!report.ok) {
     for (report.errors) |e| {
         std.debug.print("Error at {s}: {s}\n", .{e.instance_ptr, e.message});
@@ -1067,11 +1068,16 @@ pub const SchemaOptions = struct {
     max_ref_depth: u16 = 64,
     max_errors: u16 = 8,
     format_assertion: bool = true,
-    regex_max_steps: u32 = 1_000_000,
+    regex_max_steps: u32 = 1_000_000, // for every 256 bytes of a string
     max_validation_steps: u64 = 100_000_000,
     custom_formats: ?[]const FormatValidator = null,
 };
 ```
+
+`validate` reports a limit as an error, because there is no verdict then:
+`DepthLimit` for `max_ref_depth`, `RegexLimit` for `regex_max_steps`, and
+`ValidationLimit` for `max_validation_steps`. Raise `max_ref_depth` for schemas
+of long linked lists.
 
 ### `AsyncParseOptions`
 
