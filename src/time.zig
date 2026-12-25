@@ -39,12 +39,12 @@ pub const Timestamp = struct {
 
     /// Get Unix seconds
     pub fn toUnix(self: Timestamp) i64 {
-        return @intCast(@divFloor(self.nanos, std.time.ns_per_s));
+        return std.math.lossyCast(i64, @divFloor(self.nanos, std.time.ns_per_s));
     }
 
     /// Get Unix milliseconds
     pub fn toUnixMs(self: Timestamp) i64 {
-        return @intCast(@divFloor(self.nanos, std.time.ns_per_ms));
+        return std.math.lossyCast(i64, @divFloor(self.nanos, std.time.ns_per_ms));
     }
 
     /// The first and the last second that RFC 3339 can express.
@@ -247,16 +247,19 @@ pub const Duration = struct {
 
     /// Get total seconds
     pub fn toSeconds(self: Duration) i64 {
-        return @intCast(@divFloor(self.nanos, std.time.ns_per_s));
+        return std.math.lossyCast(i64, @divFloor(self.nanos, std.time.ns_per_s));
     }
 
     /// Get total milliseconds
     pub fn toMs(self: Duration) i64 {
-        return @intCast(@divFloor(self.nanos, std.time.ns_per_ms));
+        return std.math.lossyCast(i64, @divFloor(self.nanos, std.time.ns_per_ms));
     }
 
-    /// Parse from ISO 8601 duration string (e.g., "P1DT2H30M15S")
-    pub fn fromIso8601(s: []const u8) !Duration {
+    /// Parse from ISO 8601 duration string (e.g., "P1DT2H30M15S").
+    /// A minus sign before it negates the duration, like in `toIso8601`.
+    pub fn fromIso8601(text: []const u8) !Duration {
+        const negative = std.mem.startsWith(u8, text, "-");
+        const s = if (negative) text[1..] else text;
         if (s.len == 0 or s[0] != 'P') return error.InvalidFormat;
 
         var total_nanos: i128 = 0;
@@ -323,21 +326,17 @@ pub const Duration = struct {
                 return error.InvalidFormat;
         }
 
-        return .{ .nanos = total_nanos };
+        return .{ .nanos = if (negative) -total_nanos else total_nanos };
     }
 
     /// Format as ISO 8601 duration string
     pub fn toIso8601(self: Duration, allocator: std.mem.Allocator) ![]u8 {
-        const abs_nanos = if (self.nanos < 0) -self.nanos else self.nanos;
+        const abs_nanos: u128 = @abs(self.nanos);
         const neg = self.nanos < 0;
 
-        // Use u128 for the seconds count: abs_nanos is an i128, so a large but
-        // in-range duration (e.g. parsed from untrusted ISO-8601) can exceed
-        // u64 after dividing by ns_per_s. Narrowing to u64 here would panic on
-        // @intCast (reachable from untrusted input). u128 always holds the
-        // quotient, and the components are formatted with {d} regardless.
-        const total_secs: u128 = @intCast(@divFloor(abs_nanos, std.time.ns_per_s));
-        const rem_nanos: u32 = @intCast(@mod(abs_nanos, std.time.ns_per_s));
+        // A large duration can exceed u64 after dividing by ns_per_s.
+        const total_secs: u128 = abs_nanos / std.time.ns_per_s;
+        const rem_nanos: u32 = @intCast(abs_nanos % std.time.ns_per_s);
 
         const days = total_secs / 86400;
         const hours = (total_secs % 86400) / 3600;
@@ -1338,4 +1337,30 @@ test "fractions of a second keep their place" {
     const micros = try formatTimestamp(Timestamp.fromUnixNs(-250_000_000), "%S.%f", allocator);
     defer allocator.free(micros);
     try std.testing.expectEqualStrings("59.750000", micros);
+}
+
+test "seconds and milliseconds saturate" {
+    const max = std.math.maxInt(i64);
+    const min = std.math.minInt(i64);
+    const long = try Duration.fromIso8601("P999999999999Y");
+    try std.testing.expectEqual(max, long.toSeconds());
+    try std.testing.expectEqual(max, long.toMs());
+    for ([_]i128{ std.math.minInt(i128), std.math.maxInt(i128) }, [_]i64{ min, max }) |nanos, limit| {
+        try std.testing.expectEqual(limit, Timestamp.fromUnixNs(nanos).toUnix());
+        try std.testing.expectEqual(limit, Timestamp.fromUnixNs(nanos).toUnixMs());
+        try std.testing.expectEqual(limit, Duration.fromNanos(nanos).toSeconds());
+        try std.testing.expectEqual(limit, Duration.fromNanos(nanos).toMs());
+    }
+    try std.testing.expectEqual(@as(i64, -1), Duration.fromNanos(-1).toSeconds());
+}
+
+test "durations of any size can be written and read" {
+    const allocator = std.testing.allocator;
+    for ([_]i128{ std.math.minInt(i128), std.math.minInt(i128) + 1, -1_500_000_000, 0, 90_000_000_000 }) |nanos| {
+        const text = try Duration.fromNanos(nanos).toIso8601(allocator);
+        defer allocator.free(text);
+        try std.testing.expectEqual(nanos < 0, text[0] == '-');
+        if (nanos < -1_000_000_000_000) continue;
+        try std.testing.expectEqual(nanos, (try Duration.fromIso8601(text)).nanos);
+    }
 }

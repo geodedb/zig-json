@@ -85,6 +85,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `TrailingData` if data follows the item. Equal names in a map fail with
   `DuplicateKey` unless the new option `unique_keys` is false. `writeBreak`
   writes a break code, and diagnostic notation escapes names (SONNY-8483).
+- `toUnix`, `toUnixMs`, `toSeconds` and `toMs` return the nearest `i64`, and
+  `Duration.fromIso8601` reads negative durations (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
