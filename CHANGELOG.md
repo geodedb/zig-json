@@ -117,6 +117,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `custom_formats`; `SchemaOptions.ignore_unknown_formats` accepts them. The new
   `error.UnknownFormat` of `validate` is for a schema compiled with other options
   (SONNY-8483).
+- A compiled schema no longer refers to the document it was compiled from
+  (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

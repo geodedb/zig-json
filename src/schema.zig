@@ -236,12 +236,39 @@ fn schemaLimit(err: *ParseError) error{JsonParse} {
     return error.JsonParse;
 }
 
+/// A copy of `v`, whose size `spendValue` has accepted. The caller of `compile`
+/// can free the document.
+fn copyValue(a: std.mem.Allocator, v: Value, limits: *CompileLimits, err: *ParseError) CompileError!Value {
+    try limits.spend(@sizeOf(Member) / 4, err);
+    switch (v) {
+        .null, .bool => return v,
+        .num => |n| {
+            const digits = try a.dupe(u8, n.digits);
+            // Nothing reads the original text.
+            return .{ .num = .{ .lexeme = digits, .sign = n.sign, .digits = digits, .exp10 = n.exp10 } };
+        },
+        .str => |str| return .{ .str = try a.dupe(u8, str) },
+        .arr => |items| {
+            const copy = try a.alloc(Value, items.len);
+            for (copy, items) |*to, item| to.* = try copyValue(a, item, limits, err);
+            return .{ .arr = copy };
+        },
+        .obj => |obj| {
+            const copy = try a.alloc(Member, obj.len);
+            for (copy, obj) |*to, m| to.* = .{ .k = try a.dupe(u8, m.k), .v = try copyValue(a, m.v, limits, err) };
+            return .{ .obj = copy };
+        },
+    }
+}
+
 /// Return only `error.OutOfMemory` to the caller. Every other error leaves a
 /// `$ref` unresolved, which `checkRef` reports.
 fn propagateOom(e: anyerror) error{OutOfMemory}!void {
     if (e == error.OutOfMemory) return error.OutOfMemory;
 }
 
+/// The result does not refer to `doc`.
+///
 /// A reference that resolves to no schema fails with `error.JsonParse` and
 /// `ErrorCode.RefUnresolved` in `err`, whether or not validation would reach it.
 /// That includes a remote schema the resolver cannot supply and a pointer to a
@@ -253,7 +280,7 @@ pub fn compile(a: std.mem.Allocator, doc: *const Document, opts: SchemaOptions, 
 
     var limits: CompileLimits = .{ .scratch = a, .bytes = opts.max_schema_bytes, .work = opts.max_schema_work, .external = opts.max_external_schemas, .opts = opts };
     try limits.spendValue(doc.root, 0, err);
-    const root = try compileNode(alloc, doc.root, "", &limits, err, 0);
+    const root = try compileNode(alloc, try copyValue(alloc, doc.root, &limits, err), "", &limits, err, 0);
 
     var anchors = string_map.Map(*SchemaNode).init(alloc);
     var dynamic_anchors = string_map.Map(*SchemaNode).init(alloc);
@@ -3484,4 +3511,39 @@ test "SONNY-8483: formats are checked, and unknown ones are refused" {
     var report = try validate(a, &compiled, .{ .str = "a" }, .{ .custom_formats = &custom });
     defer report.deinit(a);
     try std.testing.expect(!report.ok);
+}
+
+test "SONNY-8483: a compiled schema does not need its document" {
+    const a = std.testing.allocator;
+    const number = "1" ** 100;
+    for ([_][]const u8{
+        "{\"const\":" ++ number ++ "}",                                                    "{\"enum\":[null," ++ number ++ "]}",
+        "{\"minimum\":" ++ number ++ "}",                                                  "{\"maximum\":" ++ number ++ "}",
+        "{\"exclusiveMinimum\":1,\"minimum\":" ++ number ++ "}",                           "{\"const\":" ++ number ++ ",\"multipleOf\":1111111111}",
+        "{\"exclusiveMaximum\":" ++ number ++ "1}",                                        "{\"exclusiveMinimum\":-" ++ number ++ ",\"required\":[\"a\"]}",
+        "{\"const\":" ++ number ++ ",\"$defs\":{\"a\":{\"const\":{\"a\":[\"b\",true]}}}}",
+    }) |schema_json| {
+        errdefer std.debug.print("schema: {s}\n", .{schema_json});
+        var err = json.ParseError.init();
+        var compiled = blk: {
+            const text = try a.dupe(u8, schema_json);
+            defer a.free(text);
+            // Freed memory is overwritten.
+            defer @memset(text, 'x');
+            var buffer: [16 * 1024]u8 = undefined;
+            defer @memset(&buffer, 'x');
+            var fba = std.heap.FixedBufferAllocator.init(&buffer);
+            const doc = try json.parse(fba.allocator(), text, .{}, &err);
+            break :blk try compile(a, &doc, .{}, null, &err);
+        };
+        defer compiled.deinit();
+        var inst = try json.parse(a, number, .{}, &err);
+        defer inst.deinit();
+        const report = try validate(a, &compiled, inst.root, .{});
+        defer {
+            for (report.errors) |e| freeError(a, e);
+            a.free(report.errors);
+        }
+        try std.testing.expect(report.ok);
+    }
 }
