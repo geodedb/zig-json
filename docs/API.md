@@ -1139,6 +1139,7 @@ pub const UnmarshalErrorInfo = struct {
     message: []const u8,
 
     pub fn format(self: UnmarshalErrorInfo, allocator: std.mem.Allocator) ![]u8;
+    pub fn deinit(self: UnmarshalErrorInfo, allocator: std.mem.Allocator) void;
 };
 ```
 
