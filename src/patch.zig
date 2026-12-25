@@ -442,14 +442,19 @@ fn freeOperation(allocator: std.mem.Allocator, op: Operation) void {
     if (op.value) |val| freeValue(allocator, val);
 }
 
+/// Append an operation with a copy of `value`. `path` belongs to the
+/// operations, also after an error.
+fn appendOperation(allocator: std.mem.Allocator, ops: *std.ArrayList(Operation), op: OpType, path: []const u8, value: ?Value) PatchError!void {
+    errdefer allocator.free(path);
+    try ops.ensureUnusedCapacity(allocator, 1);
+    const copy = if (value) |v| try value_mod.clone(allocator, v) else null;
+    ops.appendAssumeCapacity(.{ .op = op, .path = path, .value = copy });
+}
+
 fn diffValues(allocator: std.mem.Allocator, ops: *std.ArrayList(Operation), path: []const u8, from: Value, to: Value) PatchError!void {
     // If types differ or both are primitives, check for difference
     if (@intFromEnum(from) != @intFromEnum(to)) {
-        try ops.append(allocator, .{
-            .op = .replace,
-            .path = try allocator.dupe(u8, path),
-            .value = try value_mod.clone(allocator, to),
-        });
+        try appendOperation(allocator, ops, .replace, try allocator.dupe(u8, path), to);
         return;
     }
 
@@ -459,29 +464,17 @@ fn diffValues(allocator: std.mem.Allocator, ops: *std.ArrayList(Operation), path
         },
         .bool => |b| {
             if (b != to.bool) {
-                try ops.append(allocator, .{
-                    .op = .replace,
-                    .path = try allocator.dupe(u8, path),
-                    .value = .{ .bool = to.bool },
-                });
+                try appendOperation(allocator, ops, .replace, try allocator.dupe(u8, path), to);
             }
         },
         .num => {
-            if (!valuesEqual(from, to)) {
-                try ops.append(allocator, .{
-                    .op = .replace,
-                    .path = try allocator.dupe(u8, path),
-                    .value = try value_mod.clone(allocator, to),
-                });
+            if (number_mod.compare(from.num, to.num) != 0) {
+                try appendOperation(allocator, ops, .replace, try allocator.dupe(u8, path), to);
             }
         },
         .str => |s| {
             if (!std.mem.eql(u8, s, to.str)) {
-                try ops.append(allocator, .{
-                    .op = .replace,
-                    .path = try allocator.dupe(u8, path),
-                    .value = .{ .str = try allocator.dupe(u8, to.str) },
-                });
+                try appendOperation(allocator, ops, .replace, try allocator.dupe(u8, path), to);
             }
         },
         .arr => |from_arr| {
@@ -510,11 +503,7 @@ fn diffArrays(allocator: std.mem.Allocator, ops: *std.ArrayList(Operation), path
     if (to.len > from.len) {
         for (from.len..to.len) |i| {
             const elem_path = try buildArrayPath(allocator, path, i);
-            try ops.append(allocator, .{
-                .op = .add,
-                .path = elem_path,
-                .value = try value_mod.clone(allocator, to[i]),
-            });
+            try appendOperation(allocator, ops, .add, elem_path, to[i]);
         }
     }
 
@@ -524,48 +513,37 @@ fn diffArrays(allocator: std.mem.Allocator, ops: *std.ArrayList(Operation), path
         while (i > to.len) {
             i -= 1;
             const elem_path = try buildArrayPath(allocator, path, i);
-            try ops.append(allocator, .{
-                .op = .remove,
-                .path = elem_path,
-            });
+            try appendOperation(allocator, ops, .remove, elem_path, null);
         }
     }
 }
 
 fn diffObjects(allocator: std.mem.Allocator, ops: *std.ArrayList(Operation), path: []const u8, from: []Member, to: []Member) PatchError!void {
-    // Track which keys in 'to' we've processed
-    var processed = std.StringHashMap(bool).init(allocator);
-    defer processed.deinit();
+    const from_index = try value_mod.KeyIndex.init(allocator, from);
+    defer from_index.deinit(allocator);
+    const to_index = try value_mod.KeyIndex.init(allocator, to);
+    defer to_index.deinit(allocator);
 
     // Process keys in 'from'
     for (from) |fm| {
-        const to_val = findMember(to, fm.k);
-        if (to_val) |tv| {
+        if (to_index.findLast(fm.k)) |i| {
             // Key exists in both - diff the values
             const member_path = try buildObjectPath(allocator, path, fm.k);
             defer allocator.free(member_path);
-            try diffValues(allocator, ops, member_path, fm.v, tv.v);
-            processed.put(fm.k, true) catch return error.OutOfMemory;
+            try diffValues(allocator, ops, member_path, fm.v, to[i].v);
         } else {
             // Key removed
             const member_path = try buildObjectPath(allocator, path, fm.k);
-            try ops.append(allocator, .{
-                .op = .remove,
-                .path = member_path,
-            });
+            try appendOperation(allocator, ops, .remove, member_path, null);
         }
     }
 
     // Process keys in 'to' that weren't in 'from'
     for (to) |tm| {
-        if (processed.get(tm.k) == null and findMember(from, tm.k) == null) {
+        if (from_index.findLast(tm.k) == null) {
             // New key
             const member_path = try buildObjectPath(allocator, path, tm.k);
-            try ops.append(allocator, .{
-                .op = .add,
-                .path = member_path,
-                .value = try value_mod.clone(allocator, tm.v),
-            });
+            try appendOperation(allocator, ops, .add, member_path, tm.v);
         }
     }
 }
@@ -604,44 +582,6 @@ fn buildObjectPath(allocator: std.mem.Allocator, base: []const u8, key: []const 
     }
 }
 
-fn valuesEqual(a: Value, b: Value) bool {
-    if (@intFromEnum(a) != @intFromEnum(b)) return false;
-
-    switch (a) {
-        .null => return true,
-        .bool => |av| return av == b.bool,
-        .num => |an| {
-            // Compare number values properly
-            const bn = b.num;
-            if (an.sign != bn.sign) return false;
-            // Simple lexeme comparison for now
-            return std.mem.eql(u8, an.lexeme, bn.lexeme);
-        },
-        .str => |as| return std.mem.eql(u8, as, b.str),
-        .arr => |aa| {
-            const ba = b.arr;
-            if (aa.len != ba.len) return false;
-            for (aa, ba) |ai, bi| {
-                if (!valuesEqual(ai, bi)) return false;
-            }
-            return true;
-        },
-        .obj => |ao| {
-            const bo = b.obj;
-            if (ao.len != bo.len) return false;
-            for (ao) |am| {
-                const found = findMember(bo, am.k);
-                if (found) |f| {
-                    if (!valuesEqual(am.v, f.v)) return false;
-                } else {
-                    return false;
-                }
-            }
-            return true;
-        },
-    }
-}
-
 /// Serialize patch operations to a JSON Value for output
 pub fn patchToValue(allocator: std.mem.Allocator, ops: []const Operation) PatchError!Value {
     var arr: std.ArrayList(Value) = .empty;
@@ -651,46 +591,22 @@ pub fn patchToValue(allocator: std.mem.Allocator, ops: []const Operation) PatchE
     }
 
     for (ops) |op| {
-        var members: std.ArrayList(Member) = .empty;
-        errdefer members.deinit(allocator);
-
-        // op field
-        const op_str = switch (op.op) {
-            .add => "add",
-            .remove => "remove",
-            .replace => "replace",
-            .move => "move",
-            .copy => "copy",
-            .@"test" => "test",
-        };
-        try members.append(allocator, .{
-            .k = try allocator.dupe(u8, "op"),
-            .v = .{ .str = try allocator.dupe(u8, op_str) },
-        });
-
-        // path field
-        try members.append(allocator, .{
-            .k = try allocator.dupe(u8, "path"),
-            .v = .{ .str = try allocator.dupe(u8, op.path) },
-        });
-
+        try arr.ensureUnusedCapacity(allocator, 1);
+        var members: [4]Member = undefined;
+        members[0] = .{ .k = "op", .v = .{ .str = @tagName(op.op) } };
+        members[1] = .{ .k = "path", .v = .{ .str = op.path } };
+        var len: usize = 2;
         // value field (for add, replace, test)
         if (op.value) |val| {
-            try members.append(allocator, .{
-                .k = try allocator.dupe(u8, "value"),
-                .v = try value_mod.clone(allocator, val),
-            });
+            members[len] = .{ .k = "value", .v = val };
+            len += 1;
         }
-
         // from field (for move, copy)
         if (op.from) |from| {
-            try members.append(allocator, .{
-                .k = try allocator.dupe(u8, "from"),
-                .v = .{ .str = try allocator.dupe(u8, from) },
-            });
+            members[len] = .{ .k = "from", .v = .{ .str = from } };
+            len += 1;
         }
-
-        try arr.append(allocator, .{ .obj = try members.toOwnedSlice(allocator) });
+        arr.appendAssumeCapacity(try value_mod.clone(allocator, .{ .obj = members[0..len] }));
     }
 
     return .{ .arr = try arr.toOwnedSlice(allocator) };
@@ -740,14 +656,6 @@ fn appendMerged(allocator: std.mem.Allocator, members: *std.ArrayList(Member), k
     const k = try allocator.dupe(u8, key);
     errdefer allocator.free(k);
     members.appendAssumeCapacity(.{ .k = k, .v = try mergePatch(allocator, target, patch) });
-}
-
-/// Find a member by key
-fn findMember(obj: []const Member, key: []const u8) ?*const Member {
-    for (obj) |*m| {
-        if (std.mem.eql(u8, m.k, key)) return m;
-    }
-    return null;
 }
 
 // ============================================================================
@@ -1472,4 +1380,30 @@ test "merging many members takes linear memory" {
     defer freeValue(counting.allocator(), merged);
     try std.testing.expectEqual(members.len, merged.obj.len);
     try std.testing.expect(counting.allocated_bytes < 1 << 20);
+}
+
+fn diffUnderTest(allocator: std.mem.Allocator, from: Value, to: Value) !void {
+    const ops = try diff(allocator, from, to);
+    defer freeDiffOperations(allocator, ops);
+    const value = try patchToValue(allocator, ops);
+    defer freeValue(allocator, value);
+    allocator.free(try parsePatch(allocator, value));
+}
+
+test "comparing frees everything when memory runs out" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const from = try parseTestValue(&arena, "{\"a\":[1,2,\"x\"],\"b\":true,\"c\":\"y\",\"d\":[1,2],\"e\":1}");
+    const to = try parseTestValue(&arena, "{\"a\":[1,3],\"b\":false,\"c\":\"z\",\"d\":[1,2,[5]],\"f/~\":{\"g\":[]}}");
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, diffUnderTest, .{ from, to });
+}
+
+test "numbers with the same value do not differ" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const from = try parseTestValue(&arena, "[1.0,100,-0.5]");
+    const ops = try diff(arena.allocator(), from, try parseTestValue(&arena, "[1,1e2,-5e-1]"));
+    try std.testing.expectEqual(@as(usize, 0), ops.len);
+    const other = try diff(arena.allocator(), from, try parseTestValue(&arena, "[1,1e2,5e-1]"));
+    try std.testing.expectEqual(@as(usize, 1), other.len);
 }
