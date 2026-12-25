@@ -1006,19 +1006,35 @@ fn getFieldConfig(comptime T: type, comptime field_name: []const u8) FieldConfig
     return .{};
 }
 
+/// The integer a number stands for, whatever its notation (1.0, 1e2)
 fn numberToInt(comptime T: type, num: Number) !T {
-    // Check if number is an integer
-    if (!num.isInteger()) {
-        return error.InvalidFormat;
+    // Wide enough for a value in the range of T with one more digit
+    const Wide = std.meta.Int(.signed, @bitSizeOf(T) + 8);
+    // The parser does not normalize the number +1 of JSON5.
+    if (num.digits.len == 0) return std.fmt.parseInt(T, num.lexeme, 10) catch error.InvalidFormat;
+    var result: Wide = 0;
+    for (num.digits) |c| {
+        if (!std.ascii.isDigit(c)) return error.InvalidFormat;
+        result = try appendDigit(T, Wide, result, @intCast(c - '0'));
     }
+    if (result == 0) return 0;
+    if (num.exp10 < 0) return error.InvalidFormat;
+    for (0..@intCast(num.exp10)) |_| result = try appendDigit(T, Wide, result, 0);
+    return std.math.cast(T, if (num.sign < 0) -result else result) orelse error.IntegerOverflow;
+}
 
-    // Parse from lexeme
-    const result = std.fmt.parseInt(T, num.lexeme, 10) catch return error.IntegerOverflow;
-    return result;
+/// Fails once the magnitude exceeds that of every T, which is before Wide
+/// overflows, and which ends the loops above early.
+fn appendDigit(comptime T: type, comptime Wide: type, value: Wide, digit: u4) !Wide {
+    const result = value * 10 + digit;
+    return if (result > @as(Wide, 1) << @bitSizeOf(T)) error.IntegerOverflow else result;
 }
 
 fn numberToFloat(comptime T: type, num: Number) !T {
-    return std.fmt.parseFloat(T, num.lexeme) catch return error.InvalidFormat;
+    const result = std.fmt.parseFloat(T, num.lexeme) catch return error.InvalidFormat;
+    // The infinity of JSON5 has no digits.
+    if (std.math.isInf(result) and num.digits.len > 0 and std.ascii.isDigit(num.digits[0])) return error.InvalidFormat;
+    return result;
 }
 
 /// Parse NaN/Infinity string to float
@@ -2481,4 +2497,27 @@ test "errors free their texts" {
     const result = unmarshalWithInfo(enum { a }, std.testing.allocator, "\"b\"");
     defer result.err.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("b", result.err.found.?);
+}
+
+test "integers in any notation" {
+    const allocator = std.testing.allocator;
+    const good = .{
+        .{ u8, "1.0", 1 },                                      .{ u8, "2.55e2", 255 },                                                      .{ u8, "0e999999999", 0 }, .{ u8, "-0", 0 },
+        .{ i8, "-128", -128 },                                  .{ i8, "-1.28e2", -128 },                                                    .{ u3, "7", 7 },           .{ i64, "-9223372036854775808", std.math.minInt(i64) },
+        .{ u64, "18446744073709551615", std.math.maxInt(u64) }, .{ u128, "340282366920938463463374607431768211455", std.math.maxInt(u128) },
+    };
+    inline for (good) |case| try std.testing.expectEqual(@as(case[0], case[2]), try unmarshal(case[0], allocator, case[1]));
+    const bad = .{
+        .{ u8, "256" }, .{ u8, "2.56e2" }, .{ u8, "-1" },          .{ i8, "128" },                   .{ i8, "-129" }, .{ u3, "8" },
+        .{ u8, "1.5" }, .{ u8, "1e-1" },   .{ u8, "1e999999999" }, .{ u64, "18446744073709551616" },
+    };
+    inline for (bad) |case| try std.testing.expectError(error.IntegerOverflow, unmarshal(case[0], allocator, case[1]));
+}
+
+test "numbers that are too large for a float" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.InvalidFormat, unmarshal(f64, allocator, "1e999"));
+    try std.testing.expectError(error.InvalidFormat, unmarshal(f64, allocator, "-1e999"));
+    try std.testing.expectError(error.InvalidFormat, unmarshal(f32, allocator, "1e39"));
+    try std.testing.expectEqual(std.math.floatMax(f64), try unmarshal(f64, allocator, "1.7976931348623157e308"));
 }

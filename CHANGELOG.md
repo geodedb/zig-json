@@ -105,6 +105,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   struct that is missing fails with `MissingField`. `unmarshalWithInfo` fills
   fields with the option `unknown`, and `free` frees them. If several members
   match a field, the last one counts (SONNY-8483).
+- `unmarshal` reads integers in any notation, such as `1.0`, and fails for
+  numbers that are too large for the float type (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
