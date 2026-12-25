@@ -119,6 +119,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (SONNY-8483).
 - A compiled schema no longer refers to the document it was compiled from
   (SONNY-8483).
+- Objects with repeated names are equal only if both have the same values for
+  each name, in the same order (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
