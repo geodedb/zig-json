@@ -78,6 +78,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `compileSchema` fails with `ErrorCode.SchemaInvalid` for keywords whose value
   has the wrong type, for counts that are negative or no integers, and for a
   `multipleOf` that is not above zero (SONNY-8483).
+- `ldExpand` and the functions based on it drop members whose names are neither
+  terms nor IRIs. A JSON-LD context with a value of the wrong type fails with
+  `ExpansionUnsupported` (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
