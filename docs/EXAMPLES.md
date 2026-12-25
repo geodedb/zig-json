@@ -722,12 +722,15 @@ var err = json.ParseError.init();
 var doc = try json.parse(allocator, input, .{}, &err);
 defer doc.deinit();
 
-const expanded = try json.ldExpand(allocator, doc.root, .{});
-defer json.ldFree(allocator, expanded);
+// The arena frees the result. Its numbers belong to `doc`.
+var arena = std.heap.ArenaAllocator.init(allocator);
+defer arena.deinit();
+
+const expanded = try json.ldExpand(arena.allocator(), doc.root, .{});
 
 const output = try json.stringify(allocator, expanded);
 defer allocator.free(output);
-// [{"@type":["http://schema.org/Person"],"http://schema.org/name":[{"@value":"Alice"}]}]
+// {"@type":"Person","http://schema.org/name":"Alice"}
 ```
 
 ### Compact with Context
@@ -743,26 +746,33 @@ const context =
 var ctx_doc = try json.parse(allocator, context, .{}, &err);
 defer ctx_doc.deinit();
 
-const compacted = try json.ldCompact(allocator, expanded, ctx_doc.root, .{});
-defer json.ldFree(allocator, compacted);
+const compacted = try json.ldCompact(arena.allocator(), expanded, ctx_doc.root, .{});
 ```
 
 ### Remote Context Loading
 
 ```zig
-var loader = json.jsonld_mod.RemoteContextLoader.init(allocator);
-defer loader.deinit();
+// `document_loader` is a plain function, so the loader is a global.
+const contexts = struct {
+    var loader: json.jsonld_mod.RemoteContextLoader = undefined;
 
-// Preload common contexts
-try loader.preloadContext("https://schema.org/", schema_org_context);
-try loader.preloadContext("https://w3id.org/security/v1", security_context);
+    fn load(url: []const u8) ?json.Value {
+        return loader.loadContext(url);
+    }
+};
+contexts.loader = json.jsonld_mod.RemoteContextLoader.init(allocator);
+defer contexts.loader.deinit();
+
+// Preload common contexts. Each is a document of the form {"@context": ...}.
+try contexts.loader.preloadContext("https://schema.org/", schema_org_context);
+try contexts.loader.preloadContext("https://w3id.org/security/v1", security_context);
 
 // Use in JSON-LD processing
 const options = json.LdOptions{
-    .context_loader = &loader,
+    .document_loader = &contexts.load,
 };
 
-const expanded = try json.ldExpand(allocator, doc.root, options);
+const expanded = try json.ldExpand(arena.allocator(), doc.root, options);
 ```
 
 ### Convert to N-Quads
@@ -862,12 +872,12 @@ const output = try json.encode(allocator, data, .{
 
 ```zig
 var err = json.ParseError.init();
-const result = json.parse(allocator, "invalid json", .{}, &err);
 
-if (result) |doc| {
+if (json.parse(allocator, "invalid json", .{}, &err)) |parsed| {
+    var doc = parsed;
     defer doc.deinit();
     // Success
-} else |e| {
+} else |_| {
     std.debug.print("Parse error at line {d}, column {d}: {s}\n", .{
         err.line,
         err.col,
