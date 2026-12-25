@@ -67,6 +67,8 @@ pub const ErrorCode = enum {
     RegexLimit,
     RefUnresolved,
     SchemaInvalid,
+    /// The resolver returned an error other than `error.NotFound`
+    ResolverFailed,
 };
 
 /// Parse error with location information
@@ -397,7 +399,9 @@ pub const SchemaOptions = struct {
     custom_formats: ?[]const FormatValidator = null,
 };
 
-/// External schema resolver function type
+/// External schema resolver function type. Returns the schema as JSON, or
+/// `error.NotFound` if there is none with this URI. Every other error ends
+/// `compileSchema` with `ErrorCode.ResolverFailed`.
 pub const ResolveFn = *const fn (ctx: *anyopaque, uri_str: []const u8, a: std.mem.Allocator) anyerror![]const u8;
 
 /// External schema resolver

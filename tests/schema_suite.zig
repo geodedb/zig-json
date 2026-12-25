@@ -75,9 +75,12 @@ const MetaschemaResolver = struct {
         }
         if (std.mem.cutPrefix(u8, uri_str, remotes_uri)) |name| {
             var path_buf: [512]u8 = undefined;
-            return readTestFile(a, try std.fmt.bufPrint(&path_buf, "{s}{s}", .{ remotes_path, name }));
+            return readTestFile(a, try std.fmt.bufPrint(&path_buf, "{s}{s}", .{ remotes_path, name })) catch |e| switch (e) {
+                error.FileNotFound => error.NotFound,
+                else => e,
+            };
         }
-        return error.UnknownUri;
+        return error.NotFound;
     }
 };
 
