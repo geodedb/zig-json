@@ -1,11 +1,13 @@
 //! JSON Schema Test Suite Runner
 //!
-//! Runs tests from the official JSON-Schema-Test-Suite for draft2020-12.
+//! Runs every test file of the official JSON-Schema-Test-Suite for
+//! draft2020-12 that is in its directory, apart from `exceptions`.
 
 const std = @import("std");
 const json = @import("json");
 
 const suite_path = "testdata/JSON-Schema-Test-Suite/tests/draft2020-12/";
+const format_dir = "optional/format/";
 const metaschema_path = "testdata/metaschema/";
 /// What the suite expects to be served at `remotes_uri`
 const remotes_path = "testdata/JSON-Schema-Test-Suite/remotes/";
@@ -22,23 +24,53 @@ const Tally = struct {
 /// Totals for the whole suite run, printed by the summary test.
 var tally: Tally = .{};
 
-/// SONNY-2426: the only groups allowed to skip. At the suite commit
-/// scripts/fetch-json-schema-test-suite.sh pins (fe8c2f0), these five cases
-/// are the ones whose schemas do not compile: their regexes use Unicode
-/// property escapes (\p{...}), which the regex engine does not support. Any
-/// other group whose schema fails to compile fails its file, so a compile
-/// regression cannot pass as a wave of skips. Bumping the pin means
-/// revisiting this list.
-const known_skips = [_]struct { file: []const u8, group: []const u8 }{
-    .{ .file = "pattern.json", .group = "pattern with Unicode property escape requires unicode mode" }, // 3 cases
-    .{ .file = "patternProperties.json", .group = "patternProperties with Unicode property escape" }, // 2 cases
+/// What does not run, and why. Anything else that fails, or whose schema does
+/// not compile, fails its file, so that a regression cannot pass as a skip.
+/// Bumping the suite commit that scripts/fetch-json-schema-test-suite.sh pins
+/// means revisiting this list.
+const Exception = struct {
+    /// The path below the directory of the draft
+    file: []const u8,
+    /// The description of a group. Null for all of the file
+    group: ?[]const u8 = null,
 };
 
-fn isKnownSkip(file: []const u8, group: []const u8) bool {
-    for (known_skips) |known| {
-        if (std.mem.eql(u8, known.file, file) and std.mem.eql(u8, known.group, group)) return true;
-    }
-    return false;
+const exceptions = [_]Exception{
+    // Unicode property escapes (\p{...})
+    .{ .file = "pattern.json", .group = "pattern with Unicode property escape requires unicode mode" },
+    .{ .file = "patternProperties.json", .group = "patternProperties with Unicode property escape" },
+    .{ .file = "optional/ecmascript-regex.json", .group = "patterns always use unicode semantics with pattern" },
+    .{ .file = "optional/ecmascript-regex.json", .group = "pattern with non-ASCII digits" },
+    .{ .file = "optional/ecmascript-regex.json", .group = "patterns always use unicode semantics with patternProperties" },
+    .{ .file = "optional/ecmascript-regex.json", .group = "patternProperties with non-ASCII digits" },
+    // $vocabulary has no effect: every keyword applies, and only the options
+    // decide about `format`.
+    .{ .file = "vocabulary.json", .group = "schema that uses custom metaschema with with no validation vocabulary" },
+    .{ .file = "optional/format-assertion.json" },
+    // Keywords and schemas of other drafts are refused.
+    .{ .file = "optional/dependencies-compatibility.json" },
+    .{ .file = "optional/cross-draft.json" },
+    // A reference to what is no schema is refused.
+    .{ .file = "optional/refOfUnknownKeyword.json" },
+    // The Unicode form of a host name is not checked.
+    .{ .file = "optional/format/hostname.json", .group = "validation of A-label (punycode) host names" },
+    // Formats that are not offered
+    .{ .file = "optional/format/duration.json" },
+    .{ .file = "optional/format/idn-email.json" },
+    .{ .file = "optional/format/idn-hostname.json" },
+    .{ .file = "optional/format/iri.json" },
+    .{ .file = "optional/format/iri-reference.json" },
+    .{ .file = "optional/format/json-pointer.json" },
+    .{ .file = "optional/format/relative-json-pointer.json" },
+    .{ .file = "optional/format/uri-template.json" },
+};
+
+fn isException(file: []const u8, group: ?[]const u8) bool {
+    return for (exceptions) |exception| {
+        if (!std.mem.eql(u8, exception.file, file)) continue;
+        const name = exception.group orelse break true;
+        if (group != null and std.mem.eql(u8, name, group.?)) break true;
+    } else false;
 }
 
 /// Print a runner message to `out`, or to stderr when `out` is null.
@@ -70,7 +102,7 @@ const MetaschemaResolver = struct {
                 var path_buf: [512]u8 = undefined;
                 const path = std.fmt.bufPrint(&path_buf, "{s}{s}", .{ metaschema_path, m.file }) catch return error.PathTooLong;
                 const io = std.Io.Threaded.global_single_threaded.io();
-                return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(10 * 1024 * 1024)) catch return error.FileNotFound;
+                return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(10 * 1024 * 1024));
             }
         }
         if (std.mem.cutPrefix(u8, uri_str, remotes_uri)) |name| {
@@ -95,15 +127,20 @@ fn readTestFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     return try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(10 * 1024 * 1024));
 }
 
+/// `format` is an annotation, except in the tests of formats themselves.
+fn optionsFor(filename: []const u8) json.SchemaOptions {
+    return .{
+        .format_assertion = std.mem.startsWith(u8, filename, format_dir),
+        .ignore_unknown_formats = std.mem.eql(u8, filename, format_dir ++ "unknown.json"),
+    };
+}
+
 fn runTestFile(allocator: std.mem.Allocator, filename: []const u8) !void {
     var path_buf: [512]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}{s}", .{ suite_path, filename });
 
     const content = readTestFile(allocator, path) catch |e| {
-        // SONNY-2426: a missing file fails; it is not skipped. The suite is
-        // fetched, not vendored (scripts/fetch-json-schema-test-suite.sh), and
-        // build.zig refuses to run test-schema without it. Skipping here let
-        // test-all pass with a vacuous "Total: 0".
+        // SONNY-2426: a missing file fails; it is not skipped.
         std.debug.print("Failed to read test file {s}: {}\n", .{ filename, e });
         return e;
     };
@@ -112,14 +149,40 @@ fn runTestFile(allocator: std.mem.Allocator, filename: []const u8) !void {
     return runSuiteText(allocator, &tally, null, filename, content);
 }
 
+/// Run every file in the directory `sub` of the suite. SONNY-2426: the suite is
+/// fetched, not vendored (scripts/fetch-json-schema-test-suite.sh), and
+/// build.zig refuses to run test-schema without it. A directory without files
+/// fails, so that test-all cannot pass with a vacuous "Total: 0".
+fn runTestDir(allocator: std.mem.Allocator, comptime sub: []const u8) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var dir = try std.Io.Dir.cwd().openDir(io, suite_path ++ sub, .{ .iterate = true });
+    defer dir.close(io);
+
+    var files: usize = 0;
+    var failed: ?anyerror = null;
+    var iter = dir.iterate();
+    while (try iter.next(io)) |entry| {
+        if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
+        files += 1;
+        const name = try std.mem.concat(allocator, u8, &.{ sub, entry.name });
+        defer allocator.free(name);
+        if (isException(name, null)) continue;
+        runTestFile(allocator, name) catch |e| {
+            failed = e;
+        };
+    }
+    if (files == 0) return error.NoTestFiles;
+    if (failed) |e| return e;
+}
+
 /// Run every case in one suite file's JSON text, adding the results to `t` and
 /// reporting failing cases to `out` (stderr when null).
 ///
 /// SONNY-2426: any failing case, including a validation error, fails the file
 /// with error.SchemaSuiteCaseFailed once every case has run and been reported,
-/// so the test-schema step exits non-zero. Only a group listed in known_skips
-/// may skip; any other schema that fails to compile, and any malformed group or
-/// case, counts as failed and is reported.
+/// so the test-schema step exits non-zero. Only a group listed in `exceptions`
+/// may skip; a schema that fails to compile, and any malformed group or case,
+/// counts as failed and is reported.
 fn runSuiteText(allocator: std.mem.Allocator, t: *Tally, out: ?*std.Io.Writer, filename: []const u8, content: []const u8) !void {
     var err = json.ParseError.init();
     var suite_doc = json.parse(allocator, content, .{}, &err) catch |e| {
@@ -134,6 +197,7 @@ fn runSuiteText(allocator: std.mem.Allocator, t: *Tally, out: ?*std.Io.Writer, f
         return error.InvalidSuiteFile;
     }
     const groups = suite_doc.root.arr;
+    const opts = optionsFor(filename);
     const failed_before = t.failed;
 
     for (groups) |group| {
@@ -154,15 +218,17 @@ fn runSuiteText(allocator: std.mem.Allocator, t: *Tally, out: ?*std.Io.Writer, f
             .arena = undefined,
         };
 
-        var schema_err = json.ParseError.init();
-        var compiled = json.compileSchema(allocator, &schema_doc, .{}, metaschema_resolver, &schema_err) catch |e| {
+        if (isException(filename, group_desc)) {
             t.total += cases.len;
-            if (isKnownSkip(filename, group_desc)) {
-                t.skipped += cases.len;
-            } else {
-                printTo(out, "FAIL [{s}] {s}: schema did not compile ({s}) and is not a known skip\n", .{ filename, group_desc, @errorName(e) });
-                t.failed += cases.len;
-            }
+            t.skipped += cases.len;
+            continue;
+        }
+
+        var schema_err = json.ParseError.init();
+        var compiled = json.compileSchema(allocator, &schema_doc, opts, metaschema_resolver, &schema_err) catch |e| {
+            t.total += cases.len;
+            printTo(out, "FAIL [{s}] {s}: schema did not compile ({s}, {s})\n", .{ filename, group_desc, @errorName(e), @tagName(schema_err.code) });
+            t.failed += cases.len;
             continue;
         };
         defer compiled.deinit();
@@ -182,7 +248,7 @@ fn runSuiteText(allocator: std.mem.Allocator, t: *Tally, out: ?*std.Io.Writer, f
                 continue;
             };
 
-            const report = json.validate(allocator, &compiled, data, .{}) catch |e| {
+            const report = json.validate(allocator, &compiled, data, opts) catch |e| {
                 printTo(out, "FAIL [{s}] {s} / {s}: validation error {}\n", .{ filename, group_desc, test_desc, e });
                 t.failed += 1;
                 continue;
@@ -262,203 +328,19 @@ fn getBool(v: json.Value, key: []const u8) ?bool {
 }
 
 // ============================================================
-// Test Suite - Core Keywords
+// Test Suite
 // ============================================================
-
-test "schema suite: type" {
-    try runTestFile(std.testing.allocator, "type.json");
-}
-
-test "schema suite: enum" {
-    try runTestFile(std.testing.allocator, "enum.json");
-}
-
-test "schema suite: const" {
-    try runTestFile(std.testing.allocator, "const.json");
-}
-
-// ============================================================
-// Test Suite - Numeric Validation
-// ============================================================
-
-test "schema suite: minimum" {
-    try runTestFile(std.testing.allocator, "minimum.json");
-}
-
-test "schema suite: maximum" {
-    try runTestFile(std.testing.allocator, "maximum.json");
-}
-
-test "schema suite: exclusiveMinimum" {
-    try runTestFile(std.testing.allocator, "exclusiveMinimum.json");
-}
-
-test "schema suite: exclusiveMaximum" {
-    try runTestFile(std.testing.allocator, "exclusiveMaximum.json");
-}
-
-test "schema suite: multipleOf" {
-    try runTestFile(std.testing.allocator, "multipleOf.json");
-}
-
-// ============================================================
-// Test Suite - String Validation
-// ============================================================
-
-test "schema suite: minLength" {
-    try runTestFile(std.testing.allocator, "minLength.json");
-}
-
-test "schema suite: maxLength" {
-    try runTestFile(std.testing.allocator, "maxLength.json");
-}
-
-test "schema suite: pattern" {
-    try runTestFile(std.testing.allocator, "pattern.json");
-}
-
-// ============================================================
-// Test Suite - Array Validation
-// ============================================================
-
-test "schema suite: items" {
-    try runTestFile(std.testing.allocator, "items.json");
-}
-
-test "schema suite: prefixItems" {
-    try runTestFile(std.testing.allocator, "prefixItems.json");
-}
-
-test "schema suite: minItems" {
-    try runTestFile(std.testing.allocator, "minItems.json");
-}
-
-test "schema suite: maxItems" {
-    try runTestFile(std.testing.allocator, "maxItems.json");
-}
-
-test "schema suite: uniqueItems" {
-    try runTestFile(std.testing.allocator, "uniqueItems.json");
-}
-
-test "schema suite: contains" {
-    try runTestFile(std.testing.allocator, "contains.json");
-}
-
-test "schema suite: minContains" {
-    try runTestFile(std.testing.allocator, "minContains.json");
-}
-
-test "schema suite: maxContains" {
-    try runTestFile(std.testing.allocator, "maxContains.json");
-}
-
-// ============================================================
-// Test Suite - Object Validation
-// ============================================================
-
-test "schema suite: properties" {
-    try runTestFile(std.testing.allocator, "properties.json");
-}
-
-test "schema suite: additionalProperties" {
-    try runTestFile(std.testing.allocator, "additionalProperties.json");
-}
-
-test "schema suite: patternProperties" {
-    try runTestFile(std.testing.allocator, "patternProperties.json");
-}
 
 test "schema suite: required" {
-    try runTestFile(std.testing.allocator, "required.json");
+    try runTestDir(std.testing.allocator, "");
 }
 
-test "schema suite: minProperties" {
-    try runTestFile(std.testing.allocator, "minProperties.json");
+test "schema suite: optional" {
+    try runTestDir(std.testing.allocator, "optional/");
 }
 
-test "schema suite: maxProperties" {
-    try runTestFile(std.testing.allocator, "maxProperties.json");
-}
-
-test "schema suite: propertyNames" {
-    try runTestFile(std.testing.allocator, "propertyNames.json");
-}
-
-test "schema suite: dependentRequired" {
-    try runTestFile(std.testing.allocator, "dependentRequired.json");
-}
-
-test "schema suite: dependentSchemas" {
-    try runTestFile(std.testing.allocator, "dependentSchemas.json");
-}
-
-// ============================================================
-// Test Suite - Applicator Keywords
-// ============================================================
-
-test "schema suite: allOf" {
-    try runTestFile(std.testing.allocator, "allOf.json");
-}
-
-test "schema suite: anyOf" {
-    try runTestFile(std.testing.allocator, "anyOf.json");
-}
-
-test "schema suite: oneOf" {
-    try runTestFile(std.testing.allocator, "oneOf.json");
-}
-
-test "schema suite: not" {
-    try runTestFile(std.testing.allocator, "not.json");
-}
-
-test "schema suite: if-then-else" {
-    try runTestFile(std.testing.allocator, "if-then-else.json");
-}
-
-// ============================================================
-// Test Suite - Definitions and References
-// ============================================================
-
-test "schema suite: defs" {
-    try runTestFile(std.testing.allocator, "defs.json");
-}
-
-test "schema suite: ref" {
-    try runTestFile(std.testing.allocator, "ref.json");
-}
-
-test "schema suite: anchor" {
-    try runTestFile(std.testing.allocator, "anchor.json");
-}
-
-test "schema suite: dynamicRef" {
-    try runTestFile(std.testing.allocator, "dynamicRef.json");
-}
-
-test "schema suite: refRemote" {
-    try runTestFile(std.testing.allocator, "refRemote.json");
-}
-
-// ============================================================
-// Test Suite - Unevaluated Locations
-// ============================================================
-
-test "schema suite: unevaluatedItems" {
-    try runTestFile(std.testing.allocator, "unevaluatedItems.json");
-}
-
-test "schema suite: unevaluatedProperties" {
-    try runTestFile(std.testing.allocator, "unevaluatedProperties.json");
-}
-
-// ============================================================
-// Test Suite - Boolean Schema
-// ============================================================
-
-test "schema suite: boolean_schema" {
-    try runTestFile(std.testing.allocator, "boolean_schema.json");
+test "schema suite: formats" {
+    try runTestDir(std.testing.allocator, format_dir);
 }
 
 // ============================================================
@@ -501,15 +383,15 @@ test "schema suite runner: a failing case fails the file" {
 // used to count as skipped, without limit, so a compile regression passed in
 // silence: with minContains broken, the suite reported Skipped 38 (from 5),
 // Passed 821 (from 854), 14/14 steps, exit 0. Only the groups listed in
-// known_skips may skip. Any other schema that fails to compile, and any
-// malformed group or case, fails the file and is reported.
-test "schema suite runner: only the pinned skips may skip" {
+// `exceptions` may skip. A schema that fails to compile, and any malformed
+// group or case, fails the file and is reported.
+test "schema suite runner: only the exceptions may skip" {
     const a = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
 
-    // A schema that fails to compile (an invalid regex) in a group that is not
-    // a known skip fails the file; its cases count as failed.
+    // A schema that fails to compile (an invalid regex) in a group that is no
+    // exception fails the file; its cases count as failed.
     const unexpected =
         \\[{"description": "invalid regex", "schema": {"pattern": "("}, "tests": [
         \\  {"description": "a", "data": "a", "valid": true},
@@ -521,12 +403,12 @@ test "schema suite runner: only the pinned skips may skip" {
     try std.testing.expectError(error.SchemaSuiteCaseFailed, runSuiteText(a, &t, &out.writer, "self-test.json", unexpected));
     try std.testing.expectEqual(Tally{ .total = 3, .passed = 1, .failed = 2 }, t);
     try std.testing.expectEqualStrings(
-        "FAIL [self-test.json] invalid regex: schema did not compile (JsonParse) and is not a known skip\n",
+        "FAIL [self-test.json] invalid regex: schema did not compile (JsonParse, SchemaInvalid)\n",
         out.written(),
     );
 
-    // The same failure under a pinned file and group description is a known
-    // skip: counted as skipped, not failed, and silent.
+    // The same failure under the file and group description of an exception is
+    // counted as skipped, not failed, and silent.
     const pinned =
         \\[{"description": "pattern with Unicode property escape requires unicode mode",
         \\  "schema": {"pattern": "("}, "tests": [
