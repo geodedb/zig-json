@@ -111,6 +111,9 @@ pub const DecodeOptions = struct {
     max_depth: u16 = 256,
     /// Maximum string length
     max_string_len: usize = 1024 * 1024,
+    /// Maximum number of data items, counting map keys, tags and the chunks of
+    /// strings. The default is that of `ParseOptions`.
+    max_nodes: u32 = 1_000_000,
     /// Allow indefinite length items
     allow_indefinite: bool = true,
     /// Strict mode (reject unknown tags)
@@ -128,6 +131,8 @@ pub const CborError = error{
     UnexpectedBreak,
     NestingTooDeep,
     StringTooLong,
+    /// More data items than `DecodeOptions.max_nodes`.
+    NodeLimit,
     UnexpectedEof,
     IntegerOverflow,
     UnsupportedTag,
@@ -436,6 +441,7 @@ pub const Decoder = struct {
     pos: usize,
     options: DecodeOptions,
     depth: u16,
+    nodes: u32,
 
     pub fn init(allocator: std.mem.Allocator, data: []const u8, options: DecodeOptions) Self {
         return .{
@@ -444,6 +450,7 @@ pub const Decoder = struct {
             .pos = 0,
             .options = options,
             .depth = 0,
+            .nodes = 0,
         };
     }
 
@@ -469,6 +476,8 @@ pub const Decoder = struct {
         if (self.pos >= self.data.len) {
             return error.UnexpectedEof;
         }
+        if (self.nodes >= self.options.max_nodes) return error.NodeLimit;
+        self.nodes += 1;
 
         const initial = self.data[self.pos];
         self.pos += 1;
@@ -679,12 +688,9 @@ pub const Decoder = struct {
             return self.decodeIndefiniteArray();
         }
 
-        // ASR-004: Reject a wire-declared length that cannot possibly be
-        // satisfied by the remaining input. Every array element occupies at
-        // least one byte, so a `length` larger than the bytes left is a lie
-        // and would otherwise force a huge pre-allocation. Grow an ArrayList
-        // as elements are actually decoded rather than pre-allocating from
-        // the (attacker-controlled) prefix.
+        // ASR-004: every element occupies at least one byte, so a longer array
+        // cannot be complete. Containers around this one may count the same
+        // bytes, so memory is only taken for elements that are there.
         if (length > self.remaining()) {
             return error.InvalidLength;
         }
@@ -698,12 +704,11 @@ pub const Decoder = struct {
             items.deinit(self.allocator);
         }
 
-        try items.ensureTotalCapacityPrecise(self.allocator, @intCast(length));
-
         var i: u64 = 0;
         while (i < length) : (i += 1) {
             const item = try self.decodeValue();
-            items.appendAssumeCapacity(item);
+            errdefer freeValue(self.allocator, item);
+            try items.append(self.allocator, item);
         }
 
         return .{ .arr = try items.toOwnedSlice(self.allocator) };
@@ -726,6 +731,7 @@ pub const Decoder = struct {
             }
 
             const item = try self.decodeValue();
+            errdefer freeValue(self.allocator, item);
             try items.append(self.allocator, item);
         }
 
@@ -744,10 +750,7 @@ pub const Decoder = struct {
             return self.decodeIndefiniteMap();
         }
 
-        // ASR-004: Each map pair occupies at least two bytes (a key item and
-        // a value item), so a `length` larger than half the remaining input
-        // is impossible. Reject before allocating to prevent unbounded
-        // pre-allocation from the wire-declared length prefix.
+        // ASR-004: every pair occupies at least two bytes; see decodeArray.
         if (length > self.remaining() / 2) {
             return error.InvalidLength;
         }
@@ -763,8 +766,6 @@ pub const Decoder = struct {
             members.deinit(self.allocator);
         }
 
-        try members.ensureTotalCapacityPrecise(self.allocator, @intCast(length));
-
         var i: u64 = 0;
         while (i < length) : (i += 1) {
             const key = try self.decodeValue();
@@ -776,7 +777,8 @@ pub const Decoder = struct {
             errdefer self.allocator.free(key.str);
 
             const value = try self.decodeValue();
-            members.appendAssumeCapacity(.{ .k = key.str, .v = value });
+            errdefer freeValue(self.allocator, value);
+            try members.append(self.allocator, .{ .k = key.str, .v = value });
         }
 
         return .{ .obj = try members.toOwnedSlice(self.allocator) };
@@ -2368,4 +2370,30 @@ test "NaN and infinity are refused or become null" {
         const value = try decode(std.testing.allocator, data, .{ .non_finite_as_null = true });
         try std.testing.expect(value == .null);
     }
+}
+
+test "nested headers do not reserve memory for missing items" {
+    for ([_]u8{ 0x9a, 0xba }) |header| {
+        var data = [_]u8{0x60} ** 2000; // empty text strings, valid as items and as keys
+        for (0..200) |i| {
+            data[i * 6 ..][0..6].* = if (header == 0xba)
+                .{ 0x60, header, 0, 0, 0, 0 } // the key of the map around it
+            else
+                .{ 0xc0, header, 0, 0, 0, 0 };
+            const left: u32 = @intCast(data.len - (i * 6 + 6));
+            std.mem.writeInt(u32, data[i * 6 + 2 ..][0..4], if (header == 0xba) left / 2 else left, .big);
+        }
+        const start: usize = if (header == 0xba) 1 else 0;
+        const memory = try std.testing.allocator.alloc(u8, 1 << 20);
+        defer std.testing.allocator.free(memory);
+        var fixed = std.heap.FixedBufferAllocator.init(memory);
+        try std.testing.expectError(error.UnexpectedEof, decode(fixed.allocator(), data[start..], .{ .max_depth = 1000 }));
+    }
+}
+
+test "max_nodes counts keys, values and tags" {
+    const data = "\x82\xa1\x61\x61\x01\xc0\x02"; // [{"a": 1}, 0(2)]
+    const value = try decode(std.testing.allocator, data, .{ .max_nodes = 6 });
+    free(std.testing.allocator, value);
+    try std.testing.expectError(error.NodeLimit, decode(std.testing.allocator, data, .{ .max_nodes = 5 }));
 }
