@@ -47,12 +47,15 @@ pub fn Encoder(comptime WriterType: type) type {
         state_stack: std.ArrayList(State),
         allocator: std.mem.Allocator,
         depth: usize,
+        /// The value at the top level is complete.
+        done: bool = false,
 
         const Self = @This();
         /// Errors:
         /// - WriteFailed: underlying writer failed
         /// - InvalidState: state-machine misuse (e.g. closing an unopened
-        ///   container or a mismatched begin/end pair)
+        ///   container, a mismatched begin/end pair, a value without a key in an
+        ///   object, a key without a value or a second value at the top level)
         /// - DepthLimit: nesting in a writeValue() tree exceeded max_depth
         /// - InvalidNumber: a number is NaN, infinite or not a number
         const Error = error{ WriteFailed, InvalidState, DepthLimit, InvalidNumber } || std.mem.Allocator.Error;
@@ -61,6 +64,8 @@ pub fn Encoder(comptime WriterType: type) type {
         const State = struct {
             kind: StateKind,
             first: bool,
+            /// A key was written and its value was not.
+            after_key: bool = false,
         };
 
         /// Initialize a new streaming encoder
@@ -81,7 +86,7 @@ pub fn Encoder(comptime WriterType: type) type {
 
         /// Begin a JSON object
         pub fn beginObject(self: *Self) Error!void {
-            try self.writeCommaIfNeeded();
+            try self.beginItem();
             try self.writer.writeByte('{');
             try self.state_stack.append(self.allocator, .{ .kind = .object, .first = true });
             self.depth += 1;
@@ -93,18 +98,19 @@ pub fn Encoder(comptime WriterType: type) type {
             const last_idx = self.state_stack.items.len - 1;
             const state = self.state_stack.items[last_idx];
             if (state.kind != .object) return error.InvalidState; // Mismatched begin/end pair
+            if (state.after_key) return error.InvalidState; // Key without a value
             self.state_stack.items.len = last_idx;
             self.depth -= 1;
             if (!state.first) {
                 try self.writeNewline();
             }
             try self.writer.writeByte('}');
-            self.markNotFirst();
+            self.endItem();
         }
 
         /// Begin a JSON array
         pub fn beginArray(self: *Self) Error!void {
-            try self.writeCommaIfNeeded();
+            try self.beginItem();
             try self.writer.writeByte('[');
             try self.state_stack.append(self.allocator, .{ .kind = .array, .first = true });
             self.depth += 1;
@@ -122,54 +128,51 @@ pub fn Encoder(comptime WriterType: type) type {
                 try self.writeNewline();
             }
             try self.writer.writeByte(']');
-            self.markNotFirst();
+            self.endItem();
         }
 
         /// Write an object key (must be inside an object)
         pub fn writeKey(self: *Self, key: []const u8) Error!void {
-            try self.writeCommaIfNeeded();
+            try self.beginKey();
             try self.writeNewline();
             try self.writeStringValue(key);
             try self.writer.writeByte(':');
             if (self.options.indent != null) try self.writer.writeByte(' ');
-            // Don't mark as not-first yet, the value will do that
-            if (self.state_stack.items.len > 0) {
-                self.state_stack.items[self.state_stack.items.len - 1].first = true;
-            }
+            self.state_stack.items[self.state_stack.items.len - 1].after_key = true;
         }
 
         /// Write a null value
         pub fn writeNull(self: *Self) Error!void {
-            try self.writeCommaIfNeeded();
+            try self.beginItem();
             try self.writer.writeAll("null");
-            self.markNotFirst();
+            self.endItem();
         }
 
         /// Write a boolean value
         pub fn writeBool(self: *Self, value: bool) Error!void {
-            try self.writeCommaIfNeeded();
+            try self.beginItem();
             try self.writer.writeAll(if (value) "true" else "false");
-            self.markNotFirst();
+            self.endItem();
         }
 
         /// Write a string value
         pub fn writeString(self: *Self, value: []const u8) Error!void {
-            try self.writeCommaIfNeeded();
+            try self.beginItem();
             try self.writeStringValue(value);
-            self.markNotFirst();
+            self.endItem();
         }
 
         /// Write an integer value
         pub fn writeInt(self: *Self, value: anytype) Error!void {
-            try self.writeCommaIfNeeded();
+            try self.beginItem();
             try self.writer.print("{d}", .{value});
-            self.markNotFirst();
+            self.endItem();
         }
 
         /// Write a float value. NaN and the infinities, which JSON cannot
         /// express, are written as null, as encode() writes them by default.
         pub fn writeFloat(self: *Self, value: anytype) Error!void {
-            try self.writeCommaIfNeeded();
+            try self.beginItem();
             if (@TypeOf(value) == comptime_int) {
                 // SONNY-2417: an integer literal has no NaN/Inf to classify;
                 // it streams as its exact digits with "{d}", as in v0.1.16.
@@ -189,14 +192,14 @@ pub fn Encoder(comptime WriterType: type) type {
                     try self.writer.writeAll(encode_mod.renderFloatLexeme(&buf, value));
                 }
             }
-            self.markNotFirst();
+            self.endItem();
         }
 
         /// Write a raw JSON value (must be valid JSON)
         pub fn writeRaw(self: *Self, raw: []const u8) Error!void {
-            try self.writeCommaIfNeeded();
+            try self.beginItem();
             try self.writer.writeAll(raw);
-            self.markNotFirst();
+            self.endItem();
         }
 
         /// Write a json.Value
@@ -209,9 +212,9 @@ pub fn Encoder(comptime WriterType: type) type {
                 .null => try self.writeNull(),
                 .bool => |b| try self.writeBool(b),
                 .num => |n| {
-                    try self.writeCommaIfNeeded();
+                    try self.beginItem();
                     try output.writeNumber(self.writer, n);
-                    self.markNotFirst();
+                    self.endItem();
                 },
                 .str => |s| try self.writeString(s),
                 .arr => |arr| {
@@ -238,19 +241,35 @@ pub fn Encoder(comptime WriterType: type) type {
 
         // Internal helpers
 
-        fn writeCommaIfNeeded(self: *Self) Error!void {
-            if (self.state_stack.items.len > 0) {
-                const state = &self.state_stack.items[self.state_stack.items.len - 1];
-                if (!state.first) {
-                    try self.writer.writeByte(',');
-                }
+        /// Check that a value may follow, and write the comma before it.
+        fn beginItem(self: *Self) Error!void {
+            if (self.state_stack.items.len == 0) {
+                if (self.done) return error.InvalidState;
+                return;
+            }
+            const state = self.state_stack.items[self.state_stack.items.len - 1];
+            switch (state.kind) {
+                .object => if (!state.after_key) return error.InvalidState,
+                .array => if (!state.first) try self.writer.writeByte(','),
             }
         }
 
-        fn markNotFirst(self: *Self) void {
-            if (self.state_stack.items.len > 0) {
-                self.state_stack.items[self.state_stack.items.len - 1].first = false;
+        /// Check that a key may follow, and write the comma before it.
+        fn beginKey(self: *Self) Error!void {
+            if (self.state_stack.items.len == 0) return error.InvalidState;
+            const state = self.state_stack.items[self.state_stack.items.len - 1];
+            if (state.kind != .object or state.after_key) return error.InvalidState;
+            if (!state.first) try self.writer.writeByte(',');
+        }
+
+        fn endItem(self: *Self) void {
+            if (self.state_stack.items.len == 0) {
+                self.done = true;
+                return;
             }
+            const state = &self.state_stack.items[self.state_stack.items.len - 1];
+            state.first = false;
+            state.after_key = false;
         }
 
         fn writeNewline(self: *Self) Error!void {
@@ -801,4 +820,31 @@ test "every writer replaces invalid UTF-8" {
     defer stream.deinit();
     try stream.writeString(invalid.str);
     try std.testing.expectEqualStrings(expected, streamed.written());
+}
+
+test "streaming encoder refuses calls that would not give JSON" {
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    var enc = encoder(std.testing.allocator, &aw.writer, .{});
+    defer enc.deinit();
+
+    try std.testing.expectError(error.InvalidState, enc.writeKey("k"));
+    try enc.beginObject();
+    try std.testing.expectError(error.InvalidState, enc.writeInt(1));
+    try std.testing.expectError(error.InvalidState, enc.beginArray());
+    try enc.writeKey("k");
+    try std.testing.expectError(error.InvalidState, enc.writeKey("l"));
+    try std.testing.expectError(error.InvalidState, enc.endObject());
+    try enc.beginArray();
+    try std.testing.expectError(error.InvalidState, enc.writeKey("k"));
+    try enc.writeNull();
+    try enc.writeNull();
+    try enc.endArray();
+    try enc.writeKey("m");
+    try enc.beginObject();
+    try enc.endObject();
+    try enc.endObject();
+    try std.testing.expectError(error.InvalidState, enc.writeInt(2));
+    try std.testing.expectError(error.InvalidState, enc.writeKey("k"));
+    try std.testing.expectEqualStrings("{\"k\":[null,null],\"m\":{}}", aw.written());
 }
