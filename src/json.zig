@@ -560,9 +560,8 @@ pub fn jsonpath(allocator: std.mem.Allocator, root: Value, path: []const u8) Pat
 // Opt-in SIMD Primitives
 // ============================================================================
 //
-// These are standalone, tested SIMD helpers. They are NOT wired into the
-// default parser/tokenizer/unmarshaler (which are scalar). Use them directly
-// if you want to build SIMD-assisted scanning on top of this library.
+// These are standalone, tested SIMD helpers, of which the default parser uses
+// `skipWhitespaceSIMD` and `scanStringSIMD`. Use them directly if you want to build SIMD-assisted scanning on top of this library.
 
 /// SIMD vector width (in bytes) used by the primitives below
 pub const SIMD_VECTOR_SIZE = simd_mod.VECTOR_SIZE;
