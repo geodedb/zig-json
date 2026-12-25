@@ -71,6 +71,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ldExpand` expands types, identifiers and compact IRIs in the order of the
   JSON-LD algorithm, and applies the types and languages of terms. What it does
   not support fails with the new error `ExpansionUnsupported` (SONNY-8483).
+- A relative URL of a remote JSON-LD context is resolved against the document it
+  is in. Without a base it fails with `InvalidIri` (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

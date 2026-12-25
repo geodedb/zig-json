@@ -143,7 +143,8 @@ pub const Error = error{
     ExpansionUnsupported,
     /// N-Quads output needs an IRI that contains a character N-Quads does not
     /// allow in one (a control character, a space or any of <>"{}|^`\), or a
-    /// type or term is no IRI.
+    /// type or term is no IRI. Also: the URL of a remote context is relative, and
+    /// there is no base to resolve it against.
     InvalidIri,
     /// N-Quads output needs a blank node label that is not one by its grammar.
     InvalidBlankNodeLabel,
@@ -165,7 +166,9 @@ pub const Options = struct {
     compact_arrays: bool = true,
     /// Compact IRIs using prefixes
     compact_iris: bool = true,
-    /// Document loader for remote contexts. The processor borrows the result:
+    /// Document loader for remote contexts. It gets an absolute URL: relative
+    /// ones are resolved against the document they are in, or `base` for the
+    /// document to process. The processor borrows the result:
     /// it must stay valid until the processing call returns, even if the loader
     /// is called again (values from `RemoteContextLoader.loadContext` do).
     document_loader: ?*const fn ([]const u8) ?json.Value = null,
@@ -1367,7 +1370,16 @@ pub const Processor = struct {
         /// Whether it was loaded by its URL. The `@base` in such a context
         /// does not apply to the document that refers to it.
         remote: bool = false,
+        /// The URL of the document it is in, if that is not the one to process.
+        url: ?[]const u8 = null,
     };
+
+    /// The absolute URL that a context in `part` names. Owned by the caller.
+    fn contextUrl(self: *Self, url: []const u8, part: ContextPart) (Error || std.mem.Allocator.Error)![]const u8 {
+        const base = part.url orelse self.options.base;
+        try self.spend(1, url.len +| if (base) |b| b.len else 0);
+        return try resolveIri(self.allocator, base, url) orelse Error.InvalidIri;
+    }
 
     /// The context in a remote context document: the value of `@context`.
     fn remoteContext(document: json.Value) Error!json.Value {
@@ -1429,25 +1441,19 @@ pub const Processor = struct {
                 // (directly or transitively) self-referential context would
                 // otherwise recurse forever. Track URLs currently being
                 // resolved and fail with RecursiveContext on re-entry.
-                if (self.resolving_contexts.contains(s)) {
+                const url = try self.contextUrl(s, part);
+                defer self.allocator.free(url);
+                if (self.resolving_contexts.contains(url)) {
                     return Error.RecursiveContext;
                 }
 
                 const loader = self.options.document_loader orelse
                     return Error.ContextNotLoaded;
                 try self.spend(remote_context_cost, 0);
-                const loaded = try remoteContext(loader(s) orelse return Error.ContextNotLoaded);
+                const loaded = try remoteContext(loader(url) orelse return Error.ContextNotLoaded);
 
-                const url_key = try self.allocator.dupe(u8, s);
-                var key_owned = true;
-                defer if (key_owned) self.allocator.free(url_key);
-                try self.resolving_contexts.put(url_key, {});
-                key_owned = false;
-                defer {
-                    if (self.resolving_contexts.fetchRemove(s)) |kv| {
-                        self.allocator.free(kv.key);
-                    }
-                }
+                try self.resolving_contexts.put(url, {});
+                defer _ = self.resolving_contexts.remove(url);
 
                 // NEW-004: the recursive call CLONES `result` (it does not
                 // consume it), so `result` would be orphaned/leaked the same
@@ -1464,6 +1470,7 @@ pub const Processor = struct {
                 const processed = try self.processContextPart(result, loaded, .{
                     .importing_protected = part.importing_protected,
                     .remote = true,
+                    .url = url,
                 }, depth + 1);
                 result.deinit();
                 self.allocator.destroy(result);
@@ -1482,7 +1489,8 @@ pub const Processor = struct {
                         // silently dropped (NQUAL-007). @import must reference a
                         // context by IRI string; anything else is unresolvable.
                         if (member.v != .str) return Error.ContextImportFailed;
-                        const import_url = member.v.str;
+                        const import_url = try self.contextUrl(member.v.str, part);
+                        defer self.allocator.free(import_url);
 
                         // Guard against @import cycles using the same set used
                         // for URL-valued contexts.
@@ -1497,16 +1505,8 @@ pub const Processor = struct {
                             return Error.ContextImportFailed);
                         if (imported != .obj) return Error.InvalidRemoteContext;
 
-                        const url_key = try self.allocator.dupe(u8, import_url);
-                        var key_owned = true;
-                        defer if (key_owned) self.allocator.free(url_key);
-                        try self.resolving_contexts.put(url_key, {});
-                        key_owned = false;
-                        defer {
-                            if (self.resolving_contexts.fetchRemove(import_url)) |kv| {
-                                self.allocator.free(kv.key);
-                            }
-                        }
+                        try self.resolving_contexts.put(import_url, {});
+                        defer _ = self.resolving_contexts.remove(import_url);
 
                         // Merge the imported context into `result` in place by
                         // processing it, then swapping the processed context's
@@ -1514,6 +1514,7 @@ pub const Processor = struct {
                         const merged = try self.processContextPart(result, imported, .{
                             .importing_protected = protected,
                             .remote = part.remote,
+                            .url = import_url,
                         }, depth + 1);
                         result.deinit();
                         result.* = merged.*;
@@ -5042,4 +5043,39 @@ test "SONNY-8483: a label from a context does not name another node" {
     try expectNQuads(
         \\{"@context":{"T":"_:b0"},"@type":"T"}
     , "_:b1 <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> _:b0 .\n");
+}
+
+fn relativeLoader(url: []const u8) ?json.Value {
+    const documents = struct {
+        var outer = [_]json.Member{.{ .k = "@context", .v = .{ .arr = &outer_parts } }};
+        var outer_parts = [_]json.Value{ .{ .str = "inner" }, .{ .obj = &import } };
+        var import = [_]json.Member{.{ .k = "@import", .v = .{ .str = "../c/imported" } }};
+        var inner = [_]json.Member{.{ .k = "@context", .v = .{ .obj = &inner_terms } }};
+        var inner_terms = [_]json.Member{.{ .k = "a", .v = .{ .str = "http://t/a" } }};
+        var imported = [_]json.Member{.{ .k = "@context", .v = .{ .obj = &imported_terms } }};
+        var imported_terms = [_]json.Member{.{ .k = "b", .v = .{ .str = "http://t/b" } }};
+        var loop = [_]json.Member{.{ .k = "@context", .v = .{ .str = "./loop" } }};
+    };
+    const known = [_]struct { []const u8, []json.Member }{
+        .{ "http://h/d/outer", &documents.outer },
+        .{ "http://h/d/inner", &documents.inner },
+        .{ "http://h/c/imported", &documents.imported },
+        .{ "http://h/d/loop", &documents.loop },
+    };
+    for (known) |entry| if (std.mem.eql(u8, url, entry[0])) return .{ .obj = entry[1] };
+    return null;
+}
+
+test "SONNY-8483: a relative context URL is resolved against its document" {
+    const options: Options = .{ .base = "http://h/x/doc", .document_loader = relativeLoader };
+    const want = "{\"http://t/a\":1,\"http://t/b\":2}";
+    try expectOutput(.expand, "{\"@context\":\"../d/outer\",\"a\":1,\"b\":2}", "null", options, want);
+    try expectOutput(.expand, "{\"@context\":\"http://h/d/outer\",\"a\":1,\"b\":2}", "null", .{ .document_loader = relativeLoader }, want);
+    // `@base` is for the identifiers of the document.
+    try expectOutput(.expand, "{\"@context\":[{\"@base\":\"http://other/\"},\"../d/outer\"],\"a\":1,\"b\":2}", "null", options, want);
+    try std.testing.expectError(Error.RecursiveContext, expectOutput(.expand, "{\"@context\":\"/d/loop\"}", "null", options, ""));
+    // Nothing to resolve it against
+    for ([_][]const u8{ "{\"@context\":\"d/outer\"}", "{\"@context\":{\"@import\":\"d/outer\"}}" }) |document| {
+        try std.testing.expectError(Error.InvalidIri, expectOutput(.expand, document, "null", .{ .document_loader = relativeLoader }, ""));
+    }
 }
