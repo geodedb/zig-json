@@ -9,6 +9,10 @@ pub fn build(b: *std.Build) void {
 
     const enable_tp = b.option(bool, "thread-pool", "Enable thread-pool-based parallelism") orelse true;
 
+    const build_options = b.addOptions();
+    build_options.addOption(bool, "enable_tp", enable_tp);
+    const build_options_mod = build_options.createModule();
+
     // Get thread_pool dependency if enabled
     const tp_mod: ?*std.Build.Module = if (enable_tp) blk: {
         const tp_dep = b.dependency("thread_pool", .{
@@ -57,6 +61,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{},
     });
+    json_mod.addImport("json_build_options", build_options_mod);
     if (uri_mod) |m| json_mod.addImport("uri", m);
     if (tp_mod) |tm| json_mod.addImport("thread_pool", tm);
 
@@ -71,6 +76,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    json_tests.root_module.addImport("json_build_options", build_options_mod);
     if (uri_mod) |m| json_tests.root_module.addImport("uri", m);
     if (tp_mod) |tm| json_tests.root_module.addImport("thread_pool", tm);
 

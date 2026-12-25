@@ -18,6 +18,7 @@
 //! parse path. See `simd_mod` and the SIMD re-exports below.
 
 const std = @import("std");
+const build_options = @import("json_build_options");
 
 pub const parser = @import("parser.zig");
 pub const emitter = @import("emitter.zig");
@@ -44,8 +45,9 @@ pub const async_mod = @import("async.zig");
 pub const jsonld_mod = @import("jsonld.zig");
 pub const cbor_mod = @import("cbor.zig");
 
-/// Parallel operations (requires `thread_pool`).
-pub const parallel = @import("parallel.zig");
+/// Parallel operations (requires `thread_pool`). Empty when the package is
+/// built with `-Dthread-pool=false`.
+pub const parallel = if (build_options.enable_tp) @import("parallel.zig") else struct {};
 
 /// Error codes for parse and schema errors
 pub const ErrorCode = enum {
@@ -760,6 +762,8 @@ test {
 }
 
 test "parallel re-export is reachable" {
+    if (!build_options.enable_tp) return error.SkipZigTest;
+
     // Smoke test: verify parallel.zig is reachable through the public json
     // module, and exercise parallelSum end-to-end.
     const data = [_]u32{ 1, 2, 3, 4 };
