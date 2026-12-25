@@ -258,8 +258,9 @@ const Parser = struct {
         }
         self.advance();
 
-        var result: std.ArrayList(u8) = .empty;
+        var result = try self.reserveString(self.pos, self.pos, '\'');
         errdefer result.deinit(self.alloc());
+        var escape_buf: [4]u8 = undefined;
 
         while (self.peek()) |c| {
             if (c == '\'') {
@@ -287,7 +288,7 @@ const Parser = struct {
                     if (self.peek() == '\n') self.advance();
                     continue;
                 }
-                const escaped = try self.parseEscape5();
+                const escaped = try self.parseEscape5(&escape_buf);
                 try result.appendSlice(self.alloc(), escaped);
             } else {
                 const seq_len = unicode.utf8SeqLen(c) catch {
@@ -312,7 +313,7 @@ const Parser = struct {
         return error.JsonParse;
     }
 
-    fn parseEscape5(self: *Parser) ![]const u8 {
+    fn parseEscape5(self: *Parser, buf: *[4]u8) ![]const u8 {
         const c = self.peek() orelse {
             self.setError(.UnexpectedEof);
             return error.JsonParse;
@@ -338,8 +339,8 @@ const Parser = struct {
             't' => "\t",
             'v' => "\x0B", // JSON5: vertical tab
             '0' => "\x00", // JSON5: null character
-            'u' => try self.parseUnicodeEscape(),
-            'x' => try self.parseHexEscape(), // JSON5: \xNN escape
+            'u' => try self.parseUnicodeEscape(buf),
+            'x' => try self.parseHexEscape(buf), // JSON5: \xNN escape
             else => {
                 self.setError(.InvalidEscape);
                 return error.JsonParse;
@@ -347,7 +348,7 @@ const Parser = struct {
         };
     }
 
-    fn parseHexEscape(self: *Parser) ![]const u8 {
+    fn parseHexEscape(self: *Parser, buf: *[4]u8) ![]const u8 {
         if (self.pos + 2 > self.input.len) {
             self.setError(.InvalidEscape);
             return error.JsonParse;
@@ -361,7 +362,7 @@ const Parser = struct {
         self.pos += 2;
         self.col += 2;
 
-        return self.encodeEscapedScalar(byte);
+        return self.encodeEscapedScalar(byte, buf);
     }
 
     fn parseNull(self: *Parser) !Value {
@@ -445,6 +446,19 @@ const Parser = struct {
         }
     }
 
+    /// A list with room for the string at `start`, which has no escape before
+    /// `from`. Decoded, it is no longer than its raw text. Until the list is a slice,
+    /// nothing else may be allocated: only then does the arena get back what
+    /// the string does not need.
+    fn reserveString(self: *Parser, start: usize, from: usize, quote: u8) std.mem.Allocator.Error!std.ArrayList(u8) {
+        var end = from;
+        while (end < self.input.len and self.input[end] != quote) {
+            end += if (self.input[end] == '\\') 2 else 1;
+        }
+        const len = @min(end, self.input.len) - start;
+        return .initCapacity(self.alloc(), len);
+    }
+
     fn parseStringRaw(self: *Parser) ![]const u8 {
         if (self.peek() != '"') {
             self.setError(.UnexpectedToken);
@@ -478,11 +492,9 @@ const Parser = struct {
 
         // Slow path: at least one escape present. Build incrementally, but
         // reserve up front to avoid realloc churn. (PERF-0002 slow-path reserve.)
-        var result: std.ArrayList(u8) = .empty;
+        var result = try self.reserveString(body_start, first_abs, '"');
         errdefer result.deinit(self.alloc());
-        // The decoded string is at most the remaining raw byte count; reserving
-        // the distance to the first escape covers the common case in one alloc.
-        try result.ensureTotalCapacity(self.alloc(), self.input.len - body_start);
+        var escape_buf: [4]u8 = undefined;
 
         // Append the clean prefix before the first escape (validated), then fall
         // into the unified scan loop below starting at the escape.
@@ -492,7 +504,7 @@ const Parser = struct {
         while (self.peek()) |c| {
             if (c == '\\') {
                 self.advance();
-                const escaped = if (self.opts.json5) try self.parseEscape5() else try self.parseEscape();
+                const escaped = if (self.opts.json5) try self.parseEscape5(&escape_buf) else try self.parseEscape(&escape_buf);
                 try result.appendSlice(self.alloc(), escaped);
             } else if (c == '"') {
                 self.advance();
@@ -516,7 +528,8 @@ const Parser = struct {
         return error.JsonParse;
     }
 
-    fn parseEscape(self: *Parser) ![]const u8 {
+    /// `buf` is for what the escape stands for, if it is not a constant.
+    fn parseEscape(self: *Parser, buf: *[4]u8) ![]const u8 {
         const c = self.peek() orelse {
             self.setError(.UnexpectedEof);
             return error.JsonParse;
@@ -533,7 +546,7 @@ const Parser = struct {
             'n' => "\n",
             'r' => "\r",
             't' => "\t",
-            'u' => try self.parseUnicodeEscape(),
+            'u' => try self.parseUnicodeEscape(buf),
             else => {
                 self.setError(.InvalidEscape);
                 return error.JsonParse;
@@ -541,7 +554,7 @@ const Parser = struct {
         };
     }
 
-    fn parseUnicodeEscape(self: *Parser) ![]const u8 {
+    fn parseUnicodeEscape(self: *Parser, buf: *[4]u8) ![]const u8 {
         if (self.pos + 4 > self.input.len) {
             self.setError(.InvalidEscape);
             return error.JsonParse;
@@ -591,19 +604,15 @@ const Parser = struct {
             return error.JsonParse;
         }
 
-        return self.encodeEscapedScalar(codepoint);
+        return self.encodeEscapedScalar(codepoint, buf);
     }
 
-    fn encodeEscapedScalar(self: *Parser, codepoint: u21) ![]const u8 {
-        var buf: [4]u8 = undefined;
-        const len = std.unicode.utf8Encode(codepoint, &buf) catch {
+    fn encodeEscapedScalar(self: *Parser, codepoint: u21, buf: *[4]u8) ![]const u8 {
+        const len = std.unicode.utf8Encode(codepoint, buf) catch {
             self.setError(.InvalidSurrogate);
             return error.JsonParse;
         };
-
-        const result = try self.alloc().alloc(u8, len);
-        @memcpy(result, buf[0..len]);
-        return result;
+        return buf[0..len];
     }
 
     fn parseNumber(self: *Parser) !Value {
@@ -1680,5 +1689,79 @@ test "SONNY-2449: malformed numbers still report syntax errors" {
         var err = ParseError.init();
         try std.testing.expectError(error.JsonParse, parse(std.testing.allocator, input, .{ .json5 = true }, &err));
         try std.testing.expectEqual(.InvalidNumber, err.code);
+    }
+}
+
+/// `[<item>,<item>,...]`, or with `keys` `[{<item>:0},...]`.
+fn repeated(a: std.mem.Allocator, item: []const u8, n: usize, keys: bool) ![]const u8 {
+    var text: std.Io.Writer.Allocating = .init(a);
+    defer text.deinit();
+    for (0..n) |i| {
+        try text.writer.writeByte(if (i == 0) '[' else ',');
+        if (keys) try text.writer.print("{{{s}:0}}", .{item}) else try text.writer.writeAll(item);
+    }
+    try text.writer.writeByte(']');
+    return text.toOwnedSlice();
+}
+
+test "SONNY-8483: the memory for strings is linear in the input" {
+    const a = std.testing.allocator;
+    const items = [_][]const u8{
+        "\"\\u0041\"",                        "\"\\ud83d\\ude00\"",     "\"\\n\"",
+        "\"a\\u00e9\\n\\\"\\ud83d\\ude00b\"",
+        // JSON5 only
+        "'\\u0041\\n\\x41\\'\"'", "\"\\x41'\"",
+    };
+    for (items, 0..) |item, kind| {
+        errdefer std.debug.print("item: {s}\n", .{item});
+        for ([_]bool{ false, true }) |keys| {
+            const input = try repeated(a, item, 4000, keys);
+            defer a.free(input);
+            // Everything ever requested from the allocator. The rest of the
+            // input for each item would be 30 times as much.
+            const limit = 1024 * 4000;
+
+            var counter = std.testing.FailingAllocator.init(a, .{});
+            var err = ParseError.init();
+            var doc = try parse(counter.allocator(), input, .{ .json5 = kind >= 4 }, &err);
+            doc.deinit();
+            try std.testing.expect(counter.allocated_bytes <= limit);
+            if (kind >= 4) continue;
+
+            counter = .init(a, .{});
+            var jsonl_err: json.JsonlError = undefined;
+            var lines = try json.parseJsonl(counter.allocator(), input, .{}, &jsonl_err);
+            lines.deinit();
+            try std.testing.expect(counter.allocated_bytes <= limit);
+
+            if (keys) continue;
+            counter = .init(a, .{});
+            const strings = try json.unmarshal([]const []const u8, counter.allocator(), input);
+            for (strings) |s| counter.allocator().free(s);
+            counter.allocator().free(strings);
+            try std.testing.expect(counter.allocated_bytes <= limit);
+        }
+    }
+}
+
+test "SONNY-8483: a string ends at the first quote that is not escaped" {
+    const a = std.testing.allocator;
+    const good = [_]struct { input: []const u8, want: []const u8, json5: bool = false }{
+        .{ .input = "\"\\\\\"", .want = "\\" },
+        .{ .input = "\"\\\"\\\\\\\"\"", .want = "\"\\\"" },
+        .{ .input = "'\\\\'", .want = "\\", .json5 = true },
+        .{ .input = "'\"\\'\"'", .want = "\"'\"", .json5 = true },
+        .{ .input = "'a\\\r\nb'", .want = "ab", .json5 = true },
+    };
+    for (good) |case| {
+        var err = ParseError.init();
+        var doc = try parse(a, case.input, .{ .json5 = case.json5 }, &err);
+        defer doc.deinit();
+        try std.testing.expectEqualStrings(case.want, doc.root.str);
+    }
+    for ([_][]const u8{ "\"\\", "\"\\\"", "\"\\n", "'", "'\\", "'\\'", "'\\\\" }) |input| {
+        var err = ParseError.init();
+        try std.testing.expectError(error.JsonParse, parse(a, input, .{ .json5 = true }, &err));
+        try std.testing.expectEqual(.UnexpectedEof, err.code);
     }
 }
