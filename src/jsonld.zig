@@ -2368,7 +2368,9 @@ pub const Processor = struct {
             try self.spend(1 + input.obj.len / 4, frame_member.k.len);
             for (input.obj) |input_member| {
                 if (std.mem.eql(u8, frame_member.k, input_member.k)) {
-                    const framed_value = try self.frameInternal(input_member.v, frame_member.v, depth + 1);
+                    // The identifier and the types of a node stay as they are.
+                    const is_node_key = std.mem.eql(u8, frame_member.k, Keywords.id) or std.mem.eql(u8, frame_member.k, Keywords.type_kw);
+                    const framed_value = try self.frameInternal(input_member.v, if (is_node_key) .null else frame_member.v, depth + 1);
                     // Free the in-flight framed value if the key dupe or append
                     // below fails before ownership moves into `result`.
                     errdefer freeValue(self.allocator, framed_value);
@@ -2386,51 +2388,38 @@ pub const Processor = struct {
         return .{ .obj = try result.toOwnedSlice(self.allocator) };
     }
 
+    /// Whether `value` is a node with an identifier and a type that the frame
+    /// allows. Other members of a frame only choose what the output contains.
     fn matchesFrame(self: *Self, value: json.Value, frame_obj: []const json.Member) !bool {
-        try self.spend(1, 0);
+        try self.spend(1 + frame_obj.len / 4, 0);
         if (value != .obj) return false;
-
-        // Check @type constraint
-        try self.spend(frame_obj.len / 4, 0);
-        for (frame_obj) |frame_member| {
-            if (std.mem.eql(u8, frame_member.k, Keywords.type_kw)) {
-                var found = false;
-                try self.spend(1 + value.obj.len / 4, 0);
-                for (value.obj) |value_member| {
-                    if (std.mem.eql(u8, value_member.k, Keywords.type_kw)) {
-                        if (try self.valuesMatch(frame_member.v, value_member.v)) {
-                            found = true;
-                            break;
-                        }
-                    }
-                }
-                if (!found and frame_member.v != .obj) {
-                    return false;
-                }
-            }
+        for ([_][]const u8{ Keywords.id, Keywords.type_kw }) |keyword| {
+            const allowed = memberValue(frame_obj, keyword) orelse continue;
+            try self.spend(value.obj.len / 4, 0);
+            if (!try self.matchesAny(memberValue(value.obj, keyword), allowed)) return false;
         }
-
         return true;
     }
 
-    fn valuesMatch(self: *Self, a: json.Value, b: json.Value) Error!bool {
-        try self.spend(1, if (a == .str) a.str.len else 0);
-        if (@intFromEnum(a) != @intFromEnum(b)) return false;
-
-        switch (a) {
-            .null => return true,
-            .bool => |av| return av == b.bool,
-            .str => |as| return std.mem.eql(u8, as, b.str),
-            .num => |an| return std.mem.eql(u8, an.lexeme, b.num.lexeme),
-            .arr => |aa| {
-                if (aa.len != b.arr.len) return false;
-                for (aa, b.arr) |ai, bi| {
-                    if (!try self.valuesMatch(ai, bi)) return false;
-                }
-                return true;
-            },
-            .obj => return false, // Objects don't match directly
+    /// Whether `value`, one IRI or a list, has one of those that a frame
+    /// allows. An empty object allows anything, an empty list only no IRI.
+    fn matchesAny(self: *Self, value: ?json.Value, allowed: json.Value) Error!bool {
+        if (allowed == .obj) return true;
+        const found = iriList(&(value orelse json.Value{ .arr = &.{} }));
+        const wanted = iriList(&allowed);
+        if (wanted.len == 0) return found.len == 0;
+        for (wanted) |iri| {
+            for (found) |other| {
+                if (iri != .str or other != .str) return Error.ExpansionUnsupported;
+                try self.spend(1, iri.str.len);
+                if (std.mem.eql(u8, iri.str, other.str)) return true;
+            }
         }
+        return false;
+    }
+
+    fn iriList(value: *const json.Value) []const json.Value {
+        return if (value.* == .arr) value.arr else value[0..1];
     }
 
     // =========================================================================
@@ -5258,5 +5247,29 @@ test "SONNY-8483: compaction does not use names that change a value" {
             document;
         try expectOutput(.expand, with_context, "null", .{}, meaning);
         try std.testing.expectEqualStrings(want orelse return error.TestUnexpectedResult, text);
+    }
+}
+
+test "SONNY-8483: a frame selects nodes by their identifiers and types" {
+    const nodes =
+        \\[{"@id":"http://a","http://p":1},{"@id":"http://b","@type":["http://A","http://B"],"http://p":2},{"@type":"http://B","http://p":3}]
+    ;
+    for ([_][2][]const u8{
+        .{ "{\"@id\":\"http://a\",\"http://p\":{}}", "[{\"@id\":\"http://a\",\"http://p\":1}]" },
+        .{ "{\"@id\":[\"http://b\",\"http://c\"]}", "[{\"@id\":\"http://b\"}]" },
+        .{ "{\"@id\":\"http://c\",\"http://p\":{}}", "[]" },
+        .{ "{\"@type\":\"http://A\",\"http://p\":{}}", "[{\"@type\":[\"http://A\",\"http://B\"],\"http://p\":2}]" },
+        .{ "{\"@type\":[\"http://C\",\"http://B\"],\"http://p\":{}}", "[{\"@type\":[\"http://A\",\"http://B\"],\"http://p\":2},{\"@type\":\"http://B\",\"http://p\":3}]" },
+        .{ "{\"@type\":\"http://C\"}", "[]" },
+        // Both
+        .{ "{\"@id\":\"http://b\",\"@type\":\"http://A\"}", "[{\"@id\":\"http://b\",\"@type\":[\"http://A\",\"http://B\"]}]" },
+        .{ "{\"@id\":\"http://a\",\"@type\":\"http://A\"}", "[]" },
+        // Anything
+        .{ "{\"@id\":{},\"@type\":{}}", "[{\"@id\":\"http://a\"},{\"@id\":\"http://b\",\"@type\":[\"http://A\",\"http://B\"]},{\"@type\":\"http://B\"}]" },
+        // None
+        .{ "{\"@type\":[],\"http://p\":{}}", "[{\"http://p\":1}]" },
+    }) |case| {
+        errdefer std.debug.print("frame: {s}\n", .{case[0]});
+        try expectOutput(.frame, nodes, case[0], .{}, case[1]);
     }
 }

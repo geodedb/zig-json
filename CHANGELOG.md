@@ -126,6 +126,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   could only guess the result (SONNY-8483).
 - `compileSchema` refuses the keyword `dependencies` and a `$schema` of another
   draft of JSON Schema than 2020-12 (SONNY-8483).
+- `ldFrame` selects nodes by `@id`, and by every single one of their types
+  (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

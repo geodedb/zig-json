@@ -943,6 +943,10 @@ pub fn ldFrame(
 ) !Value
 ```
 
+`ldFrame` selects the nodes that have one of the identifiers in `@id` and one of
+the types in `@type`, if the frame has these members, and of each node the
+members that the frame has.
+
 ### `ldToNQuads`
 
 Convert to N-Quads format:
