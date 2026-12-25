@@ -453,6 +453,11 @@ A keyword with a value it cannot have, such as `"maxLength": -1` or
 `"required": "name"`, makes the schema invalid (`ErrorCode.SchemaInvalid`).
 Unknown keywords are ignored.
 
+The resolver is asked once for every URI that a reference needs and that `doc`
+does not define itself, even if another external schema contains a schema with
+that URI. Schemas with the same URI must be equal. Only if the resolver fails is
+one that an external schema contains used in its place.
+
 ```zig
 pub fn compileSchema(
     allocator: std.mem.Allocator,
