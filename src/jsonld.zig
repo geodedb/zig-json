@@ -2713,8 +2713,9 @@ const QuadWriter = struct {
                     for (n.digits) |c| if (!std.ascii.isDigit(c)) return Error.NQuadsUnsupported;
                     const is_double = if (datatype) |iri| std.mem.eql(u8, iri, xsd ++ "double") else false;
                     // Integers have at most 21 digits.
-                    if (!is_double and number_mod.isInteger(n) and @as(i64, @intCast(n.digits.len)) + n.exp10 <= 21) {
-                        break :blk .{ .value = try self.formatInteger(n), .datatype = datatype orelse xsd ++ "integer" };
+                    const parts = number_mod.split(n);
+                    if (!is_double and parts.isInteger() and @as(i64, @intCast(parts.len())) + parts.exp <= 21) {
+                        break :blk .{ .value = try self.formatInteger(parts), .datatype = datatype orelse xsd ++ "integer" };
                     }
                     break :blk .{ .value = try self.formatDouble(n), .datatype = datatype orelse xsd ++ "double" };
                 },
@@ -2723,16 +2724,10 @@ const QuadWriter = struct {
         });
     }
 
-    fn formatInteger(self: QuadWriter, n: json.Number) WriteError![]const u8 {
-        const end = if (n.exp10 < 0) n.digits.len - @as(usize, @intCast(-n.exp10)) else n.digits.len;
-        const digits = n.digits[0..end];
-        if (std.mem.indexOfNone(u8, digits, "0") == null) return "0";
+    fn formatInteger(self: QuadWriter, n: number_mod.Parts) WriteError![]const u8 {
+        if (n.sign == 0) return "0";
         const zeros = "0" ** 21;
-        return std.mem.concat(self.a, u8, &.{
-            if (n.sign < 0) "-" else "",
-            digits,
-            zeros[0..if (n.exp10 > 0) @intCast(n.exp10) else 0],
-        });
+        return std.mem.concat(self.a, u8, &.{ if (n.sign < 0) "-" else "", n.int, n.frac, zeros[0..@intCast(n.exp)] });
     }
 
     /// The canonical form of an xsd:double, such as 2.5E0.
@@ -5271,5 +5266,31 @@ test "SONNY-8483: a frame selects nodes by their identifiers and types" {
     }) |case| {
         errdefer std.debug.print("frame: {s}\n", .{case[0]});
         try expectOutput(.frame, nodes, case[0], .{}, case[1]);
+    }
+}
+
+test "SONNY-8483: N-Quads integers whose digits are not normalized" {
+    const a = std.testing.allocator;
+    for ([_]struct { []const u8, i32, []const u8 }{
+        .{ "0", -5, "0" },
+        .{ "000", -1, "0" },
+        .{ "0", 20, "0" },
+        .{ "1200", -2, "12" },
+        .{ "0012", 3, "12000" },
+        .{ "5", 0, "5" },
+    }) |case| {
+        const digits, const exp10, const want = case;
+        for ([_]i8{ 1, -1 }) |sign| {
+            var members = [_]json.Member{
+                .{ .k = "@id", .v = .{ .str = "http://a" } },
+                .{ .k = "http://p", .v = .{ .num = .{ .lexeme = digits, .sign = sign, .digits = digits, .exp10 = exp10 } } },
+            };
+            const text = try toNQuads(a, .{ .obj = &members }, .{});
+            defer a.free(text);
+            const minus = if (sign < 0 and !std.mem.eql(u8, want, "0")) "-" else "";
+            const quad = try std.fmt.allocPrint(a, "<http://a> <http://p> \"{s}{s}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n", .{ minus, want });
+            defer a.free(quad);
+            try std.testing.expectEqualStrings(quad, text);
+        }
     }
 }

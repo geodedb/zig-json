@@ -138,6 +138,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   null as at the end (SONNY-8483).
 - `max_validation_steps` accounts for the exponents of numbers that `multipleOf`
   divides (SONNY-8483).
+- `ldToNQuads` writes numbers whose digits are not normalized (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
