@@ -16,6 +16,10 @@ const tp = @import("thread_pool");
 var global_pool: ?tp.ThreadPool = null;
 var pool_mutex: tp.sync.Mutex = .{};
 
+/// Whether this thread runs a task of a function in this file. Functions called
+/// from there work sequentially: their tasks could wait for this thread.
+threadlocal var in_task: bool = false;
+
 /// Lazily initialize and return the process-wide thread pool.
 ///
 /// Returns an error (rather than aborting) when pool initialization fails,
@@ -26,6 +30,9 @@ var pool_mutex: tp.sync.Mutex = .{};
 /// only valid while no `deinitPool()` runs concurrently. `deinitPool()`
 /// requires quiescence — see its doc comment. The mutex here guards
 /// initialization only; it does NOT keep the pool alive across the borrow.
+///
+/// Tasks that you submit yourself must not call the parallel functions of this
+/// file: a worker that waits for other tasks can block the pool.
 pub fn getPool() !*tp.ThreadPool {
     pool_mutex.lock();
     defer pool_mutex.unlock();
@@ -80,6 +87,8 @@ const LineChunk = struct {
 };
 
 fn lineChunkTask(ctx_ptr: *anyopaque, _: *tp.TaskContext) void {
+    in_task = true;
+    defer in_task = false;
     const chunk: *LineChunk = @ptrCast(@alignCast(ctx_ptr));
     for (chunk.lines, 0..) |line, i| {
         const success = chunk.process_fn(line);
@@ -97,7 +106,7 @@ pub fn parallelProcessLines(
     std.debug.assert(lines.len == results.len);
 
     const THRESHOLD = 16;
-    if (lines.len < THRESHOLD) {
+    if (lines.len < THRESHOLD or in_task) {
         var success_count: usize = 0;
         for (lines, 0..) |line, i| {
             const success = processFn(line);
@@ -195,6 +204,8 @@ const ArrayChunkBase = struct {
 };
 
 fn arrayChunkTask(ctx_ptr: *anyopaque, _: *tp.TaskContext) void {
+    in_task = true;
+    defer in_task = false;
     const base: *ArrayChunkBase = @ptrCast(@alignCast(ctx_ptr));
     base.run_fn(ctx_ptr);
 }
@@ -209,7 +220,7 @@ pub fn parallelArrayProcess(
     std.debug.assert(elements.len == results.len);
 
     const THRESHOLD = 32;
-    if (elements.len < THRESHOLD) {
+    if (elements.len < THRESHOLD or in_task) {
         var count: usize = 0;
         for (elements, 0..) |elem, i| {
             results[i] = predicate(elem);
@@ -304,6 +315,8 @@ fn SumChunk(comptime T: type) type {
 fn makeSumTask(comptime T: type) tp.TaskFn {
     return struct {
         fn run(ctx_ptr: *anyopaque, _: *tp.TaskContext) void {
+            in_task = true;
+            defer in_task = false;
             const chunk: *SumChunk(T) = @ptrCast(@alignCast(ctx_ptr));
             var sum: T = 0;
             for (chunk.data) |v| sum += v;
@@ -313,9 +326,12 @@ fn makeSumTask(comptime T: type) tp.TaskFn {
 }
 
 /// Parallel reduce over numeric array
+///
+/// Floats are added in another order than in a loop over `data`, so the result
+/// can differ in the last digits. Integers must not overflow.
 pub fn parallelSum(comptime T: type, data: []const T) T {
     const THRESHOLD = 1024;
-    if (data.len < THRESHOLD) {
+    if (data.len < THRESHOLD or in_task) {
         var sum: T = 0;
         for (data) |v| sum += v;
         return sum;
@@ -512,4 +528,36 @@ test "parallel helpers handle exact multiples of 64 (no regression)" {
     }
     try std.testing.expectEqual(expected, parallelSum(i64, data));
     deinitPool();
+}
+
+test "parallel functions called from a predicate" {
+    const nested = struct {
+        fn count(_: u32) bool {
+            const elements: [64]u32 = @splat(2);
+            var results: [64]bool = undefined;
+            return parallelArrayProcess(u32, &elements, &results, isEven) == 64;
+        }
+        fn sum(_: []const u8) bool {
+            const data: [2048]u32 = @splat(1);
+            return parallelSum(u32, &data) == 2048;
+        }
+        fn isEven(x: u32) bool {
+            return x % 2 == 0;
+        }
+    };
+    const allocator = std.testing.allocator;
+    const n = 8192;
+    const elements = try allocator.alloc(u32, n);
+    defer allocator.free(elements);
+    @memset(elements, 0);
+    const results = try allocator.alloc(bool, n);
+    defer allocator.free(results);
+    try std.testing.expectEqual(n, parallelArrayProcess(u32, elements, results, nested.count));
+
+    const lines = try allocator.alloc([]const u8, n);
+    defer allocator.free(lines);
+    @memset(lines, "");
+    const line_results = try allocator.alloc(LineResult, n);
+    defer allocator.free(line_results);
+    try std.testing.expectEqual(n, parallelProcessLines(lines, line_results, nested.sum));
 }

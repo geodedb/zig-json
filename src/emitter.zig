@@ -11,7 +11,7 @@
 
 const std = @import("std");
 const json = @import("json.zig");
-const unicode = @import("unicode.zig");
+const output = @import("output.zig");
 const encode_mod = @import("encode.zig");
 
 const Value = json.Value;
@@ -47,19 +47,25 @@ pub fn Encoder(comptime WriterType: type) type {
         state_stack: std.ArrayList(State),
         allocator: std.mem.Allocator,
         depth: usize,
+        /// The value at the top level is complete.
+        done: bool = false,
 
         const Self = @This();
         /// Errors:
         /// - WriteFailed: underlying writer failed
         /// - InvalidState: state-machine misuse (e.g. closing an unopened
-        ///   container or a mismatched begin/end pair)
+        ///   container, a mismatched begin/end pair, a value without a key in an
+        ///   object, a key without a value or a second value at the top level)
         /// - DepthLimit: nesting in a writeValue() tree exceeded max_depth
-        const Error = error{ WriteFailed, InvalidState, DepthLimit } || std.mem.Allocator.Error;
+        /// - InvalidNumber: a number is NaN, infinite or not a number
+        const Error = error{ WriteFailed, InvalidState, DepthLimit, InvalidNumber } || std.mem.Allocator.Error;
 
         const StateKind = enum { object, array };
         const State = struct {
             kind: StateKind,
             first: bool,
+            /// A key was written and its value was not.
+            after_key: bool = false,
         };
 
         /// Initialize a new streaming encoder
@@ -80,7 +86,7 @@ pub fn Encoder(comptime WriterType: type) type {
 
         /// Begin a JSON object
         pub fn beginObject(self: *Self) Error!void {
-            try self.writeCommaIfNeeded();
+            try self.beginItem();
             try self.writer.writeByte('{');
             try self.state_stack.append(self.allocator, .{ .kind = .object, .first = true });
             self.depth += 1;
@@ -92,18 +98,19 @@ pub fn Encoder(comptime WriterType: type) type {
             const last_idx = self.state_stack.items.len - 1;
             const state = self.state_stack.items[last_idx];
             if (state.kind != .object) return error.InvalidState; // Mismatched begin/end pair
+            if (state.after_key) return error.InvalidState; // Key without a value
             self.state_stack.items.len = last_idx;
             self.depth -= 1;
             if (!state.first) {
                 try self.writeNewline();
             }
             try self.writer.writeByte('}');
-            self.markNotFirst();
+            self.endItem();
         }
 
         /// Begin a JSON array
         pub fn beginArray(self: *Self) Error!void {
-            try self.writeCommaIfNeeded();
+            try self.beginItem();
             try self.writer.writeByte('[');
             try self.state_stack.append(self.allocator, .{ .kind = .array, .first = true });
             self.depth += 1;
@@ -121,54 +128,51 @@ pub fn Encoder(comptime WriterType: type) type {
                 try self.writeNewline();
             }
             try self.writer.writeByte(']');
-            self.markNotFirst();
+            self.endItem();
         }
 
         /// Write an object key (must be inside an object)
         pub fn writeKey(self: *Self, key: []const u8) Error!void {
-            try self.writeCommaIfNeeded();
+            try self.beginKey();
             try self.writeNewline();
             try self.writeStringValue(key);
             try self.writer.writeByte(':');
             if (self.options.indent != null) try self.writer.writeByte(' ');
-            // Don't mark as not-first yet, the value will do that
-            if (self.state_stack.items.len > 0) {
-                self.state_stack.items[self.state_stack.items.len - 1].first = true;
-            }
+            self.state_stack.items[self.state_stack.items.len - 1].after_key = true;
         }
 
         /// Write a null value
         pub fn writeNull(self: *Self) Error!void {
-            try self.writeCommaIfNeeded();
+            try self.beginItem();
             try self.writer.writeAll("null");
-            self.markNotFirst();
+            self.endItem();
         }
 
         /// Write a boolean value
         pub fn writeBool(self: *Self, value: bool) Error!void {
-            try self.writeCommaIfNeeded();
+            try self.beginItem();
             try self.writer.writeAll(if (value) "true" else "false");
-            self.markNotFirst();
+            self.endItem();
         }
 
         /// Write a string value
         pub fn writeString(self: *Self, value: []const u8) Error!void {
-            try self.writeCommaIfNeeded();
+            try self.beginItem();
             try self.writeStringValue(value);
-            self.markNotFirst();
+            self.endItem();
         }
 
         /// Write an integer value
         pub fn writeInt(self: *Self, value: anytype) Error!void {
-            try self.writeCommaIfNeeded();
+            try self.beginItem();
             try self.writer.print("{d}", .{value});
-            self.markNotFirst();
+            self.endItem();
         }
 
         /// Write a float value. NaN and the infinities, which JSON cannot
         /// express, are written as null, as encode() writes them by default.
         pub fn writeFloat(self: *Self, value: anytype) Error!void {
-            try self.writeCommaIfNeeded();
+            try self.beginItem();
             if (@TypeOf(value) == comptime_int) {
                 // SONNY-2417: an integer literal has no NaN/Inf to classify;
                 // it streams as its exact digits with "{d}", as in v0.1.16.
@@ -188,14 +192,14 @@ pub fn Encoder(comptime WriterType: type) type {
                     try self.writer.writeAll(encode_mod.renderFloatLexeme(&buf, value));
                 }
             }
-            self.markNotFirst();
+            self.endItem();
         }
 
         /// Write a raw JSON value (must be valid JSON)
         pub fn writeRaw(self: *Self, raw: []const u8) Error!void {
-            try self.writeCommaIfNeeded();
+            try self.beginItem();
             try self.writer.writeAll(raw);
-            self.markNotFirst();
+            self.endItem();
         }
 
         /// Write a json.Value
@@ -207,7 +211,11 @@ pub fn Encoder(comptime WriterType: type) type {
             switch (value) {
                 .null => try self.writeNull(),
                 .bool => |b| try self.writeBool(b),
-                .num => |n| try self.writeRaw(n.lexeme),
+                .num => |n| {
+                    try self.beginItem();
+                    try output.writeNumber(self.writer, n);
+                    self.endItem();
+                },
                 .str => |s| try self.writeString(s),
                 .arr => |arr| {
                     // self.depth tracks open-container nesting; beginArray has
@@ -233,19 +241,35 @@ pub fn Encoder(comptime WriterType: type) type {
 
         // Internal helpers
 
-        fn writeCommaIfNeeded(self: *Self) Error!void {
-            if (self.state_stack.items.len > 0) {
-                const state = &self.state_stack.items[self.state_stack.items.len - 1];
-                if (!state.first) {
-                    try self.writer.writeByte(',');
-                }
+        /// Check that a value may follow, and write the comma before it.
+        fn beginItem(self: *Self) Error!void {
+            if (self.state_stack.items.len == 0) {
+                if (self.done) return error.InvalidState;
+                return;
+            }
+            const state = self.state_stack.items[self.state_stack.items.len - 1];
+            switch (state.kind) {
+                .object => if (!state.after_key) return error.InvalidState,
+                .array => if (!state.first) try self.writer.writeByte(','),
             }
         }
 
-        fn markNotFirst(self: *Self) void {
-            if (self.state_stack.items.len > 0) {
-                self.state_stack.items[self.state_stack.items.len - 1].first = false;
+        /// Check that a key may follow, and write the comma before it.
+        fn beginKey(self: *Self) Error!void {
+            if (self.state_stack.items.len == 0) return error.InvalidState;
+            const state = self.state_stack.items[self.state_stack.items.len - 1];
+            if (state.kind != .object or state.after_key) return error.InvalidState;
+            if (!state.first) try self.writer.writeByte(',');
+        }
+
+        fn endItem(self: *Self) void {
+            if (self.state_stack.items.len == 0) {
+                self.done = true;
+                return;
             }
+            const state = &self.state_stack.items[self.state_stack.items.len - 1];
+            state.first = false;
+            state.after_key = false;
         }
 
         fn writeNewline(self: *Self) Error!void {
@@ -258,87 +282,10 @@ pub fn Encoder(comptime WriterType: type) type {
         }
 
         fn writeStringValue(self: *Self, s: []const u8) Error!void {
-            try self.writer.writeByte('"');
-
-            var i: usize = 0;
-            while (i < s.len) {
-                const c = s[i];
-
-                if (c == '"') {
-                    try self.writer.writeAll("\\\"");
-                    i += 1;
-                } else if (c == '\\') {
-                    try self.writer.writeAll("\\\\");
-                    i += 1;
-                } else if (c == '\n') {
-                    try self.writer.writeAll("\\n");
-                    i += 1;
-                } else if (c == '\r') {
-                    try self.writer.writeAll("\\r");
-                    i += 1;
-                } else if (c == '\t') {
-                    try self.writer.writeAll("\\t");
-                    i += 1;
-                } else if (c == 0x08) {
-                    try self.writer.writeAll("\\b");
-                    i += 1;
-                } else if (c == 0x0C) {
-                    try self.writer.writeAll("\\f");
-                    i += 1;
-                } else if (c == '/' and self.options.escape_slash) {
-                    try self.writer.writeAll("\\/");
-                    i += 1;
-                } else if (c < 0x20) {
-                    try self.writer.writeAll("\\u00");
-                    const hex = "0123456789ABCDEF";
-                    try self.writer.writeByte(hex[(c >> 4) & 0xF]);
-                    try self.writer.writeByte(hex[c & 0xF]);
-                    i += 1;
-                } else if (c >= 0x80 and self.options.escape_non_ascii) {
-                    const seq_len = unicode.utf8SeqLen(c) catch {
-                        try self.writer.writeByte(c);
-                        i += 1;
-                        continue;
-                    };
-
-                    if (i + seq_len > s.len) {
-                        try self.writer.writeByte(c);
-                        i += 1;
-                        continue;
-                    }
-
-                    const seq = s[i..][0..seq_len];
-                    const cp = unicode.decodeUtf8(seq) catch {
-                        try self.writer.writeByte(c);
-                        i += 1;
-                        continue;
-                    };
-
-                    if (cp <= 0xFFFF) {
-                        try self.writeUnicodeEscape(@intCast(cp));
-                    } else {
-                        const hi: u16 = @intCast(((cp - 0x10000) >> 10) + 0xD800);
-                        const lo: u16 = @intCast(((cp - 0x10000) & 0x3FF) + 0xDC00);
-                        try self.writeUnicodeEscape(hi);
-                        try self.writeUnicodeEscape(lo);
-                    }
-                    i += seq_len;
-                } else {
-                    try self.writer.writeByte(c);
-                    i += 1;
-                }
-            }
-
-            try self.writer.writeByte('"');
-        }
-
-        fn writeUnicodeEscape(self: *Self, cp: u16) Error!void {
-            const hex = "0123456789ABCDEF";
-            try self.writer.writeAll("\\u");
-            try self.writer.writeByte(hex[(cp >> 12) & 0xF]);
-            try self.writer.writeByte(hex[(cp >> 8) & 0xF]);
-            try self.writer.writeByte(hex[(cp >> 4) & 0xF]);
-            try self.writer.writeByte(hex[cp & 0xF]);
+            try output.writeString(self.writer, s, .{
+                .escape_slash = self.options.escape_slash,
+                .escape_non_ascii = self.options.escape_non_ascii,
+            });
         }
     };
 }
@@ -375,7 +322,7 @@ fn emitValue(a: std.mem.Allocator, buf: *std.ArrayList(u8), v: Value, debug_mode
     switch (v) {
         .null => try buf.appendSlice(a, "null"),
         .bool => |b| try buf.appendSlice(a, if (b) "true" else "false"),
-        .num => |n| try buf.appendSlice(a, n.lexeme),
+        .num => |n| try output.writeNumber(output.ListWriter{ .allocator = a, .list = buf }, n),
         .str => |s| try emitString(a, buf, s, debug_mode),
         .arr => |arr| {
             // Bound recursion over runtime-sized, caller-built trees (and
@@ -425,87 +372,7 @@ fn emitValue(a: std.mem.Allocator, buf: *std.ArrayList(u8), v: Value, debug_mode
 }
 
 fn emitString(a: std.mem.Allocator, buf: *std.ArrayList(u8), s: []const u8, escape_non_ascii: bool) !void {
-    try buf.append(a, '"');
-
-    var i: usize = 0;
-    while (i < s.len) {
-        const c = s[i];
-
-        if (c == '"') {
-            try buf.appendSlice(a, "\\\"");
-            i += 1;
-        } else if (c == '\\') {
-            try buf.appendSlice(a, "\\\\");
-            i += 1;
-        } else if (c == '\n') {
-            try buf.appendSlice(a, "\\n");
-            i += 1;
-        } else if (c == '\r') {
-            try buf.appendSlice(a, "\\r");
-            i += 1;
-        } else if (c == '\t') {
-            try buf.appendSlice(a, "\\t");
-            i += 1;
-        } else if (c == 0x08) {
-            try buf.appendSlice(a, "\\b");
-            i += 1;
-        } else if (c == 0x0C) {
-            try buf.appendSlice(a, "\\f");
-            i += 1;
-        } else if (c < 0x20) {
-            // Control characters
-            try buf.appendSlice(a, "\\u00");
-            const hex = "0123456789ABCDEF";
-            try buf.append(a, hex[(c >> 4) & 0xF]);
-            try buf.append(a, hex[c & 0xF]);
-            i += 1;
-        } else if (c >= 0x80 and escape_non_ascii) {
-            // Non-ASCII: escape as \uXXXX
-            const seq_len = unicode.utf8SeqLen(c) catch {
-                try buf.append(a, c);
-                i += 1;
-                continue;
-            };
-
-            if (i + seq_len > s.len) {
-                try buf.append(a, c);
-                i += 1;
-                continue;
-            }
-
-            const seq = s[i..][0..seq_len];
-            const cp = unicode.decodeUtf8(seq) catch {
-                try buf.append(a, c);
-                i += 1;
-                continue;
-            };
-
-            if (cp <= 0xFFFF) {
-                try emitUnicodeEscape(a, buf, @intCast(cp));
-            } else {
-                // Surrogate pair for characters > U+FFFF
-                const hi: u16 = @intCast(((cp - 0x10000) >> 10) + 0xD800);
-                const lo: u16 = @intCast(((cp - 0x10000) & 0x3FF) + 0xDC00);
-                try emitUnicodeEscape(a, buf, hi);
-                try emitUnicodeEscape(a, buf, lo);
-            }
-            i += seq_len;
-        } else {
-            try buf.append(a, c);
-            i += 1;
-        }
-    }
-
-    try buf.append(a, '"');
-}
-
-fn emitUnicodeEscape(a: std.mem.Allocator, buf: *std.ArrayList(u8), cp: u16) !void {
-    const hex = "0123456789ABCDEF";
-    try buf.appendSlice(a, "\\u");
-    try buf.append(a, hex[(cp >> 12) & 0xF]);
-    try buf.append(a, hex[(cp >> 8) & 0xF]);
-    try buf.append(a, hex[(cp >> 4) & 0xF]);
-    try buf.append(a, hex[cp & 0xF]);
+    try output.writeString(output.ListWriter{ .allocator = a, .list = buf }, s, .{ .escape_non_ascii = escape_non_ascii });
 }
 
 test "stringify null" {
@@ -874,4 +741,110 @@ test "SONNY-2417 streaming: writeFloat of integer literals streams their exact d
     try enc.endArray();
 
     try std.testing.expectEqualStrings("[0,-7,123456789012345678901234567890]", aw.written());
+}
+
+/// `value` as each writer of the library writes it
+fn expectWritten(expected: anyerror![]const u8, value: Value) !void {
+    const allocator = std.testing.allocator;
+    var streamed: std.Io.Writer.Allocating = .init(allocator);
+    defer streamed.deinit();
+    var stream = encoder(allocator, &streamed.writer, .{});
+    defer stream.deinit();
+    const stream_result = stream.writeValue(value);
+
+    const texts = [_]anyerror![]u8{
+        stringify(allocator, value),
+        debugJson(allocator, value),
+        encode_mod.encode(allocator, value, .{}),
+        encode_mod.encode(allocator, .{value}, .{}),
+        if (stream_result) |_| allocator.dupe(u8, streamed.written()) else |err| err,
+    };
+    defer for (texts) |text| if (text) |t| allocator.free(t) else |_| {};
+    for (texts, 0..) |text, i| {
+        errdefer std.debug.print("writer {d}\n", .{i});
+        if (expected) |t| {
+            const written = try text;
+            try std.testing.expectEqualStrings(t, if (i == 3) written[1 .. written.len - 1] else written);
+        } else |err| {
+            try std.testing.expectError(err, text);
+        }
+    }
+}
+
+test "every writer writes numbers as JSON" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "0x1F", "31" }, .{ "-0x10", "-16" }, .{ "+1", "1" },  .{ ".5", "5e-1" },
+        .{ "5.", "5" },    .{ "1.50", "1.50" }, .{ "-0", "-0" }, .{ "1e+5", "1e+5" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var err = json.ParseError.init();
+        const doc = try json.parse(arena.allocator(), case[0], .{ .json5 = true }, &err);
+        try expectWritten(case[1], doc.root);
+    }
+    for ([_][]const u8{ "NaN", "Infinity", "-Infinity", "+Infinity" }) |text| {
+        var err = json.ParseError.init();
+        const doc = try json.parse(arena.allocator(), text, .{ .json5 = true }, &err);
+        try expectWritten(error.InvalidNumber, doc.root);
+    }
+    const injected: Value = .{ .num = .{ .lexeme = "1,\"admin\":true", .sign = 1, .digits = "1", .exp10 = 0 } };
+    try expectWritten("1", injected);
+    try expectWritten(error.InvalidNumber, .{ .num = .{ .lexeme = "", .sign = 1, .digits = "1]", .exp10 = 0 } });
+}
+
+test "every writer replaces invalid UTF-8" {
+    try expectWritten("\"ab\"", .{ .str = "ab" });
+    const allocator = std.testing.allocator;
+    const invalid: Value = .{ .str = "a\xff\xc0\xafb" };
+    const expected = "\"a\u{FFFD}\u{FFFD}\u{FFFD}b\"";
+    const plain = try stringify(allocator, invalid);
+    defer allocator.free(plain);
+    try std.testing.expectEqualStrings(expected, plain);
+    const encoded = try encode_mod.encode(allocator, invalid.str, .{});
+    defer allocator.free(encoded);
+    try std.testing.expectEqualStrings(expected, encoded);
+    const tree = try encode_mod.encode(allocator, invalid, .{});
+    defer allocator.free(tree);
+    try std.testing.expectEqualStrings(expected, tree);
+    const escaped = try encode_mod.encode(allocator, invalid, .{ .escape_non_ascii = true });
+    defer allocator.free(escaped);
+    try std.testing.expectEqualStrings("\"a\\uFFFD\\uFFFD\\uFFFDb\"", escaped);
+    const debug = try debugJson(allocator, invalid);
+    defer allocator.free(debug);
+    try std.testing.expectEqualStrings("\"a\\uFFFD\\uFFFD\\uFFFDb\"", debug);
+    var streamed: std.Io.Writer.Allocating = .init(allocator);
+    defer streamed.deinit();
+    var stream = encoder(allocator, &streamed.writer, .{});
+    defer stream.deinit();
+    try stream.writeString(invalid.str);
+    try std.testing.expectEqualStrings(expected, streamed.written());
+}
+
+test "streaming encoder refuses calls that would not give JSON" {
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    var enc = encoder(std.testing.allocator, &aw.writer, .{});
+    defer enc.deinit();
+
+    try std.testing.expectError(error.InvalidState, enc.writeKey("k"));
+    try enc.beginObject();
+    try std.testing.expectError(error.InvalidState, enc.writeInt(1));
+    try std.testing.expectError(error.InvalidState, enc.beginArray());
+    try enc.writeKey("k");
+    try std.testing.expectError(error.InvalidState, enc.writeKey("l"));
+    try std.testing.expectError(error.InvalidState, enc.endObject());
+    try enc.beginArray();
+    try std.testing.expectError(error.InvalidState, enc.writeKey("k"));
+    try enc.writeNull();
+    try enc.writeNull();
+    try enc.endArray();
+    try enc.writeKey("m");
+    try enc.beginObject();
+    try enc.endObject();
+    try enc.endObject();
+    try std.testing.expectError(error.InvalidState, enc.writeInt(2));
+    try std.testing.expectError(error.InvalidState, enc.writeKey("k"));
+    try std.testing.expectEqualStrings("{\"k\":[null,null],\"m\":{}}", aw.written());
 }

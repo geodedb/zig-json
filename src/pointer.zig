@@ -16,12 +16,9 @@ pub fn evaluate(root: Value, ptr: []const u8) ?Value {
     if (ptr[0] != '/') return null;
 
     var current = root;
-    var rest = ptr[1..];
-
-    while (rest.len > 0) {
-        const end = std.mem.indexOf(u8, rest, "/") orelse rest.len;
-        const raw = rest[0..end];
-
+    // An empty token is the name "", also at the end.
+    var tokens = std.mem.splitScalar(u8, ptr[1..], '/');
+    while (tokens.next()) |raw| {
         switch (current) {
             .obj => |obj| {
                 var found = false;
@@ -41,17 +38,11 @@ pub fn evaluate(root: Value, ptr: []const u8) ?Value {
                 // Array indices are bare digits in RFC 6901, so they never
                 // contain escapes -- parse the raw token directly.
                 if (std.mem.eql(u8, raw, "-")) return null; // "-" means append, not valid for read
-                const idx = std.fmt.parseInt(usize, raw, 10) catch return null;
+                const idx = parseIndex(raw) orelse return null;
                 if (idx >= arr.len) return null;
                 current = arr[idx];
             },
             else => return null,
-        }
-
-        if (end < rest.len) {
-            rest = rest[end + 1 ..];
-        } else {
-            break;
         }
     }
 
@@ -66,7 +57,7 @@ pub fn evaluate(root: Value, ptr: []const u8) ?Value {
 /// token actually contains a `~` does it walk the escape sequences. A malformed
 /// escape (trailing `~` or `~` followed by anything other than `0`/`1`) yields
 /// `error.InvalidPointer`.
-fn tokenEqualsKey(token: []const u8, key: []const u8) !bool {
+pub fn tokenEqualsKey(token: []const u8, key: []const u8) !bool {
     // Fast path: no escapes -- a direct byte comparison.
     if (std.mem.indexOfScalar(u8, token, '~') == null) {
         return std.mem.eql(u8, token, key);
@@ -95,6 +86,35 @@ fn tokenEqualsKey(token: []const u8, key: []const u8) !bool {
     }
 
     return ki == key.len;
+}
+
+/// The array index that a reference token stands for: digits without leading
+/// zeros.
+pub fn parseIndex(token: []const u8) ?usize {
+    if (token.len == 0 or (token.len > 1 and token[0] == '0')) return null;
+    for (token) |c| if (!std.ascii.isDigit(c)) return null;
+    return std.fmt.parseInt(usize, token, 10) catch null;
+}
+
+/// The key that a reference token stands for (~0 -> ~, ~1 -> /)
+pub fn unescape(token: []const u8, a: std.mem.Allocator) error{ OutOfMemory, InvalidPointer }![]u8 {
+    const key = try a.alloc(u8, token.len - std.mem.count(u8, token, "~"));
+    errdefer a.free(key);
+    var i: usize = 0;
+    for (key) |*c| {
+        c.* = token[i];
+        i += 1;
+        if (c.* != '~') continue;
+        if (i == token.len) return error.InvalidPointer;
+        c.* = switch (token[i]) {
+            '0' => '~',
+            '1' => '/',
+            else => return error.InvalidPointer,
+        };
+        i += 1;
+    }
+    if (i != token.len) return error.InvalidPointer;
+    return key;
 }
 
 /// Escape a key for use in a JSON Pointer (~ -> ~0, / -> ~1)
@@ -263,4 +283,28 @@ test "append index" {
     const result = try appendIndex("/arr", 42, std.testing.allocator);
     defer std.testing.allocator.free(result);
     try std.testing.expectEqualStrings("/arr/42", result);
+}
+
+test "evaluate pointer - empty tokens and array indexes" {
+    var err = json.ParseError.init();
+    var doc = try json.parse(std.testing.allocator,
+        \\{"":5,"b":0,"a":{"":6,"c":{"":{"":7}}},"d":[8,9]}
+    , .{}, &err);
+    defer doc.deinit();
+    const cases = [_]struct { []const u8, ?[]const u8 }{
+        .{ "/", "5" },      .{ "/a/", "6" },    .{ "/a/c//", "7" },                   .{ "/b", "0" },
+        .{ "/d/1", "9" },   .{ "/d/01", null }, .{ "/d/+1", null },                   .{ "/d/-", null },
+        .{ "/d/", null },   .{ "/d/2", null },  .{ "/b/", null },                     .{ "//", null },
+        .{ "/d/1_", null }, .{ "a", null },     .{ "/d/99999999999999999999", null },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const found = evaluate(doc.root, case[0]);
+        if (case[1]) |digits| {
+            try std.testing.expect(found != null and found.? == .num);
+            try std.testing.expectEqualStrings(digits, found.?.num.digits);
+        } else {
+            try std.testing.expect(found == null);
+        }
+    }
 }

@@ -121,6 +121,10 @@ pub fn stringify(allocator: std.mem.Allocator, value: Value) ![]u8
 
 Convert a `json.Value` to minified JSON string.
 
+Strings are written as UTF-8, with U+FFFD for invalid sequences. U+2028 and
+U+2029 are not escaped, as JSON allows; encode with `escape_non_ascii` for output
+that is embedded in a script.
+
 ### `debugJson`
 
 ```zig
@@ -534,6 +538,11 @@ pub fn applyPatch(
 ) PatchError!Value
 ```
 
+A patch that adds more nodes, bytes or levels than the parser accepts by
+default, or that needs too many steps, fails with `error.LimitExceeded`. The
+document itself does not count. `json.patch_mod.applyWithOptions` takes other
+limits (`json.patch_mod.ApplyOptions`).
+
 ### `parsePatch`
 
 ```zig
@@ -649,6 +658,8 @@ pub fn jsonpath(
 - `[start:end:step]` - Array slice
 - `[?(@.field == value)]` - Filter expression
 - `[a,b,c]` or `[0,1,2]` - Union expressions
+
+A query that visits or compares too many nodes returns `error.QueryTooComplex`.
 
 **Example**:
 
@@ -1004,11 +1015,11 @@ pub fn cborDecode(
 ### Streaming Decoder
 
 ```zig
-var decoder = json.cbor_mod.StreamingDecoder.init(allocator);
+var decoder = json.cbor_mod.StreamingDecoder.init(allocator, .{});
 defer decoder.deinit();
 
 while (have_data) {
-    try decoder.feed(chunk);
+    try decoder.addData(chunk);
 
     while (true) {
         const result = decoder.decodeNext();
@@ -1017,7 +1028,6 @@ while (have_data) {
                 // Complete value decoded
             },
             .need_data => break,
-            .done => break,
             .err => |e| return e,
         }
     }
@@ -1072,12 +1082,14 @@ pub const EncodeOptions = struct {
     escape_non_ascii: bool = false,
     escape_slash: bool = false,
     allocator: ?std.mem.Allocator = null,
+    scratch_allocator: ?std.mem.Allocator = null,
     deterministic: bool = false,
     stringify_numbers: bool = false,
     default_binary_format: BinaryFormat = .utf8,
     allow_nan_infinity: bool = false,
     format_nil_slice_as_null: bool = false,
     use_fmt_formatter: bool = false,
+    max_depth: u16 = 256,
 };
 ```
 
@@ -1149,8 +1161,13 @@ pub const CborEncodeOptions = struct {
 
 pub const CborDecodeOptions = struct {
     max_depth: u16 = 256,
-    max_bytes: usize = 8 * 1024 * 1024,
-    allow_unknown_tags: bool = true,
+    max_string_len: usize = 1024 * 1024,
+    max_nodes: u32 = 1_000_000,
+    allow_indefinite: bool = true,
+    strict: bool = false,
+    unique_keys: bool = true,
+    non_finite_as_null: bool = false,
+    max_item_len: usize = 8 * 1024 * 1024,
 };
 ```
 
@@ -1182,8 +1199,10 @@ pub const UnmarshalErrorInfo = struct {
     expected: ?[]const u8 = null,
     found: ?[]const u8 = null,
     message: []const u8,
+    found_is_copy: bool = false, // `deinit` frees `found`
 
     pub fn format(self: UnmarshalErrorInfo, allocator: std.mem.Allocator) ![]u8;
+    pub fn deinit(self: UnmarshalErrorInfo, allocator: std.mem.Allocator) void;
 };
 ```
 
@@ -1194,6 +1213,7 @@ pub const PathError = error{
     InvalidPath,
     SyntaxError,
     OutOfMemory,
+    QueryTooComplex,
 };
 ```
 
@@ -1206,6 +1226,7 @@ pub const PatchError = error{
     PathNotFound,
     TestFailed,
     OutOfMemory,
+    LimitExceeded,
 };
 ```
 
@@ -1213,11 +1234,23 @@ pub const PatchError = error{
 
 ```zig
 pub const CborError = error{
-    InvalidCbor,
-    UnsupportedType,
+    InvalidMajorType,
+    InvalidSimpleValue,
+    InvalidUtf8,
+    UnexpectedBreak,
+    NestingTooDeep,
+    StringTooLong,
+    NodeLimit,
+    ItemTooLong,
+    UnexpectedEof,
+    IntegerOverflow,
+    UnsupportedTag,
+    InvalidFloat,
+    InvalidLength,
+    InvalidString,
+    DuplicateKey,
+    TrailingData,
     OutOfMemory,
-    MaxDepthExceeded,
-    MaxBytesExceeded,
 };
 ```
 

@@ -67,8 +67,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Large objects are read in time linear in their members, whatever their names
   (SONNY-8483).
 - `readValue` and `readValueFromReader` refuse trailing commas and repeated names,
-  `skipValue` mismatched brackets, and JSON5 a comment that does not end. `parseJsonl` and its iterator return
-  `OutOfMemory`. Integer keywords of a schema can exceed 64 bits; a `multipleOf`
+  `skipValue` mismatched brackets, and JSON5 a comment that does not end.
+  `parseJsonl` and its iterator return `OutOfMemory`. Integer keywords of a schema can exceed 64 bits; a `multipleOf`
   with more digits than that fails with `ErrorCode.SchemaLimit` (SONNY-8483).
 - `ldExpand` expands types, identifiers and compact IRIs in the order of the
   JSON-LD algorithm, and applies the types and languages of terms. What it does
@@ -138,6 +138,81 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `max_validation_steps` accounts for the exponents of numbers that `multipleOf`
   divides (SONNY-8483).
 - `ldToNQuads` writes numbers whose digits are not normalized (SONNY-8483).
+- `cborEncode` writes every integer that CBOR can represent as an integer
+  (SONNY-8483).
+- Numbers from `cborDecode` are normalized like parsed ones, for floats of any
+  size. NaN and the infinities fail with `InvalidFloat`, or become null with the
+  new option `non_finite_as_null` (SONNY-8483).
+- `Timestamp` and `parseTimestamp` read the whole text, and accept only existing
+  dates in the years 0000 to 9999 of UTC. A time zone is required where the
+  format has one. Writing a timestamp outside these years fails with
+  `TimestampOutOfRange` (SONNY-8483).
+- `cborDecode` takes memory only for items that are there, and limits their
+  number with the new option `max_nodes`; more fail with `NodeLimit`
+  (SONNY-8483).
+- JSON Patch changes one copy of the document in place. `ApplyOptions` for the
+  new `patch_mod.applyWithOptions` limits what the operations may add and
+  their work; a patch above a limit fails with `LimitExceeded`. `add`, `copy`
+  and `move` replace a member of the root object, `replace` works with the path
+  `""`, and array indexes are digits without leading zeros (SONNY-8483).
+- JSON Merge Patch does not add nested `null` values, and its time grows with
+  the size of the patch and the document (SONNY-8483).
+- `diffPatch` compares numbers by value (SONNY-8483).
+- JSONPath expressions are parsed before the query, so that syntax errors do
+  not depend on the document. `$` is only valid at the start, and a path can
+  have 256 segments. All selectors work after `..` and in lists, slices can
+  have negative steps, a backslash escapes quotes in names, and filters compare
+  numbers exactly (SONNY-8483).
+- Fractions of a second in timestamps are written in the right place, also
+  before 1970 (SONNY-8483).
+- The CBOR `StreamingDecoder` buffers an item until it is complete and decodes
+  it like `Decoder`. The new option `max_item_len` limits the buffered item; a
+  longer one fails with `ItemTooLong` (SONNY-8483).
+- Decoding a CBOR map that ends after a key frees the key (SONNY-8483).
+- CBOR decoding joins the chunks of a byte string before it encodes them, and
+  refuses integers and tags of indefinite length. `cborDecode` fails with
+  `TrailingData` if data follows the item. Equal names in a map fail with
+  `DuplicateKey` unless the new option `unique_keys` is false. `writeBreak`
+  writes a break code, and diagnostic notation escapes names (SONNY-8483).
+- `toUnix`, `toUnixMs`, `toSeconds` and `toMs` return the nearest `i64`, and
+  `Duration.fromIso8601` reads negative durations (SONNY-8483).
+- `UnixTimestamp` and `UnixTimestampMs` give normalized numbers (SONNY-8483).
+- All writers write numbers as JSON, whatever notation they were read in; NaN
+  and the infinities in a `Value` fail with `InvalidNumber`. Invalid UTF-8 in
+  strings is written as U+FFFD (SONNY-8483).
+- `toValue` copies a `Value` as it is, calls `jsonMarshal`, applies all field
+  options and normalizes integers, so that its result equals the parsed output
+  of `encode` (SONNY-8483).
+- `unmarshal` copies any JSON value into fields of type `Value` and numbers into
+  fields of type `Number` (SONNY-8483).
+- `toValue` converts enum values without a name to their integer, as `encode`
+  does (SONNY-8483).
+- `UnmarshalErrorInfo.found` is a copy that stays valid after the document is
+  freed. Free `path` and `found` with the new `UnmarshalErrorInfo.deinit`
+  (SONNY-8483).
+- Inline fields get their default values, and a required field of an inline
+  struct that is missing fails with `MissingField`. `unmarshalWithInfo` fills
+  fields with the option `unknown`, and `free` frees them. If several members
+  match a field, the last one counts (SONNY-8483).
+- `unmarshal` reads integers in any notation, such as `1.0`, and fails for
+  numbers that are too large for the float type (SONNY-8483).
+- Parallel functions that are called from a predicate of a parallel function work
+  sequentially (SONNY-8483).
+- JSON Pointers can address members with the name `""`, and array indexes with a
+  sign or a leading zero are not found (SONNY-8483).
+- `encode` with `deterministic` always sorts `json.Value` objects, and
+  `use_fmt_formatter` no longer cuts long text. `encodeToWriter` needs an
+  allocator for both, see `EncodeOptions.scratch_allocator` (SONNY-8483).
+- The streaming encoder returns `InvalidState` for a value without a key in an
+  object, a key without a value and a second value at the top level
+  (SONNY-8483).
+- `debugReport` writes control characters from the instance as `\uXXXX`
+  (SONNY-8483).
+- `generateSchema` describes tagged unions as objects with the variant as their
+  member, which is what `encode` writes, and supports integers of any size
+  (SONNY-8483).
+- The unit tests build with `-Dthread-pool=false`; `json.parallel` is empty in
+  that build (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

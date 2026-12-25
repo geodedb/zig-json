@@ -16,41 +16,16 @@
 
 const std = @import("std");
 const json = @import("json.zig");
-const unicode = @import("unicode.zig");
+const output = @import("output.zig");
 const number_mod = @import("number.zig");
+const value_mod = @import("value.zig");
 
 const Value = json.Value;
 const Member = json.Member;
 const Number = json.Number;
 
-/// Free memory allocated for a Value tree
 /// Used to clean up Values returned by custom marshalers
-fn freeValue(allocator: std.mem.Allocator, value: Value) void {
-    switch (value) {
-        .null, .bool => {},
-        .num => |n| {
-            // Free lexeme and digits (digits often points into lexeme)
-            if (n.lexeme.ptr != n.digits.ptr) {
-                allocator.free(n.digits);
-            }
-            allocator.free(n.lexeme);
-        },
-        .str => |s| allocator.free(s),
-        .arr => |arr| {
-            for (arr) |item| {
-                freeValue(allocator, item);
-            }
-            allocator.free(arr);
-        },
-        .obj => |obj| {
-            for (obj) |member| {
-                allocator.free(member.k);
-                freeValue(allocator, member.v);
-            }
-            allocator.free(obj);
-        },
-    }
-}
+const freeValue = value_mod.free;
 
 /// Binary encoding format for []u8 fields
 pub const BinaryFormat = enum {
@@ -100,6 +75,11 @@ pub const EncodeOptions = struct {
     escape_slash: bool = false,
     /// Allocator for custom marshalers (optional, required only if using jsonMarshal)
     allocator: ?std.mem.Allocator = null,
+    /// Allocator for sorting and formatting. `encode` sets it to its own; if
+    /// neither this nor `allocator` is set, `encodeToWriter` returns
+    /// `error.AllocatorRequired` for `json.Value` objects to be sorted, and
+    /// `error.NoSpaceLeft` for formatted text above 4096 bytes.
+    scratch_allocator: ?std.mem.Allocator = null,
     /// Sort object keys alphabetically for deterministic output
     deterministic: bool = false,
     /// Encode all numbers as JSON strings (global setting)
@@ -137,7 +117,9 @@ pub const pretty_tab: EncodeOptions = .{ .indent = "\t" };
 pub fn encode(allocator: std.mem.Allocator, value: anytype, options: EncodeOptions) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
     errdefer aw.deinit();
-    try encodeToWriter(&aw.writer, value, options);
+    var encode_options = options;
+    if (options.scratch_allocator == null) encode_options.scratch_allocator = allocator;
+    try encodeToWriter(&aw.writer, value, encode_options);
     return aw.toOwnedSlice();
 }
 
@@ -147,6 +129,9 @@ pub fn encodeToWriter(writer: anytype, value: anytype, options: EncodeOptions) !
 }
 
 /// Convert any Zig value to a json.Value tree
+///
+/// The tree has what `encode` writes: `jsonMarshal` and the field options in
+/// `json_config` apply. It owns all its memory.
 ///
 /// Returns `error.DepthLimit` if recursion over runtime-data-driven structures
 /// (runtime `json.Value`, slices, or `*T` pointer chains) exceeds
@@ -433,110 +418,21 @@ fn encodeBinary(writer: anytype, data: []const u8, format: BinaryFormat, options
 
 /// Encode string contents (without surrounding quotes)
 fn encodeStringContents(writer: anytype, s: []const u8, options: EncodeOptions) !void {
-    var i: usize = 0;
-    while (i < s.len) {
-        const c = s[i];
-
-        if (c < 0x20) {
-            // Control characters
-            switch (c) {
-                '\n' => try writer.writeAll("\\n"),
-                '\r' => try writer.writeAll("\\r"),
-                '\t' => try writer.writeAll("\\t"),
-                0x08 => try writer.writeAll("\\b"), // backspace
-                0x0C => try writer.writeAll("\\f"), // form feed
-                else => try writer.print("\\u{X:0>4}", .{c}),
-            }
-            i += 1;
-        } else if (c == '"') {
-            try writer.writeAll("\\\"");
-            i += 1;
-        } else if (c == '\\') {
-            try writer.writeAll("\\\\");
-            i += 1;
-        } else if (c == '/' and options.escape_slash) {
-            try writer.writeAll("\\/");
-            i += 1;
-        } else if (c >= 0x80 and options.escape_non_ascii) {
-            // UTF-8 multi-byte: decode and emit \uXXXX
-            const len = std.unicode.utf8ByteSequenceLength(c) catch {
-                // Invalid UTF-8, emit replacement char
-                try writer.writeAll("\\uFFFD");
-                i += 1;
-                continue;
-            };
-            if (i + len > s.len) {
-                try writer.writeAll("\\uFFFD");
-                i += 1;
-                continue;
-            }
-            const cp = std.unicode.utf8Decode(s[i..][0..len]) catch {
-                try writer.writeAll("\\uFFFD");
-                i += 1;
-                continue;
-            };
-
-            if (cp <= 0xFFFF) {
-                try writer.print("\\u{X:0>4}", .{cp});
-            } else {
-                // Surrogate pair for characters > U+FFFF
-                const adj = cp - 0x10000;
-                const high: u16 = @intCast(0xD800 + (adj >> 10));
-                const low: u16 = @intCast(0xDC00 + (adj & 0x3FF));
-                try writer.print("\\u{X:0>4}\\u{X:0>4}", .{ high, low });
-            }
-            i += len;
-        } else {
-            // Regular character, output as-is
-            try writer.writeByte(c);
-            i += 1;
-        }
-    }
+    try output.writeStringContents(writer, s, .{ .escape_slash = options.escape_slash, .escape_non_ascii = options.escape_non_ascii });
 }
 
 /// Encode a value using its std.fmt.Formatter (format method) as a JSON string
 fn encodeFmtFormatter(writer: anytype, value: anytype, options: EncodeOptions) !void {
-    // Write opening quote
-    try writer.writeByte('"');
-
+    if (options.allocator orelse options.scratch_allocator) |allocator| {
+        const text = try std.fmt.allocPrint(allocator, "{f}", .{value});
+        defer allocator.free(text);
+        return encodeString(writer, text, options);
+    }
     // Use a buffer to capture format output, then escape it
     var buf: [4096]u8 = undefined;
     var fmt_writer: std.Io.Writer = .fixed(&buf);
-    value.format(&fmt_writer) catch {};
-    const formatted = fmt_writer.buffered();
-
-    // Escape and write the formatted output
-    for (formatted) |c| {
-        switch (c) {
-            '"' => try writer.writeAll("\\\""),
-            '\\' => try writer.writeAll("\\\\"),
-            '\n' => try writer.writeAll("\\n"),
-            '\r' => try writer.writeAll("\\r"),
-            '\t' => try writer.writeAll("\\t"),
-            0x08 => try writer.writeAll("\\b"),
-            0x0C => try writer.writeAll("\\f"),
-            '/' => {
-                if (options.escape_slash) {
-                    try writer.writeAll("\\/");
-                } else {
-                    try writer.writeByte(c);
-                }
-            },
-            else => {
-                if (c < 0x20) {
-                    try writer.writeAll("\\u00");
-                    const hex = "0123456789ABCDEF";
-                    try writer.writeByte(hex[(c >> 4) & 0xF]);
-                    try writer.writeByte(hex[c & 0xF]);
-                } else {
-                    try writer.writeByte(c);
-                }
-            },
-        }
-    }
-
-    // Write closing quote
-    try writer.writeByte('"');
+    value.format(&fmt_writer) catch return error.NoSpaceLeft;
+    try encodeString(writer, fmt_writer.buffered(), options);
 }
 
 fn encodeInt(writer: anytype, value: anytype, stringify: bool) !void {
@@ -563,7 +459,7 @@ pub const float_lexeme_buf_len = std.fmt.float.bufferSize(.decimal, f64);
 /// "{d}" into this same 347-byte bound), the result is byte-for-byte that text,
 /// which this library has always emitted (3.25 -> "3.25", 2.0 -> "2",
 /// floatMax(f64) -> its 309 digits). Consumers depend on that spelling:
-/// diffPatch compares numbers by lexeme, cborEncode encodes an integral lexeme
+/// stringify writes the lexeme, cborEncode encodes an integral lexeme
 /// as a CBOR integer, and docs/EXAMPLES.md documents it.
 ///
 /// Scientific fallback: only f80/f128 (and comptime_float, which is f128)
@@ -629,89 +525,14 @@ fn encodeFloat(writer: anytype, value: anytype, stringify: bool, allow_nan_infin
 
 fn encodeString(writer: anytype, s: []const u8, options: EncodeOptions) !void {
     try writer.writeByte('"');
-
-    var i: usize = 0;
-    while (i < s.len) {
-        const c = s[i];
-
-        if (c == '"') {
-            try writer.writeAll("\\\"");
-            i += 1;
-        } else if (c == '\\') {
-            try writer.writeAll("\\\\");
-            i += 1;
-        } else if (c == '\n') {
-            try writer.writeAll("\\n");
-            i += 1;
-        } else if (c == '\r') {
-            try writer.writeAll("\\r");
-            i += 1;
-        } else if (c == '\t') {
-            try writer.writeAll("\\t");
-            i += 1;
-        } else if (c == 0x08) {
-            try writer.writeAll("\\b");
-            i += 1;
-        } else if (c == 0x0C) {
-            try writer.writeAll("\\f");
-            i += 1;
-        } else if (c == '/' and options.escape_slash) {
-            try writer.writeAll("\\/");
-            i += 1;
-        } else if (c < 0x20) {
-            // Control characters
-            try writer.writeAll("\\u00");
-            const hex = "0123456789ABCDEF";
-            try writer.writeByte(hex[(c >> 4) & 0xF]);
-            try writer.writeByte(hex[c & 0xF]);
-            i += 1;
-        } else if (c >= 0x80 and options.escape_non_ascii) {
-            // Non-ASCII: escape as \uXXXX
-            const seq_len = unicode.utf8SeqLen(c) catch {
-                try writer.writeByte(c);
-                i += 1;
-                continue;
-            };
-
-            if (i + seq_len > s.len) {
-                try writer.writeByte(c);
-                i += 1;
-                continue;
-            }
-
-            const seq = s[i..][0..seq_len];
-            const cp = unicode.decodeUtf8(seq) catch {
-                try writer.writeByte(c);
-                i += 1;
-                continue;
-            };
-
-            if (cp <= 0xFFFF) {
-                try emitUnicodeEscape(writer, @intCast(cp));
-            } else {
-                // Surrogate pair for characters > U+FFFF
-                const hi: u16 = @intCast(((cp - 0x10000) >> 10) + 0xD800);
-                const lo: u16 = @intCast(((cp - 0x10000) & 0x3FF) + 0xDC00);
-                try emitUnicodeEscape(writer, hi);
-                try emitUnicodeEscape(writer, lo);
-            }
-            i += seq_len;
-        } else {
-            try writer.writeByte(c);
-            i += 1;
-        }
-    }
-
+    try encodeStringContents(writer, s, options);
     try writer.writeByte('"');
 }
 
-fn emitUnicodeEscape(writer: anytype, cp: u16) !void {
-    const hex = "0123456789ABCDEF";
-    try writer.writeAll("\\u");
-    try writer.writeByte(hex[(cp >> 12) & 0xF]);
-    try writer.writeByte(hex[(cp >> 8) & 0xF]);
-    try writer.writeByte(hex[(cp >> 4) & 0xF]);
-    try writer.writeByte(hex[cp & 0xF]);
+fn encodeNumber(writer: anytype, number: Number, stringify: bool) !void {
+    if (stringify) try writer.writeByte('"');
+    try output.writeNumber(writer, number);
+    if (stringify) try writer.writeByte('"');
 }
 
 fn encodeEnum(writer: anytype, value: anytype) !void {
@@ -823,13 +644,7 @@ fn encodeStruct(writer: anytype, value: anytype, options: EncodeOptions, depth: 
 
     // Special case: if the struct is json.Number, encode the lexeme
     if (T == Number) {
-        if (options.stringify_numbers) {
-            try writer.writeByte('"');
-            try writer.writeAll(value.lexeme);
-            try writer.writeByte('"');
-        } else {
-            try writer.writeAll(value.lexeme);
-        }
+        try encodeNumber(writer, value, options.stringify_numbers);
         return;
     }
 
@@ -909,7 +724,7 @@ fn encodeStructField(
                 if (options.indent != null) try writer.writeByte(' ');
                 try encodeJsonValue(writer, m.v, options, depth + 1);
             }
-        } else if (getStringHashMap(field.type, field_value)) |map| {
+        } else if (getStringHashMap(field.type, &field_value)) |map| {
             // Iterate over StringHashMap(Value)
             var iter = map.iterator();
             while (iter.next()) |entry| {
@@ -925,22 +740,7 @@ fn encodeStructField(
         return;
     }
 
-    // Determine if we should skip this field
-    const skip = blk: {
-        // Check omitempty
-        if (field_cfg.omitempty and isEmptyValue(field_value)) {
-            break :blk true;
-        }
-        // Check optional null (if not emit_null_optional_fields)
-        if (@typeInfo(field.type) == .optional) {
-            if (field_value == null and !options.emit_null_optional_fields) {
-                break :blk true;
-            }
-        }
-        break :blk false;
-    };
-
-    if (!skip) {
+    if (isFieldPresent(field_value, field_cfg, options)) {
         if (!first.*) try writer.writeByte(',');
         first.* = false;
 
@@ -1011,11 +811,11 @@ fn getMemberSlice(comptime T: type, value: T) ?[]const Member {
 }
 
 /// Check if a type is StringHashMap(Value) and return pointer to it
-fn getStringHashMap(comptime T: type, value: anytype) ?*const std.StringHashMap(Value) {
+fn getStringHashMap(comptime T: type, value: *const T) ?*const std.StringHashMap(Value) {
     const info = @typeInfo(T);
     if (info == .optional) {
-        if (value) |*v| {
-            return getStringHashMap(@TypeOf(v.*), v.*);
+        if (value.*) |*v| {
+            return getStringHashMap(@TypeOf(v.*), v);
         }
         return null;
     } else if (info == .@"struct") {
@@ -1034,7 +834,7 @@ fn getStringHashMap(comptime T: type, value: anytype) ?*const std.StringHashMap(
                     }
                 }
                 if (has_string_key and has_value_value) {
-                    return &value;
+                    return value;
                 }
             }
         }
@@ -1110,15 +910,7 @@ fn encodeJsonValue(writer: anytype, v: Value, options: EncodeOptions, depth: usi
     switch (v) {
         .null => try writer.writeAll("null"),
         .bool => |b| try writer.writeAll(if (b) "true" else "false"),
-        .num => |n| {
-            if (options.stringify_numbers) {
-                try writer.writeByte('"');
-                try writer.writeAll(n.lexeme);
-                try writer.writeByte('"');
-            } else {
-                try writer.writeAll(n.lexeme);
-            }
-        },
+        .num => |n| try encodeNumber(writer, n, options.stringify_numbers),
         .str => |s| try encodeString(writer, s, options),
         .arr => |arr| {
             try writer.writeByte('[');
@@ -1136,8 +928,8 @@ fn encodeJsonValue(writer: anytype, v: Value, options: EncodeOptions, depth: usi
             try writer.writeByte('{');
 
             // For deterministic output, sort members by key
-            if (options.deterministic and options.allocator != null and obj.len > 0) {
-                const alloc = options.allocator.?;
+            if (options.deterministic and obj.len > 1) {
+                const alloc = options.allocator orelse options.scratch_allocator orelse return error.AllocatorRequired;
                 // Create sorted index array
                 var indices = try alloc.alloc(usize, obj.len);
                 defer alloc.free(indices);
@@ -1203,6 +995,13 @@ fn toValueInternal(allocator: std.mem.Allocator, value: anytype, options: Encode
     // a clean error instead of overflowing the stack.
     if (depth >= options.max_depth) return error.DepthLimit;
 
+    if (T == Value) return value_mod.cloneBounded(allocator, value, options.max_depth - depth);
+    if (T == Number) return value_mod.clone(allocator, .{ .num = value });
+    if (comptime hasJsonMarshal(T)) return value.jsonMarshal(allocator);
+    if (comptime hasFmtFormatter(T)) {
+        if (options.use_fmt_formatter) return .{ .str = try std.fmt.allocPrint(allocator, "{f}", .{value}) };
+    }
+
     switch (info) {
         .null, .void, .undefined => return .null,
         .bool => return .{ .bool = value },
@@ -1217,13 +1016,7 @@ fn toValueInternal(allocator: std.mem.Allocator, value: anytype, options: Encode
             // to 32 characters, or a hang).
             const lexeme = try std.fmt.allocPrint(allocator, "{d}", .{value});
             errdefer allocator.free(lexeme);
-            const digits = try normalizeDigits(allocator, lexeme);
-            return .{ .num = .{
-                .lexeme = lexeme,
-                .sign = if (value < 0) -1 else 1,
-                .digits = digits,
-                .exp10 = 0,
-            } };
+            return .{ .num = try number_mod.parseNumber(lexeme, allocator) };
         },
 
         .float, .comptime_float => {
@@ -1252,21 +1045,13 @@ fn toValueInternal(allocator: std.mem.Allocator, value: anytype, options: Encode
             // 326), so the old fixed 32-byte buffer panicked (`catch
             // unreachable` on NoSpaceLeft) for large or tiny magnitudes.
             // Rendering every float as "{e}" instead would change every
-            // lexeme (1.0 -> "1e0"), which diffPatch, cborEncode and the
+            // lexeme (1.0 -> "1e0"), which stringify, cborEncode and the
             // documented output all observe. So take the lexeme from
             // renderFloatLexeme, the formatter encodeFloat uses. toValue(x)
             // then spells x exactly as encode(x) does: unchanged for every
             // value that rendered before, and valid for the rest.
             var buf: [float_lexeme_buf_len]u8 = undefined;
-            const lexeme = try allocator.dupe(u8, renderFloatLexeme(&buf, value));
-            errdefer allocator.free(lexeme);
-            const num = try number_mod.parseNumber(lexeme, allocator);
-            return .{ .num = .{
-                .lexeme = lexeme,
-                .sign = num.sign,
-                .digits = num.digits,
-                .exp10 = num.exp10,
-            } };
+            return value_mod.number(allocator, renderFloatLexeme(&buf, value));
         },
 
         .optional => {
@@ -1278,7 +1063,8 @@ fn toValueInternal(allocator: std.mem.Allocator, value: anytype, options: Encode
         },
 
         .@"enum" => {
-            const name = @tagName(value);
+            // Like encodeEnum: a value without a name is its integer.
+            const name = std.enums.tagName(T, value) orelse return toValueInternal(allocator, @intFromEnum(value), options, depth);
             return .{ .str = try allocator.dupe(u8, name) };
         },
 
@@ -1313,13 +1099,6 @@ fn toValueInternal(allocator: std.mem.Allocator, value: anytype, options: Encode
             // on Zig 0.16.0), so the default 1,000 ran out at about 250
             // fields. 64 per field leaves 16x headroom at any width.
             @setEvalBranchQuota(1_000 + 64 * s.fields.len);
-            if (T == Value) {
-                return value;
-            }
-            if (T == Number) {
-                return .{ .num = value };
-            }
-
             if (s.is_tuple) {
                 var arr = try allocator.alloc(Value, s.fields.len);
                 var built: usize = 0;
@@ -1333,81 +1112,13 @@ fn toValueInternal(allocator: std.mem.Allocator, value: anytype, options: Encode
                 }
                 return .{ .arr = arr };
             } else {
-                // Count non-null optional fields, accounting for inline fields
-                var count: usize = 0;
-                inline for (s.fields) |field| {
-                    if (field.name.len > 0 and field.name[0] == '_') continue;
-                    const field_cfg = comptime getFieldConfig(T, field.name);
-                    if (field_cfg.skip) continue;
-
-                    const fv = @field(value, field.name);
-
-                    // Handle inline fields - count nested struct's fields
-                    if (field_cfg.@"inline") {
-                        const ft_info = @typeInfo(field.type);
-                        if (ft_info == .optional) {
-                            if (fv) |actual| {
-                                count += countStructFields(@TypeOf(actual), actual, options);
-                            }
-                        } else if (ft_info == .@"struct") {
-                            count += countStructFields(field.type, fv, options);
-                        }
-                        continue;
-                    }
-
-                    if (@typeInfo(field.type) == .optional) {
-                        if (fv != null or options.emit_null_optional_fields) count += 1;
-                    } else {
-                        count += 1;
-                    }
-                }
-
-                var members = try allocator.alloc(Member, count);
-                var idx: usize = 0;
+                var members: std.ArrayList(Member) = .empty;
                 errdefer {
-                    for (members[0..idx]) |member| {
-                        allocator.free(member.k);
-                        freeValue(allocator, member.v);
-                    }
-                    allocator.free(members);
+                    for (members.items) |m| value_mod.freeMember(allocator, m);
+                    members.deinit(allocator);
                 }
-                inline for (s.fields) |field| {
-                    if (field.name.len > 0 and field.name[0] == '_') continue;
-                    const field_cfg = comptime getFieldConfig(T, field.name);
-                    if (field_cfg.skip) continue;
-
-                    const fv = @field(value, field.name);
-
-                    // Handle inline fields - flatten nested struct's members
-                    if (field_cfg.@"inline") {
-                        const ft_info = @typeInfo(field.type);
-                        if (ft_info == .optional) {
-                            if (fv) |actual| {
-                                idx = try appendStructMembers(allocator, members, idx, actual, options, depth);
-                            }
-                        } else if (ft_info == .@"struct") {
-                            idx = try appendStructMembers(allocator, members, idx, fv, options, depth);
-                        }
-                        continue;
-                    }
-
-                    // SONNY-2417: an `inline for` body cannot `continue` under
-                    // a runtime condition ("comptime control flow inside
-                    // runtime block"), so a null optional is skipped by
-                    // guarding the append instead.
-                    const present = if (@typeInfo(field.type) == .optional)
-                        fv != null or options.emit_null_optional_fields
-                    else
-                        true;
-                    if (present) {
-                        const json_name = field_cfg.name orelse field.name;
-                        members[idx].k = try allocator.dupe(u8, json_name);
-                        errdefer allocator.free(members[idx].k);
-                        members[idx].v = try toValueInternal(allocator, fv, options, depth + 1);
-                        idx += 1;
-                    }
-                }
-                return .{ .obj = members };
+                try appendStructMembers(allocator, &members, value, options, depth);
+                return .{ .obj = try members.toOwnedSlice(allocator) };
             }
         },
 
@@ -1440,7 +1151,7 @@ fn toValueInternal(allocator: std.mem.Allocator, value: anytype, options: Encode
                         return .null;
                     }
                     if (ptr.child == u8) {
-                        return .{ .str = try allocator.dupe(u8, value) };
+                        return .{ .str = try binaryText(allocator, value, options.default_binary_format) };
                     } else {
                         var vals = try allocator.alloc(Value, value.len);
                         var built: usize = 0;
@@ -1471,58 +1182,17 @@ fn toValueInternal(allocator: std.mem.Allocator, value: anytype, options: Encode
     }
 }
 
-/// Count the number of members a struct will produce (for inline field counting)
-fn countStructFields(comptime T: type, value: T, options: EncodeOptions) usize {
-    const s = @typeInfo(T).@"struct";
-    var count: usize = 0;
-
-    inline for (s.fields) |field| {
-        if (field.name.len > 0 and field.name[0] == '_') continue;
-        const field_cfg = comptime getFieldConfig(T, field.name);
-        if (field_cfg.skip) continue;
-
-        const fv = @field(value, field.name);
-
-        // Handle nested inline fields recursively
-        if (field_cfg.@"inline") {
-            const ft_info = @typeInfo(field.type);
-            if (ft_info == .optional) {
-                if (fv) |actual| {
-                    count += countStructFields(@TypeOf(actual), actual, options);
-                }
-            } else if (ft_info == .@"struct") {
-                count += countStructFields(field.type, fv, options);
-            }
-            continue;
-        }
-
-        if (@typeInfo(field.type) == .optional) {
-            if (fv != null or options.emit_null_optional_fields) count += 1;
-        } else {
-            count += 1;
-        }
-    }
-    return count;
-}
-
-/// Append struct fields as members to the given slice (for inline field flattening)
+/// Append the fields of a struct as members, as `encodeStructField` writes them
 fn appendStructMembers(
     allocator: std.mem.Allocator,
-    members: []Member,
-    start_idx: usize,
+    members: *std.ArrayList(Member),
     value: anytype,
     options: EncodeOptions,
     depth: u16,
-) !usize {
+) anyerror!void {
     const T = @TypeOf(value);
     const s = @typeInfo(T).@"struct";
-    var idx = start_idx;
-    errdefer {
-        for (members[start_idx..idx]) |member| {
-            allocator.free(member.k);
-            freeValue(allocator, member.v);
-        }
-    }
+    @setEvalBranchQuota(1_000 + 64 * s.fields.len);
 
     inline for (s.fields) |field| {
         if (field.name.len > 0 and field.name[0] == '_') continue;
@@ -1531,45 +1201,86 @@ fn appendStructMembers(
 
         const fv = @field(value, field.name);
 
-        // Handle nested inline fields recursively (flattened, same depth)
         if (field_cfg.@"inline") {
+            // Flatten the nested struct's members (same depth)
             const ft_info = @typeInfo(field.type);
             if (ft_info == .optional) {
-                if (fv) |actual| {
-                    idx = try appendStructMembers(allocator, members, idx, actual, options, depth);
-                }
+                if (fv) |actual| try appendStructMembers(allocator, members, actual, options, depth);
             } else if (ft_info == .@"struct") {
-                idx = try appendStructMembers(allocator, members, idx, fv, options, depth);
+                try appendStructMembers(allocator, members, fv, options, depth);
             }
-            continue;
-        }
-
-        // SONNY-2417: guard the append; see toValueInternal's member loop.
-        const present = if (@typeInfo(field.type) == .optional)
-            fv != null or options.emit_null_optional_fields
-        else
-            true;
-        if (present) {
-            const json_name = field_cfg.name orelse field.name;
-            members[idx].k = try allocator.dupe(u8, json_name);
-            errdefer allocator.free(members[idx].k);
-            members[idx].v = try toValueInternal(allocator, fv, options, depth + 1);
-            idx += 1;
+        } else if (field_cfg.unknown) {
+            if (getMemberSlice(field.type, fv)) |captured| {
+                for (captured) |m| try appendMember(allocator, members, m.k, m.v, .{}, options, depth + 1);
+            } else if (getStringHashMap(field.type, &fv)) |map| {
+                var iter = map.iterator();
+                while (iter.next()) |entry| {
+                    try appendMember(allocator, members, entry.key_ptr.*, entry.value_ptr.*, .{}, options, depth + 1);
+                }
+            }
+        } else if (isFieldPresent(fv, field_cfg, options)) {
+            try appendMember(allocator, members, field_cfg.name orelse field.name, fv, field_cfg, options, depth + 1);
         }
     }
-    return idx;
 }
 
-fn normalizeDigits(allocator: std.mem.Allocator, lexeme: []const u8) ![]const u8 {
-    var start: usize = 0;
-    if (lexeme.len > 0 and lexeme[0] == '-') {
-        start = 1;
+fn appendMember(
+    allocator: std.mem.Allocator,
+    members: *std.ArrayList(Member),
+    name: []const u8,
+    value: anytype,
+    comptime field_cfg: FieldConfig,
+    options: EncodeOptions,
+    depth: u16,
+) anyerror!void {
+    const T = @TypeOf(value);
+    try members.ensureUnusedCapacity(allocator, 1);
+    const key = try allocator.dupe(u8, name);
+    errdefer allocator.free(key);
+    const converted = if (field_cfg.stringify)
+        try toStringified(allocator, value, options, depth)
+    else if (field_cfg.binary_format != null and comptime isByteSlice(T))
+        Value{ .str = try binaryText(allocator, value, field_cfg.binary_format.?) }
+    else
+        try toValueInternal(allocator, value, options, depth);
+    members.appendAssumeCapacity(.{ .k = key, .v = converted });
+}
+
+/// Whether a field is written at all
+fn isFieldPresent(value: anytype, comptime field_cfg: FieldConfig, options: EncodeOptions) bool {
+    if (field_cfg.omitempty and isEmptyValue(value)) return false;
+    if (@typeInfo(@TypeOf(value)) == .optional) return value != null or options.emit_null_optional_fields;
+    return true;
+}
+
+fn isByteSlice(comptime T: type) bool {
+    const info = @typeInfo(T);
+    return info == .pointer and info.pointer.size == .slice and info.pointer.child == u8;
+}
+
+/// Counterpart of `encodeStringified`
+fn toStringified(allocator: std.mem.Allocator, value: anytype, options: EncodeOptions, depth: u16) anyerror!Value {
+    switch (@typeInfo(@TypeOf(value))) {
+        .int, .comptime_int, .float, .comptime_float => {
+            const number = try toValueInternal(allocator, value, options, depth);
+            if (number != .num) return number;
+            defer freeValue(allocator, number);
+            return .{ .str = try allocator.dupe(u8, number.num.lexeme) };
+        },
+        .optional => return if (value) |v| toStringified(allocator, v, options, depth) else .null,
+        else => return toValueInternal(allocator, value, options, depth),
     }
-    // Strip leading zeros but keep at least one digit
-    while (start < lexeme.len - 1 and lexeme[start] == '0') {
-        start += 1;
-    }
-    return allocator.dupe(u8, lexeme[start..]);
+}
+
+/// The text that `encodeBinary` writes between the quotes
+fn binaryText(allocator: std.mem.Allocator, data: []const u8, format: BinaryFormat) ![]u8 {
+    if (format == .utf8) return allocator.dupe(u8, data);
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    // Only the allocation can fail.
+    encodeBinary(&aw.writer, data, format, .{}) catch return error.OutOfMemory;
+    const quoted = aw.written();
+    return allocator.dupe(u8, quoted[1 .. quoted.len - 1]);
 }
 
 // ============================================================================
@@ -2153,9 +1864,8 @@ test "SONNY-2405 float: docs/EXAMPLES.md custom marshaler output is unchanged" {
     try std.testing.expectEqualStrings("[1,2,3]", out);
 }
 
-// diffPatch compares numbers by lexeme (patch.zig valuesEqual), so a toValue
-// float spelled differently from the parsed text shows up as a spurious
-// "replace".
+// diffPatch compares numbers by value, so toValue must give the value that the
+// parser reads from the text.
 test "SONNY-2405 float: diffPatch sees no change between parsed JSON and toValue of the same floats" {
     const a = std.testing.allocator;
     const Rec = struct { x: f64, n: i32 };
@@ -2248,8 +1958,6 @@ fn expectIntegerLexeme(value: anytype, expected: []const u8) !void {
     try std.testing.expectEqualStrings(expected, v.num.lexeme);
     const negative = expected[0] == '-';
     try std.testing.expectEqual(@as(i8, if (negative) -1 else 1), v.num.sign);
-    try std.testing.expectEqualStrings(expected[@intFromBool(negative)..], v.num.digits);
-    try std.testing.expectEqual(@as(i32, 0), v.num.exp10);
 
     const s = try encode(a, value, .{});
     defer a.free(s);
@@ -2260,6 +1968,8 @@ fn expectIntegerLexeme(value: anytype, expected: []const u8) !void {
     defer doc.deinit();
     try std.testing.expect(doc.root == .num);
     try std.testing.expectEqualStrings(expected, doc.root.num.lexeme);
+    try std.testing.expectEqualStrings(doc.root.num.digits, v.num.digits);
+    try std.testing.expectEqual(doc.root.num.exp10, v.num.exp10);
 }
 
 // SONNY-2405: toValue formatted integers into a fixed 32-byte buffer and
@@ -3571,4 +3281,113 @@ test "SONNY-2449: partial toValue trees release all built members" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+}
+
+fn expectSameAsParsed(input: anytype, options: EncodeOptions) !void {
+    const allocator = std.testing.allocator;
+    const value = try toValue(allocator, input, options);
+    defer freeValue(allocator, value);
+    var with_allocator = options;
+    with_allocator.allocator = allocator;
+    const text = try encode(allocator, input, with_allocator);
+    defer allocator.free(text);
+    errdefer std.debug.print("{s}\n", .{text});
+    var err = json.ParseError.init();
+    var doc = try json.parse(allocator, text, .{}, &err);
+    defer doc.deinit();
+    try std.testing.expect(value.eql(doc.root));
+    if (value == .num) {
+        try std.testing.expectEqualStrings(doc.root.num.digits, value.num.digits);
+        try std.testing.expectEqual(doc.root.num.exp10, value.num.exp10);
+    }
+}
+
+test "toValue gives what encode writes" {
+    const Time = @import("time.zig").Timestamp;
+    const Inner = struct {
+        const json_config = .{ .c = FieldConfig{ .name = "see" } };
+        c: u8 = 7,
+        d: ?u8 = null,
+    };
+    const Tagged = struct {
+        const json_config = .{
+            .hex = FieldConfig{ .binary_format = .hex },
+            .text = FieldConfig{ .stringify = true },
+            .maybe = FieldConfig{ .stringify = true },
+            .gone = FieldConfig{ .omitempty = true },
+            .kept = FieldConfig{ .omitempty = true },
+            .in = FieldConfig{ .@"inline" = true },
+            .extra = FieldConfig{ .unknown = true },
+            .secret = FieldConfig{ .skip = true },
+        };
+        hex: []const u8 = "\x01\xff",
+        text: i32 = -5,
+        maybe: ?f64 = 1.5,
+        gone: []const u8 = "",
+        kept: u8 = 1,
+        in: Inner = .{},
+        extra: []const Member = &.{.{ .k = "more", .v = .{ .str = "x" } }},
+        secret: u8 = 1,
+        at: Time = Time.fromUnix(1_700_000_000),
+        any: Value = .{ .str = "hello" },
+        num: Number = .{ .lexeme = "100", .sign = 1, .digits = "1", .exp10 = 2 },
+    };
+    try expectSameAsParsed(@as(u32, 100), .{});
+    try expectSameAsParsed(@as(i64, -1_200), .{});
+    try expectSameAsParsed(@as(u8, 0), .{});
+    try expectSameAsParsed(@as(f64, 2500.0), .{});
+    try expectSameAsParsed(Value{ .str = "x" }, .{});
+    try expectSameAsParsed([_]Value{ .null, .{ .bool = true } }, .{});
+    try expectSameAsParsed(Tagged{}, .{});
+    try expectSameAsParsed(Tagged{}, .{ .emit_null_optional_fields = true });
+    try expectSameAsParsed(@as(?*const Tagged, &.{}), .{});
+}
+
+const AllocationInput = struct {
+    a: u32 = 100,
+    b: []const u8 = "text",
+    c: Value = .{ .str = "x" },
+    d: union(enum) { circle: struct { r: u8 }, none } = .{ .circle = .{ .r = 3 } },
+    e: [2]f64 = .{ 1.5, 2 },
+};
+
+fn toValueUnderTest(allocator: std.mem.Allocator, input: AllocationInput) !void {
+    freeValue(allocator, try toValue(allocator, input, .{}));
+}
+
+test "toValue frees everything when memory runs out" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, toValueUnderTest, .{AllocationInput{}});
+}
+
+test "toValue of an enum value without a name" {
+    const Level = enum(u8) { low = 1, _ };
+    try expectSameAsParsed([_]Level{ .low, @enumFromInt(90) }, .{});
+}
+
+test "encode sorts objects without an allocator in the options" {
+    const allocator = std.testing.allocator;
+    var members = [_]Member{ .{ .k = "b", .v = .null }, .{ .k = "a", .v = .null } };
+    const text = try encode(allocator, Value{ .obj = &members }, .{ .deterministic = true });
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("{\"a\":null,\"b\":null}", text);
+
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    try std.testing.expectError(error.AllocatorRequired, encodeToWriter(&aw.writer, Value{ .obj = &members }, .{ .deterministic = true }));
+}
+
+test "encode writes formatted text of any length" {
+    const allocator = std.testing.allocator;
+    const Long = struct {
+        pub fn format(_: @This(), writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            try writer.splatByteAll('x', 5000);
+        }
+    };
+    const text = try encode(allocator, Long{}, .{ .use_fmt_formatter = true });
+    defer allocator.free(text);
+    try std.testing.expectEqual(5002, text.len);
+
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    try std.testing.expectError(error.NoSpaceLeft, encodeToWriter(&aw.writer, Long{}, .{ .use_fmt_formatter = true }));
 }
