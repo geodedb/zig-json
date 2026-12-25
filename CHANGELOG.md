@@ -85,6 +85,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   256 KiB or more, and to more in a smaller one (SONNY-8483).
 - `unevaluatedProperties` and `unevaluatedItems` take into account what
   subschemas for the same value have evaluated, and nothing else (SONNY-8483).
+- `max_validation_steps` accounts for the length of all numbers that are
+  compared (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
