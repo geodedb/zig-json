@@ -1051,7 +1051,8 @@ fn toValueInternal(allocator: std.mem.Allocator, value: anytype, options: Encode
         },
 
         .@"enum" => {
-            const name = @tagName(value);
+            // Like encodeEnum: a value without a name is its integer.
+            const name = std.enums.tagName(T, value) orelse return toValueInternal(allocator, @intFromEnum(value), options, depth);
             return .{ .str = try allocator.dupe(u8, name) };
         },
 
@@ -3345,4 +3346,9 @@ fn toValueUnderTest(allocator: std.mem.Allocator, input: AllocationInput) !void 
 
 test "toValue frees everything when memory runs out" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, toValueUnderTest, .{AllocationInput{}});
+}
+
+test "toValue of an enum value without a name" {
+    const Level = enum(u8) { low = 1, _ };
+    try expectSameAsParsed([_]Level{ .low, @enumFromInt(90) }, .{});
 }
