@@ -61,6 +61,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cborDecode` takes memory only for items that are there, and limits their
   number with the new option `max_nodes`; more fail with `NodeLimit`
   (SONNY-8483).
+- JSON Patch changes one copy of the document in place. `ApplyOptions` for the
+  new `patch_mod.applyWithOptions` limits what the operations may add and
+  their work; a patch above a limit fails with `LimitExceeded`. `add`, `copy`
+  and `move` replace a member of the root object, `replace` works with the path
+  `""`, and array indexes are digits without leading zeros (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
