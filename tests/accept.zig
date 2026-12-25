@@ -301,3 +301,68 @@ test "value equality" {
     // Objects with same content (different order) should be equal
     try std.testing.expect(doc1.root.eql(doc2.root));
 }
+
+test "SONNY-8483: every module accepts the nesting that the parser accepts" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var err = json.ParseError.init();
+
+    const text = "[" ** 256 ++ "1" ++ "]" ** 256;
+    const doc = try json.parse(a, text, .{}, &err);
+    try std.testing.expectEqualStrings(text, try json.stringify(a, doc.root));
+    try std.testing.expectEqualStrings(text, try json.encode(a, doc.root, .{}));
+    try std.testing.expect(doc.root.eql(try json.toValue(a, doc.root, .{})));
+    const bytes = try json.cborEncode(a, doc.root, .{});
+    try std.testing.expect(doc.root.eql(try json.cborDecode(a, bytes, .{})));
+
+    const deeper: json.Value = .{ .arr = try a.dupe(json.Value, &.{doc.root}) };
+    try std.testing.expectError(error.DepthLimit, json.stringify(a, deeper));
+    try std.testing.expectError(error.DepthLimit, json.encode(a, deeper, .{}));
+    try std.testing.expectError(error.DepthLimit, json.toValue(a, deeper, .{}));
+}
+
+test "SONNY-8483: a schema decides the same on decoded CBOR and on JSON" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var err = json.ParseError.init();
+    const values = [_][]const u8{ "1", "1.5", "100", "-3", "0", "1e2", "18446744073709551615", "\"a\"", "[1,1.0]", "{\"a\":[1]}", "null" };
+    for ([_][]const u8{
+        "{\"type\":\"integer\"}",
+        "{\"multipleOf\":0.5}",
+        "{\"multipleOf\":3}",
+        "{\"enum\":[100,1.5,{\"a\":[1.0]}]}",
+        "{\"minimum\":1,\"exclusiveMaximum\":100}",
+        "{\"uniqueItems\":true}",
+    }) |text| {
+        const schema_doc = try json.parse(a, text, .{}, &err);
+        const schema = try json.compileSchema(a, &schema_doc, .{}, null, &err);
+        for (values) |value| {
+            errdefer std.debug.print("{s} with {s}\n", .{ value, text });
+            const doc = try json.parse(a, value, .{}, &err);
+            const decoded = try json.cborDecode(a, try json.cborEncode(a, doc.root, .{}), .{});
+            try std.testing.expectEqual(
+                (try json.validate(a, &schema, doc.root, .{})).ok,
+                (try json.validate(a, &schema, decoded, .{})).ok,
+            );
+        }
+    }
+}
+
+test "SONNY-8483: an encoded value is valid for its generated schema" {
+    const Color = enum { red, green };
+    const Item = struct { name: []const u8, tags: []const []const u8, weight: f64, color: Color, parent: ?u32 = null };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var err = json.ParseError.init();
+
+    const text = try json.stringify(a, try json.generateSchema(Item, a, .{}));
+    const schema_doc = try json.parse(a, text, .{}, &err);
+    const schema = try json.compileSchema(a, &schema_doc, .{}, null, &err);
+    const item: Item = .{ .name = "x", .tags = &.{ "a", "b" }, .weight = 1.5, .color = .green };
+    try std.testing.expect((try json.validate(a, &schema, try json.toValue(a, item, .{}), .{})).ok);
+    const wrong = try json.parse(a, "{\"name\":1,\"tags\":[],\"weight\":1,\"color\":\"red\"}", .{}, &err);
+    try std.testing.expect(!(try json.validate(a, &schema, wrong.root, .{})).ok);
+}
