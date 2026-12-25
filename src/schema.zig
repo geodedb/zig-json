@@ -491,19 +491,19 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, limits: *Co
                 } else if (std.mem.eql(u8, m.k, "enum")) {
                     if (m.v == .arr) node.enum_vals = m.v.arr;
                 } else if (std.mem.eql(u8, m.k, "minimum")) {
-                    if (m.v == .num) node.minimum = m.v.num;
+                    if (m.v == .num) node.minimum = try parseNumberKeyword(m.v.num, err);
                 } else if (std.mem.eql(u8, m.k, "maximum")) {
-                    if (m.v == .num) node.maximum = m.v.num;
+                    if (m.v == .num) node.maximum = try parseNumberKeyword(m.v.num, err);
                 } else if (std.mem.eql(u8, m.k, "exclusiveMinimum")) {
-                    if (m.v == .num) node.exclusive_minimum = m.v.num;
+                    if (m.v == .num) node.exclusive_minimum = try parseNumberKeyword(m.v.num, err);
                 } else if (std.mem.eql(u8, m.k, "exclusiveMaximum")) {
-                    if (m.v == .num) node.exclusive_maximum = m.v.num;
+                    if (m.v == .num) node.exclusive_maximum = try parseNumberKeyword(m.v.num, err);
                 } else if (std.mem.eql(u8, m.k, "multipleOf")) {
-                    if (m.v == .num) node.multiple_of = m.v.num;
+                    if (m.v == .num) node.multiple_of = try parseNumberKeyword(m.v.num, err);
                 } else if (std.mem.eql(u8, m.k, "minLength")) {
-                    if (m.v == .num) node.min_length = parseIntKeyword(m.v.num);
+                    if (m.v == .num) node.min_length = try parseIntKeyword(m.v.num, err);
                 } else if (std.mem.eql(u8, m.k, "maxLength")) {
-                    if (m.v == .num) node.max_length = parseIntKeyword(m.v.num);
+                    if (m.v == .num) node.max_length = try parseIntKeyword(m.v.num, err);
                 } else if (std.mem.eql(u8, m.k, "pattern")) {
                     if (m.v == .str) {
                         const re = try a.create(regex_mod.Regex);
@@ -517,9 +517,9 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, limits: *Co
                 } else if (std.mem.eql(u8, m.k, "format")) {
                     if (m.v == .str) node.format = try a.dupe(u8, m.v.str);
                 } else if (std.mem.eql(u8, m.k, "minItems")) {
-                    if (m.v == .num) node.min_items = parseIntKeyword(m.v.num);
+                    if (m.v == .num) node.min_items = try parseIntKeyword(m.v.num, err);
                 } else if (std.mem.eql(u8, m.k, "maxItems")) {
-                    if (m.v == .num) node.max_items = parseIntKeyword(m.v.num);
+                    if (m.v == .num) node.max_items = try parseIntKeyword(m.v.num, err);
                 } else if (std.mem.eql(u8, m.k, "uniqueItems")) {
                     if (m.v == .bool) node.unique_items = m.v.bool;
                 } else if (std.mem.eql(u8, m.k, "items")) {
@@ -538,13 +538,13 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, limits: *Co
                     const loc = try pointer.append(location, "contains", a);
                     node.contains = try compileNode(a, m.v, loc, limits, err, sdepth + 1);
                 } else if (std.mem.eql(u8, m.k, "minContains")) {
-                    if (m.v == .num) node.min_contains = parseIntKeyword(m.v.num);
+                    if (m.v == .num) node.min_contains = try parseIntKeyword(m.v.num, err);
                 } else if (std.mem.eql(u8, m.k, "maxContains")) {
-                    if (m.v == .num) node.max_contains = parseIntKeyword(m.v.num);
+                    if (m.v == .num) node.max_contains = try parseIntKeyword(m.v.num, err);
                 } else if (std.mem.eql(u8, m.k, "minProperties")) {
-                    if (m.v == .num) node.min_properties = parseIntKeyword(m.v.num);
+                    if (m.v == .num) node.min_properties = try parseIntKeyword(m.v.num, err);
                 } else if (std.mem.eql(u8, m.k, "maxProperties")) {
-                    if (m.v == .num) node.max_properties = parseIntKeyword(m.v.num);
+                    if (m.v == .num) node.max_properties = try parseIntKeyword(m.v.num, err);
                 } else if (std.mem.eql(u8, m.k, "required")) {
                     if (m.v == .arr) {
                         var req: std.ArrayList([]const u8) = .empty;
@@ -691,6 +691,12 @@ fn regexCompileError(e: error{ InvalidPattern, OutOfMemory, WorkLimit }, err: *P
     }
 }
 
+/// JSON5 and CBOR have numbers that are not finite. They are no bounds.
+fn parseNumberKeyword(n: Number, err: *ParseError) error{JsonParse}!Number {
+    if (number_mod.split(n).kind != .finite) return invalidSchema(err);
+    return n;
+}
+
 /// Parse a JSON Schema numeric keyword that must be a non-negative integer
 /// (minItems, maxItems, minLength, maxLength, minProperties, maxProperties,
 /// minContains, maxContains).
@@ -702,31 +708,20 @@ fn regexCompileError(e: error{ InvalidPattern, OutOfMemory, WorkLimit }, err: *P
 /// a wrong bound (the old behavior returned 0, turning the constraint into a
 /// no-op or an incorrect limit), we return `null` so the caller leaves the
 /// keyword unset and the constraint is simply not applied.
-fn parseIntKeyword(n: Number) ?u64 {
-    // Negative values are not valid non-negative integers.
-    if (n.sign < 0) {
-        // The normalized zero is always +0, so a negative sign means a real
-        // negative magnitude.
-        return null;
-    }
+fn parseIntKeyword(n: Number, err: *ParseError) error{JsonParse}!?u64 {
+    const parts = number_mod.split(n);
+    if (parts.kind != .finite) return invalidSchema(err);
+    // Negative values and fractional ones (e.g. 1.5) are not valid bounds.
+    if (parts.sign < 0 or parts.exp < 0) return null;
 
-    // Reject fractional values (e.g. 1.5): a non-integer is not a valid bound.
-    if (!number_mod.isInteger(n)) return null;
-
-    // digits * 10^exp10, with exp10 >= -leadingFractionalZeros. Because the
-    // value is an integer, any negative exp10 only cancels trailing zeros in
-    // `digits`; build the integer magnitude with overflow checks.
-    var value: u64 = std.fmt.parseInt(u64, n.digits, 10) catch return null;
-
-    var exp = n.exp10;
-    // Negative exponent on an integer means `digits` has trailing zeros that
-    // the exponent removes; divide them back out exactly.
-    while (exp < 0) : (exp += 1) {
-        // isInteger guarantees value % 10 == 0 here, but guard defensively.
-        if (value % 10 != 0) return null;
-        value /= 10;
-    }
-    // Positive exponent scales the magnitude up; do so with overflow checks.
+    // Build the integer magnitude with overflow checks.
+    var value: u64 = 0;
+    for ([_][]const u8{ parts.int, parts.frac }) |digits| for (digits) |c| {
+        value = std.math.mul(u64, value, 10) catch return null;
+        value = std.math.add(u64, value, c -% '0') catch return null;
+    };
+    if (value == 0) return 0;
+    var exp = parts.exp;
     while (exp > 0) : (exp -= 1) {
         value = std.math.mul(u64, value, 10) catch return null;
     }
@@ -1259,27 +1254,29 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
         // A comparison ends at the last digit of either number; `multipleOf`
         // divides digit by digit.
         try ctx.spend(num.digits.len / if (node.multiple_of == null) @as(u64, 16) else 2);
+        // Infinity and NaN fail every numeric keyword.
+        const finite = number_mod.split(num).kind == .finite;
 
         if (node.minimum) |min| {
-            if (number_mod.compare(num, min) < 0) {
+            if (!finite or number_mod.compare(num, min) < 0) {
                 try ctx.addError(inst_ptr, node.location, "minimum", "must be >= minimum");
             }
         }
 
         if (node.maximum) |max| {
-            if (number_mod.compare(num, max) > 0) {
+            if (!finite or number_mod.compare(num, max) > 0) {
                 try ctx.addError(inst_ptr, node.location, "maximum", "exceeds maximum");
             }
         }
 
         if (node.exclusive_minimum) |min| {
-            if (number_mod.compare(num, min) <= 0) {
+            if (!finite or number_mod.compare(num, min) <= 0) {
                 try ctx.addError(inst_ptr, node.location, "exclusiveMinimum", "must be > exclusiveMinimum");
             }
         }
 
         if (node.exclusive_maximum) |max| {
-            if (number_mod.compare(num, max) >= 0) {
+            if (!finite or number_mod.compare(num, max) >= 0) {
                 try ctx.addError(inst_ptr, node.location, "exclusiveMaximum", "must be < exclusiveMaximum");
             }
         }
@@ -3111,4 +3108,41 @@ test "SONNY-8483: a dynamic reference leads to the outermost resource entered" {
         defer inst.deinit();
         try std.testing.expectEqual(case[1], try verdict(schema_json, inst.root, .{}));
     }
+}
+
+test "SONNY-8483: numbers that are not finite fail every numeric keyword" {
+    const a = std.testing.allocator;
+    const keywords = [_][]const u8{
+        "\"type\":\"integer\"",      "\"minimum\":-5",   "\"maximum\":1000000000", "\"exclusiveMinimum\":-5",
+        "\"exclusiveMaximum\":1e30", "\"multipleOf\":1",
+    };
+    for (keywords) |keyword| {
+        const schema_json = try std.fmt.allocPrint(a, "{{{s}}}", .{keyword});
+        defer a.free(schema_json);
+        for ([_][]const u8{ "Infinity", "-Infinity", "NaN" }) |text| {
+            errdefer std.debug.print("{s} {s}\n", .{ keyword, text });
+            var err = json.ParseError.init();
+            var inst = try json.parse(a, text, .{ .json5 = true }, &err);
+            defer inst.deinit();
+            try std.testing.expect(!try verdict(schema_json, inst.root, .{}));
+        }
+        try std.testing.expect(try verdict(schema_json, .{ .num = .{ .lexeme = "100", .digits = "100", .sign = 1, .exp10 = 0 } }, .{}));
+    }
+
+    // They are no bounds either.
+    for ([_][]const u8{ "{minimum:NaN}", "{maximum:Infinity}", "{multipleOf:Infinity}", "{minLength:Infinity}", "{maxItems:NaN}" }) |schema_json| {
+        var err = json.ParseError.init();
+        var doc = try json.parse(a, schema_json, .{ .json5 = true }, &err);
+        defer doc.deinit();
+        try std.testing.expectError(error.JsonParse, compile(a, &doc, .{}, null, &err));
+        try std.testing.expectEqual(.SchemaInvalid, err.code);
+    }
+}
+
+test "SONNY-8483: equal numbers are not unique however they are written" {
+    var items = [_]Value{
+        .{ .num = .{ .lexeme = "1e2", .digits = "1", .sign = 1, .exp10 = 2 } },
+        .{ .num = .{ .lexeme = "100", .digits = "100", .sign = 1, .exp10 = 0 } },
+    };
+    try std.testing.expect(!try verdict("{\"uniqueItems\":true}", .{ .arr = &items }, .{}));
 }

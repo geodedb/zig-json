@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const json = @import("json.zig");
+const number_mod = @import("number.zig");
 const Value = json.Value;
 
 fn BudgetError(comptime Budget: type) type {
@@ -70,12 +71,11 @@ pub fn hash(budget: anytype, v: Value) BudgetError(@TypeOf(budget))!u64 {
         .bool => |b| hasher.update(&.{@intFromBool(b)}),
         .num => |n| {
             try budget.step(n.digits.len / 64);
-            hasher.update(n.digits);
-            // Zero is equal to zero with any sign and exponent.
-            if (!std.mem.eql(u8, n.digits, "0")) {
-                hasher.update(std.mem.asBytes(&n.exp10));
-                hasher.update(std.mem.asBytes(&n.sign));
-            }
+            const parts = number_mod.split(n);
+            hasher.update(parts.int);
+            hasher.update(parts.frac);
+            hasher.update(std.mem.asBytes(&parts.exp));
+            hasher.update(std.mem.asBytes(&parts.sign));
         },
         .str => |str| {
             try budget.step(str.len / 64);
