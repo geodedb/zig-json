@@ -47,6 +47,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   under other keywords (SONNY-8483).
 - A `type` with an unknown or repeated name fails to compile with
   `ErrorCode.SchemaInvalid` (SONNY-8483).
+- `compileSchema` resolves each reference once; validation does not resolve any
+  (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

@@ -57,6 +57,9 @@ pub const SchemaNode = struct {
     dynamic_anchor: ?[]const u8 = null,
     ref: ?[]const u8 = null,
     dynamic_ref: ?[]const u8 = null,
+    /// The schemas that `ref` and `dynamic_ref` lead to, set by `compile`
+    ref_node: ?*const SchemaNode = null,
+    dynamic_ref_node: ?*const SchemaNode = null,
 
     schema_type: ?std.EnumSet(TypeName) = null,
     const_val: ?Value = null,
@@ -288,7 +291,7 @@ fn resolveExternalRef(
 }
 
 /// Resolve external $refs by fetching and compiling external schemas. Without a
-/// resolver, check that every reference leads to a schema.
+/// resolver, find the schema that every reference leads to.
 fn resolveExternalRefs(
     node: *SchemaNode,
     alloc: std.mem.Allocator,
@@ -300,15 +303,15 @@ fn resolveExternalRefs(
     id_registry: *std.StringHashMap(*SchemaNode),
     fetched: *std.StringHashMap(void),
 ) CompileError!void {
-    for ([_]?[]const u8{ node.ref, node.dynamic_ref }) |maybe_ref| {
-        const ref = maybe_ref orelse continue;
-        if (resolver) |r| {
+    if (resolver) |r| {
+        for ([_]?[]const u8{ node.ref, node.dynamic_ref }) |maybe_ref| {
+            const ref = maybe_ref orelse continue;
             // Skip fragment-only refs
             if (ref.len > 0 and ref[0] != '#') {
                 try resolveExternalRef(alloc, ref, node.base_uri, r, limits, err, anchors, dynamic_anchors, id_registry, fetched);
             }
-            continue;
         }
+    } else {
         const known: CompiledSchema = .{
             .arena = undefined, // not used to resolve
             .root = undefined,
@@ -317,8 +320,12 @@ fn resolveExternalRefs(
             .dynamic_anchors = dynamic_anchors.*,
             .id_registry = id_registry.*,
         };
-        try limits.spend(ref.len + node.base_uri.len, err);
-        if (try resolveRef(alloc, &known, ref, node.base_uri) == null) return unresolvedRef(err);
+        if (node.ref) |ref| {
+            node.ref_node = try resolveRef(alloc, &known, ref, node.base_uri, limits, err) orelse return unresolvedRef(err);
+        }
+        if (node.dynamic_ref) |ref| {
+            node.dynamic_ref_node = try resolveDynamicRef(alloc, &known, ref, node.base_uri, limits, err) orelse return unresolvedRef(err);
+        }
     }
 
     try visitChildren(node, resolveExternalRefs, .{ alloc, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched });
@@ -748,43 +755,6 @@ const ValidationContext = struct {
     schema: *const CompiledSchema,
     evaluated_props: std.StringHashMap(void),
     evaluated_items: std.AutoHashMap(usize, void),
-    /// Cache for resolved $ref references - maps (ref, base_uri) to resolved node
-    ref_cache: RefCache,
-    /// Cache for resolved $dynamicRef references
-    dynamic_ref_cache: RefCache,
-
-    /// Cache key combining ref string and base URI
-    const RefCacheKey = struct {
-        ref: []const u8,
-        base_uri: []const u8,
-
-        pub fn hash(self: RefCacheKey) u64 {
-            // fips-exempt: non-security — JSON-Schema $ref cache key hashing
-            // (ref + base_uri); hashmap lookup only, not a secret.
-            var hasher = std.hash.Wyhash.init(0);
-            hasher.update(self.ref);
-            hasher.update(&[_]u8{0}); // separator
-            hasher.update(self.base_uri);
-            return hasher.final();
-        }
-
-        pub fn eql(a: RefCacheKey, b: RefCacheKey) bool {
-            return std.mem.eql(u8, a.ref, b.ref) and std.mem.eql(u8, a.base_uri, b.base_uri);
-        }
-    };
-
-    const RefCache = std.HashMap(RefCacheKey, ?*const SchemaNode, RefCacheContext, std.hash_map.default_max_load_percentage);
-
-    const RefCacheContext = struct {
-        pub fn hash(_: RefCacheContext, key: RefCacheKey) u64 {
-            return key.hash();
-        }
-
-        pub fn eql(_: RefCacheContext, a: RefCacheKey, b: RefCacheKey) bool {
-            return a.eql(b);
-        }
-    };
-
     fn init(a: std.mem.Allocator, sch: *const CompiledSchema, opts: SchemaOptions, limit: *?ValidationError, steps: *u64, scratch: *regex_mod.Scratch) ValidationContext {
         return .{
             .allocator = a,
@@ -797,8 +767,6 @@ const ValidationContext = struct {
             .schema = sch,
             .evaluated_props = std.StringHashMap(void).init(a),
             .evaluated_items = std.AutoHashMap(usize, void).init(a),
-            .ref_cache = RefCache.init(a),
-            .dynamic_ref_cache = RefCache.init(a),
         };
     }
 
@@ -814,8 +782,6 @@ const ValidationContext = struct {
         self.errors.deinit(self.allocator);
         self.evaluated_props.deinit();
         self.evaluated_items.deinit();
-        self.ref_cache.deinit();
-        self.dynamic_ref_cache.deinit();
     }
 
     /// Account for `n` steps before taking them.
@@ -875,36 +841,6 @@ const ValidationContext = struct {
             }
         }
         return false;
-    }
-
-    /// Get cached $ref resolution or compute and cache it
-    fn getCachedRef(self: *ValidationContext, ref: []const u8, base_uri: []const u8) error{ OutOfMemory, ValidationLimit }!?*const SchemaNode {
-        const key = RefCacheKey{ .ref = ref, .base_uri = base_uri };
-        try self.spend((ref.len + base_uri.len) / 64);
-        if (self.ref_cache.get(key)) |cached| {
-            return cached;
-        }
-
-        // Not cached - resolve and cache
-        try self.spend(ref.len + base_uri.len);
-        const resolved = try resolveRef(self.allocator, self.schema, ref, base_uri);
-        try self.ref_cache.put(key, resolved);
-        return resolved;
-    }
-
-    /// Get cached $dynamicRef resolution or compute and cache it
-    fn getCachedDynamicRef(self: *ValidationContext, ref: []const u8, base_uri: []const u8) error{ OutOfMemory, ValidationLimit }!?*const SchemaNode {
-        const key = RefCacheKey{ .ref = ref, .base_uri = base_uri };
-        try self.spend((ref.len + base_uri.len) / 64);
-        if (self.dynamic_ref_cache.get(key)) |cached| {
-            return cached;
-        }
-
-        // Not cached - resolve and cache
-        try self.spend(ref.len + base_uri.len);
-        const resolved = try resolveDynamicRef(self.allocator, self.schema, ref, base_uri);
-        try self.dynamic_ref_cache.put(key, resolved);
-        return resolved;
     }
 
     /// The pointer to a member of `base`, owned by the caller.
@@ -1003,8 +939,6 @@ pub fn validate(a: std.mem.Allocator, sch: *const CompiledSchema, inst: Value, o
     // Clean up ctx resources (except errors which is now owned by caller)
     ctx.evaluated_props.deinit();
     ctx.evaluated_items.deinit();
-    ctx.ref_cache.deinit();
-    ctx.dynamic_ref_cache.deinit();
 
     // Sort errors deterministically
     std.mem.sort(ValidationError, errors, {}, struct {
@@ -1051,7 +985,8 @@ fn resolveRefUri(alloc: std.mem.Allocator, ref: []const u8, base_uri: []const u8
 
 /// Resolve a $ref to a SchemaNode. Null if it leads nowhere; `compile` makes
 /// that an error.
-fn resolveRef(alloc: std.mem.Allocator, schema: *const CompiledSchema, ref: []const u8, current_base: []const u8) error{OutOfMemory}!?*const SchemaNode {
+fn resolveRef(alloc: std.mem.Allocator, schema: *const CompiledSchema, ref: []const u8, current_base: []const u8, limits: *CompileLimits, err: *ParseError) CompileError!?*const SchemaNode {
+    try limits.spend(ref.len + current_base.len, err);
     // A reference without a path is to the current resource, whose base may be
     // a URI that others cannot be resolved against, such as a URN.
     const uri = if (ref.len == 0 or ref[0] == '#')
@@ -1066,7 +1001,7 @@ fn resolveRef(alloc: std.mem.Allocator, schema: *const CompiledSchema, ref: []co
 
     if (frag.len == 0 or frag[0] == '/') {
         const base_node = schema.id_registry.get(base_uri) orelse return null;
-        return resolvePointer(alloc, base_node, frag);
+        return resolvePointer(alloc, base_node, frag, limits, err);
     }
     return schema.anchors.get(uri) orelse schema.dynamic_anchors.get(uri);
 }
@@ -1075,8 +1010,8 @@ fn resolveRef(alloc: std.mem.Allocator, schema: *const CompiledSchema, ref: []co
 /// It resolves like a $ref first. Only if that leads to a $dynamicAnchor does
 /// the dynamic scope matter; per JSON Schema 2020-12 the OUTERMOST anchor of the
 /// name in it wins, here the first one registered under the plain name.
-fn resolveDynamicRef(alloc: std.mem.Allocator, schema: *const CompiledSchema, ref: []const u8, current_base: []const u8) error{OutOfMemory}!?*const SchemaNode {
-    const initial = try resolveRef(alloc, schema, ref, current_base) orelse return null;
+fn resolveDynamicRef(alloc: std.mem.Allocator, schema: *const CompiledSchema, ref: []const u8, current_base: []const u8, limits: *CompileLimits, err: *ParseError) CompileError!?*const SchemaNode {
+    const initial = try resolveRef(alloc, schema, ref, current_base, limits, err) orelse return null;
     const anchor = initial.dynamic_anchor orelse return initial;
     const frag_pos = std.mem.indexOfScalar(u8, ref, '#') orelse return initial;
     if (!std.mem.eql(u8, ref[frag_pos + 1 ..], anchor)) return initial;
@@ -1084,7 +1019,7 @@ fn resolveDynamicRef(alloc: std.mem.Allocator, schema: *const CompiledSchema, re
 }
 
 /// Resolve a JSON pointer within a SchemaNode tree
-fn resolvePointer(alloc: std.mem.Allocator, root: *const SchemaNode, ptr: []const u8) error{OutOfMemory}!?*const SchemaNode {
+fn resolvePointer(alloc: std.mem.Allocator, root: *const SchemaNode, ptr: []const u8, limits: *CompileLimits, err: *ParseError) CompileError!?*const SchemaNode {
     if (ptr.len == 0) return root;
     if (ptr[0] != '/') return null;
 
@@ -1113,6 +1048,7 @@ fn resolvePointer(alloc: std.mem.Allocator, root: *const SchemaNode, ptr: []cons
             .properties => if (current.properties) |props| props.get(name) else null,
             .dependentSchemas => if (current.dependent_schemas) |schemas| schemas.get(name) else null,
             .patternProperties => for (current.pattern_properties orelse &.{}) |pp| {
+                try limits.spend(1 + name.len / 64, err);
                 if (std.mem.eql(u8, pp.pattern.pattern, name)) break pp.schema;
             } else null,
             .prefixItems => nodeAt(current.prefix_items, name),
@@ -1229,15 +1165,13 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
         return;
     }
 
-    // Handle $ref (using cached resolution)
-    if (node.ref) |ref| {
-        const ref_node = try ctx.getCachedRef(ref, node.base_uri) orelse return ctx.unresolved(inst_ptr, node.location, "$ref");
+    if (node.ref != null) {
+        const ref_node = node.ref_node orelse return ctx.unresolved(inst_ptr, node.location, "$ref");
         try validateNode(ctx, inst, ref_node, inst_ptr, depth + 1, sdepth + 1);
     }
 
-    // Handle $dynamicRef (using cached resolution)
-    if (node.dynamic_ref) |dref| {
-        const ref_node = try ctx.getCachedDynamicRef(dref, node.base_uri) orelse return ctx.unresolved(inst_ptr, node.location, "$dynamicRef");
+    if (node.dynamic_ref != null) {
+        const ref_node = node.dynamic_ref_node orelse return ctx.unresolved(inst_ptr, node.location, "$dynamicRef");
         try validateNode(ctx, inst, ref_node, inst_ptr, depth + 1, sdepth + 1);
     }
 
@@ -2388,11 +2322,6 @@ fn buildDeepXInstance(allocator: std.mem.Allocator, levels: usize) !Value {
     return current;
 }
 
-test "fips-exempt annotation present on schema ref-cache Wyhash site" {
-    const src = @embedFile("schema.zig");
-    try std.testing.expect(std.mem.indexOf(u8, src, "fips-exempt: non-security — JSON-Schema $ref cache key") != null);
-}
-
 test "SONNY-2768: pointer %XX decoding takes exactly two hex digits" {
     var buf: [16]u8 = undefined;
     try std.testing.expectEqualStrings("a%b", decodePointerSegment("a%25b", &buf));
@@ -2954,7 +2883,7 @@ test "SONNY-8483: validation stops at a reference that leads to no schema" {
     defer schema_doc.deinit();
     var compiled = try compile(a, &schema_doc, .{}, null, &err);
     defer compiled.deinit();
-    compiled.root.not.?.ref = "#missing";
+    compiled.root.not.?.ref_node = null;
     var report = try validate(a, &compiled, .null, .{});
     defer report.deinit(a);
     try std.testing.expect(!report.ok);
@@ -3047,4 +2976,18 @@ test "SONNY-8483: the step budget covers the type of long numbers" {
     try std.testing.expect(!try verdict(schema_json, inst.root, .{}));
     // Apart from the type, one node with a long number takes about 6,300 steps.
     try std.testing.expectError(error.ValidationLimit, verdict(schema_json, inst.root, .{ .max_validation_steps = 7_000 }));
+}
+
+test "SONNY-8483: compile resolves each reference once and pays for it" {
+    const a = std.testing.allocator;
+    var text: std.Io.Writer.Allocating = .init(a);
+    defer text.deinit();
+    try text.writer.writeAll("{\"patternProperties\":{");
+    for (0..2_000) |i| try text.writer.print("{s}\"{d}\":true", .{ if (i == 0) "" else ",", i });
+    try text.writer.writeAll("},\"allOf\":[");
+    for (0..2_000) |i| try text.writer.print("{s}{{\"$ref\":\"#/patternProperties/1999\"}}", .{if (i == 0) "" else ","});
+    try text.writer.writeAll("]}");
+    // 4,000,000 patterns to look at
+    try std.testing.expectEqual(null, try compileCode(a, text.written(), .{}, null));
+    try std.testing.expectEqual(.SchemaLimit, try compileCode(a, text.written(), .{ .max_schema_work = 4_000_000 }, null));
 }
