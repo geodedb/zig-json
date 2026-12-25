@@ -53,6 +53,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A schema in which two subschemas have the same URI or anchor fails to compile
   with `ErrorCode.SchemaInvalid` (SONNY-8483).
 - `$dynamicRef` follows the dynamic scope of draft 2020-12 (SONNY-8483).
+- `ReaderTokenizer` returns `IoError` when its reader fails, and limits the length
+  of numbers with `max_string_len` (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

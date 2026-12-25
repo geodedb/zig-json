@@ -1188,7 +1188,7 @@ test "SONNY-2425: deinit frees the string buffer that next, peek and readValue g
 pub const ReaderTokenizerOptions = struct {
     /// Maximum nesting depth for skipValue
     max_depth: u16 = 256,
-    /// Maximum string length to decode
+    /// Maximum string length to decode, and maximum length of a number
     max_string_len: usize = 1024 * 1024,
     /// Buffer size for reading from the reader
     buffer_size: usize = 4096,
@@ -1281,9 +1281,9 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
                 return token;
             }
 
-            self.skipWhitespace();
+            try self.skipWhitespace();
 
-            const c = self.peekByte() catch {
+            const c = try self.peekByte() orelse {
                 return Token{
                     .type = .eof,
                     .bytes = "",
@@ -1374,23 +1374,19 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
         // Internal functions
         // ========================================================================
 
-        /// Ensure we have at least one byte in the buffer
-        fn ensureBuffer(self: *Self) !void {
+        /// Peek at the current byte without consuming it. Null at the end of
+        /// the input, which a failing reader has not reached.
+        fn peekByte(self: *Self) error{IoError}!?u8 {
             if (self.buf_pos >= self.buf_len) {
-                if (self.eof_reached) return error.EndOfStream;
+                if (self.eof_reached) return null;
                 const n = self.reader.readSliceShort(self.read_buffer) catch return error.IoError;
                 if (n == 0) {
                     self.eof_reached = true;
-                    return error.EndOfStream;
+                    return null;
                 }
                 self.buf_pos = 0;
                 self.buf_len = n;
             }
-        }
-
-        /// Peek at the current byte without consuming it
-        fn peekByte(self: *Self) !u8 {
-            try self.ensureBuffer();
             return self.read_buffer[self.buf_pos];
         }
 
@@ -1410,16 +1406,15 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
         }
 
         /// Read and consume the next byte
-        fn readByte(self: *Self) !u8 {
-            try self.ensureBuffer();
-            const c = self.read_buffer[self.buf_pos];
+        fn readByte(self: *Self) error{IoError}!?u8 {
+            const c = try self.peekByte() orelse return null;
             self.advance();
             return c;
         }
 
-        fn skipWhitespace(self: *Self) void {
+        fn skipWhitespace(self: *Self) error{IoError}!void {
             while (true) {
-                const c = self.peekByte() catch return;
+                const c = try self.peekByte() orelse return;
                 switch (c) {
                     ' ', '\t', '\r', '\n' => self.advance(),
                     else => return,
@@ -1432,7 +1427,7 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
             self.string_buffer.clearRetainingCapacity();
 
             while (true) {
-                const c = self.readByte() catch return error.UnexpectedEof;
+                const c = try self.readByte() orelse return error.UnexpectedEof;
 
                 if (c == '"') {
                     return Token{
@@ -1451,7 +1446,7 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
                 }
 
                 if (c == '\\') {
-                    const escaped = self.readByte() catch return error.UnexpectedEof;
+                    const escaped = try self.readByte() orelse return error.UnexpectedEof;
                     switch (escaped) {
                         '"' => self.string_buffer.append(self.allocator, '"') catch return error.OutOfMemory,
                         '\\' => self.string_buffer.append(self.allocator, '\\') catch return error.OutOfMemory,
@@ -1462,7 +1457,10 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
                         'r' => self.string_buffer.append(self.allocator, '\r') catch return error.OutOfMemory,
                         't' => self.string_buffer.append(self.allocator, '\t') catch return error.OutOfMemory,
                         'u' => {
-                            const cp = self.parseUnicodeEscape() catch return error.InvalidEscape;
+                            const cp = self.parseUnicodeEscape() catch |err| return switch (err) {
+                                error.IoError => error.IoError,
+                                else => error.InvalidEscape,
+                            };
                             self.appendCodepoint(cp) catch return error.OutOfMemory;
                         },
                         else => return error.InvalidEscape,
@@ -1481,7 +1479,7 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
                     seq[0] = c;
                     var i: usize = 1;
                     while (i < seq_len) : (i += 1) {
-                        seq[i] = self.readByte() catch return error.UnexpectedEof;
+                        seq[i] = try self.readByte() orelse return error.UnexpectedEof;
                     }
                     if (!unicode.isValidUtf8Seq(seq[0..seq_len])) return error.InvalidUtf8;
                     self.string_buffer.appendSlice(self.allocator, seq[0..seq_len]) catch return error.OutOfMemory;
@@ -1495,21 +1493,21 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
             var hex: [4]u8 = undefined;
             var i: usize = 0;
             while (i < 4) : (i += 1) {
-                hex[i] = self.readByte() catch return error.InvalidEscape;
+                hex[i] = try self.readByte() orelse return error.InvalidEscape;
             }
 
             const cp1 = unicode.parseHex4(&hex) orelse return error.InvalidEscape;
 
             // Check for surrogate pair
             if (cp1 >= 0xD800 and cp1 <= 0xDBFF) {
-                const b1 = self.readByte() catch return error.InvalidSurrogate;
-                const b2 = self.readByte() catch return error.InvalidSurrogate;
+                const b1 = try self.readByte() orelse return error.InvalidSurrogate;
+                const b2 = try self.readByte() orelse return error.InvalidSurrogate;
                 if (b1 != '\\' or b2 != 'u') return error.InvalidSurrogate;
 
                 var hex2: [4]u8 = undefined;
                 i = 0;
                 while (i < 4) : (i += 1) {
-                    hex2[i] = self.readByte() catch return error.InvalidSurrogate;
+                    hex2[i] = try self.readByte() orelse return error.InvalidSurrogate;
                 }
 
                 const cp2 = unicode.parseHex4(&hex2) orelse return error.InvalidEscape;
@@ -1535,7 +1533,7 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
             const expected = "true";
             var i: usize = 0;
             while (i < expected.len) : (i += 1) {
-                const c = self.readByte() catch return error.UnexpectedEof;
+                const c = try self.readByte() orelse return error.UnexpectedEof;
                 if (c != expected[i]) return error.UnexpectedToken;
             }
             return Token{
@@ -1551,7 +1549,7 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
             const expected = "false";
             var i: usize = 0;
             while (i < expected.len) : (i += 1) {
-                const c = self.readByte() catch return error.UnexpectedEof;
+                const c = try self.readByte() orelse return error.UnexpectedEof;
                 if (c != expected[i]) return error.UnexpectedToken;
             }
             return Token{
@@ -1567,7 +1565,7 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
             const expected = "null";
             var i: usize = 0;
             while (i < expected.len) : (i += 1) {
-                const c = self.readByte() catch return error.UnexpectedEof;
+                const c = try self.readByte() orelse return error.UnexpectedEof;
                 if (c != expected[i]) return error.UnexpectedToken;
             }
             return Token{
@@ -1582,80 +1580,14 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
         fn scanNumber(self: *Self, start_line: u32, start_col: u32, start_pos: usize) ReaderTokenizerError!Token {
             self.number_buffer.clearRetainingCapacity();
 
-            // First character already peeked
-            var c = self.peekByte() catch return error.UnexpectedEof;
-
-            // Optional minus sign
-            if (c == '-') {
-                self.number_buffer.append(self.allocator, c) catch return error.OutOfMemory;
-                self.advance();
-                c = self.peekByte() catch return error.UnexpectedEof;
+            _ = try self.takeAny("-");
+            if (!try self.takeAny("0") and !try self.takeDigits()) {
+                return if (try self.peekByte() == null) error.UnexpectedEof else error.InvalidNumber;
             }
-
-            // Integer part
-            if (c == '0') {
-                self.number_buffer.append(self.allocator, c) catch return error.OutOfMemory;
-                self.advance();
-            } else if (c >= '1' and c <= '9') {
-                while (true) {
-                    self.number_buffer.append(self.allocator, c) catch return error.OutOfMemory;
-                    self.advance();
-                    c = self.peekByte() catch break;
-                    if (c < '0' or c > '9') break;
-                }
-            } else {
-                return error.InvalidNumber;
-            }
-
-            // Optional fractional part
-            c = self.peekByte() catch {
-                return Token{
-                    .type = .number,
-                    .bytes = self.number_buffer.items,
-                    .line = start_line,
-                    .col = start_col,
-                    .offset = start_pos,
-                };
-            };
-
-            if (c == '.') {
-                self.number_buffer.append(self.allocator, '.') catch return error.OutOfMemory;
-                self.advance();
-                c = self.peekByte() catch return error.InvalidNumber;
-                if (c < '0' or c > '9') return error.InvalidNumber;
-                while (c >= '0' and c <= '9') {
-                    self.number_buffer.append(self.allocator, c) catch return error.OutOfMemory;
-                    self.advance();
-                    c = self.peekByte() catch break;
-                }
-            }
-
-            // Optional exponent part
-            c = self.peekByte() catch {
-                return Token{
-                    .type = .number,
-                    .bytes = self.number_buffer.items,
-                    .line = start_line,
-                    .col = start_col,
-                    .offset = start_pos,
-                };
-            };
-
-            if (c == 'e' or c == 'E') {
-                self.number_buffer.append(self.allocator, c) catch return error.OutOfMemory;
-                self.advance();
-                c = self.peekByte() catch return error.InvalidNumber;
-                if (c == '+' or c == '-') {
-                    self.number_buffer.append(self.allocator, c) catch return error.OutOfMemory;
-                    self.advance();
-                    c = self.peekByte() catch return error.InvalidNumber;
-                }
-                if (c < '0' or c > '9') return error.InvalidNumber;
-                while (c >= '0' and c <= '9') {
-                    self.number_buffer.append(self.allocator, c) catch return error.OutOfMemory;
-                    self.advance();
-                    c = self.peekByte() catch break;
-                }
+            if (try self.takeAny(".") and !try self.takeDigits()) return error.InvalidNumber;
+            if (try self.takeAny("eE")) {
+                _ = try self.takeAny("+-");
+                if (!try self.takeDigits()) return error.InvalidNumber;
             }
 
             return Token{
@@ -1665,6 +1597,24 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
                 .col = start_col,
                 .offset = start_pos,
             };
+        }
+
+        /// Move the next byte to `number_buffer` if it is one of `chars`. A
+        /// number can be as long as a string.
+        fn takeAny(self: *Self, chars: []const u8) ReaderTokenizerError!bool {
+            const c = try self.peekByte() orelse return false;
+            if (std.mem.indexOfScalar(u8, chars, c) == null) return false;
+            if (self.number_buffer.items.len >= self.opts.max_string_len) return error.InvalidNumber;
+            self.number_buffer.append(self.allocator, c) catch return error.OutOfMemory;
+            self.advance();
+            return true;
+        }
+
+        /// Whether there was at least one digit.
+        fn takeDigits(self: *Self) ReaderTokenizerError!bool {
+            if (!try self.takeAny("0123456789")) return false;
+            while (try self.takeAny("0123456789")) {}
+            return true;
         }
     };
 }
@@ -2190,4 +2140,58 @@ test "SONNY-2768: tokenizers accept upper, lower and mixed case \\u hex" {
     try expectTokenizeString("\"\\u00e9\\u00E9\"", "\xC3\xA9\xC3\xA9");
     try expectTokenizeString("\"\\uABCD\\uabcd\\uAbCd\"", "\xEA\xAF\x8D" ** 3);
     try expectTokenizeString("\"\\ud83d\\ude00\\uD83D\\uDE00\\uD83d\\uDe00\"", "\xF0\x9F\x98\x80" ** 3);
+}
+
+/// A reader that delivers `text` in pieces of one byte and then fails.
+const BrokenReader = struct {
+    text: []const u8,
+    interface: std.Io.Reader,
+
+    fn init(text: []const u8, buffer: []u8) BrokenReader {
+        return .{ .text = text, .interface = .{ .vtable = &.{ .stream = stream }, .buffer = buffer, .seek = 0, .end = 0 } };
+    }
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *BrokenReader = @fieldParentPtr("interface", r);
+        if (self.text.len == 0) return error.ReadFailed;
+        const n = try w.write(limit.sliceConst(self.text[0..1]));
+        self.text = self.text[n..];
+        return n;
+    }
+};
+
+test "SONNY-8483: a failing reader is an error, not the end of the input" {
+    const a = std.testing.allocator;
+    const texts = [_][]const u8{
+        "123 ", "-0.5e+10 ", "\"a\\n\\u0041\\uD83D\\uDE00\xC3\xA9\"", "true", "false", "null", "[1, {\"a\": [2]}]", " \n",
+    };
+    for (texts) |text| for (0..text.len) |len| {
+        errdefer std.debug.print("input: {s}\n", .{text[0..len]});
+        for ([_]bool{ false, true }) |skip| {
+            var buffer: [8]u8 = undefined;
+            var reader: BrokenReader = .init(text[0..len], &buffer);
+            var tokenizer = try readerTokenizer(a, &reader.interface, .{ .buffer_size = 4 });
+            defer tokenizer.deinit();
+            if (skip) {
+                try std.testing.expectError(error.IoError, tokenizer.skipValue());
+            } else if (readValueFromReader(&tokenizer)) |value| {
+                freeValue(a, value);
+                return error.TestUnexpectedResult;
+            } else |err| try std.testing.expectEqual(error.IoError, err);
+        }
+    };
+}
+
+test "SONNY-8483: the reader tokenizer limits the length of numbers" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "12345678", "-1.23456", "1.0e0001", "1234567890123", "1.234567890123", "1e0000000000001" }) |text| {
+        var reader: std.Io.Reader = .fixed(text);
+        var tokenizer = try readerTokenizer(a, &reader, .{ .max_string_len = 8 });
+        defer tokenizer.deinit();
+        if (text.len == 8) {
+            try std.testing.expectEqualStrings(text, (try tokenizer.next()).bytes);
+        } else {
+            try std.testing.expectError(error.InvalidNumber, tokenizer.next());
+        }
+    }
 }
