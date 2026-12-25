@@ -257,14 +257,14 @@ pub const Encoder = struct {
                 };
                 try self.writeUnsignedInt(val);
             } else {
-                // Negative integer
-                const val = std.fmt.parseInt(i64, lexeme, 10) catch {
+                // Negative integer: CBOR stores -1 - value in 64 bits.
+                const val = std.fmt.parseInt(i65, lexeme, 10) catch {
                     const f = std.fmt.parseFloat(f64, lexeme) catch return error.InvalidFloat;
                     try self.writeFloat64(f);
                     return;
                 };
                 if (val < 0) {
-                    try self.writeNegativeInt(@intCast(-val - 1));
+                    try self.writeNegativeInt(@intCast(-(val + 1)));
                 } else {
                     try self.writeUnsignedInt(@intCast(val));
                 }
@@ -2406,5 +2406,25 @@ test "NEW-001: valid tagged values and indefinite strings still decode" {
         const value = try decode(allocator, &data, .{ .allow_indefinite = true });
         defer free(allocator, value);
         try std.testing.expect(value == .str); // base64-joined chunks
+    }
+}
+
+test "encode integers over the whole CBOR range" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "-1", "\x20" },
+        .{ "-9223372036854775807", "\x3b\x7f\xff\xff\xff\xff\xff\xff\xfe" },
+        .{ "-9223372036854775808", "\x3b\x7f\xff\xff\xff\xff\xff\xff\xff" },
+        .{ "-9223372036854775809", "\x3b\x80\x00\x00\x00\x00\x00\x00\x00" },
+        .{ "-18446744073709551616", "\x3b\xff\xff\xff\xff\xff\xff\xff\xff" },
+        .{ "18446744073709551615", "\x1b\xff\xff\xff\xff\xff\xff\xff\xff" },
+    };
+    for (cases) |case| {
+        var err = json.ParseError.init();
+        var doc = try json.parse(allocator, case[0], .{}, &err);
+        defer doc.deinit();
+        const bytes = try encode(allocator, doc.root, .{});
+        defer allocator.free(bytes);
+        try std.testing.expectEqualSlices(u8, case[1], bytes);
     }
 }
