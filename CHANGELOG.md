@@ -128,6 +128,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   draft of JSON Schema than 2020-12 (SONNY-8483).
 - `ldFrame` selects nodes by `@id`, and by every single one of their types
   (SONNY-8483).
+- `Tokenizer` and `ReaderTokenizer` keep returning their first error
+  (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
