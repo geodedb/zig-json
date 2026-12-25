@@ -12,10 +12,10 @@
 //! Uses Zig's @Vector types for portable SIMD across architectures.
 //! Falls back to scalar operations on unsupported platforms.
 //!
-//! These primitives are tested and available for opt-in use, but they are
-//! NOT wired into the library's default parser/tokenizer/unmarshaler, which
-//! are scalar. They operate on raw byte slices and do not, on their own,
-//! perform JSON validation, escape decoding, or surrogate-pair handling.
+//! The parser of `json.parse` uses `skipWhitespaceSIMD` and `scanStringSIMD`.
+//! The others are for opt-in use; the tokenizers are scalar. These primitives
+//! operate on raw byte slices and do not, on their own, perform JSON
+//! validation, escape decoding, or surrogate-pair handling.
 
 const std = @import("std");
 const builtin = @import("builtin");
