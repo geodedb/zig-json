@@ -152,10 +152,17 @@ pub const AsyncParser = struct {
     errors_recovered: usize,
     /// List of recovered errors (when recovery mode is enabled)
     recovered_errors: std.ArrayList(ParseError),
+    /// Bytes of the document parsed again after recovered errors
+    bytes_reparsed: usize,
     /// Whether `endInput` was called
     ended: bool,
     /// What `parse` found at `pos` while it looked for the end of the document
     scan: Scan,
+
+    /// What recovered errors may cost: this many bytes parsed again, or this
+    /// many times the document if that is more.
+    const max_reparsed_bytes = 16 * 1024 * 1024;
+    const max_reparses = 64;
 
     /// Where the search for the end of a document stands.
     const Scan = enum { start, between, scalar, string, escape, done, recovered };
@@ -178,6 +185,7 @@ pub const AsyncParser = struct {
             .last_error = null,
             .errors_recovered = 0,
             .recovered_errors = .empty,
+            .bytes_reparsed = 0,
             .ended = false,
             .scan = .start,
         };
@@ -225,6 +233,7 @@ pub const AsyncParser = struct {
         self.last_error = null;
         self.errors_recovered = 0;
         self.recovered_errors.clearRetainingCapacity();
+        self.bytes_reparsed = 0;
         self.ended = false;
         self.state = .ready;
     }
@@ -358,10 +367,19 @@ pub const AsyncParser = struct {
 
     /// Try to recover from a parse error and continue parsing
     /// Returns true if recovery was successful and parsing can continue
+    ///
+    /// The document is parsed again after each error, so that the number of
+    /// errors is limited: to 64 in a document of 256 KiB or more, and to more in
+    /// a smaller one.
     pub fn tryRecover(self: *Self, err: ParseError) bool {
         if (self.opts.recovery_mode == .none) {
             return false;
         }
+
+        // In total, this keeps the time linear in the size of the document.
+        const reparsed = self.bytes_reparsed +| self.input.items.len;
+        if (reparsed > @max(max_reparsed_bytes, max_reparses *| self.input.items.len)) return false;
+        self.bytes_reparsed = reparsed;
 
         // Record the error
         self.recovered_errors.append(self.allocator, err) catch {
@@ -509,6 +527,7 @@ pub const AsyncParser = struct {
         // What is added from here on is another document.
         self.input.clearRetainingCapacity();
         self.restart();
+        self.bytes_reparsed = 0;
         self.state = .completed;
         return .{ .completed = value };
     }
@@ -1444,4 +1463,48 @@ test "SONNY-8483: the async parser takes one document after another" {
         freeValue(a, result.completed);
         try std.testing.expect(parser.parse() == .need_data);
     }
+}
+
+test "SONNY-8483: error recovery takes time linear in the input" {
+    const a = std.testing.allocator;
+    // 100,000 errors; each recovery parses the document again.
+    const input = try a.alloc(u8, 400_005);
+    defer a.free(input);
+    for (input, 0..) |*c, i| c.* = ",x,1"[i % 4];
+    input[0] = '[';
+    input[input.len - 1] = ']';
+    var parser = AsyncParser.init(a, .{ .recovery_mode = .skip_value });
+    defer parser.deinit();
+    for (0..2) |_| {
+        try parser.addInput(input);
+        parser.endInput();
+        // Yields included, so that the loop ends without a limit as well
+        var result = parser.parse();
+        for (0..20_000) |_| {
+            switch (result) {
+                .yielded => {},
+                .err => |e| if (!parser.tryRecover(e)) break,
+                else => return error.TestUnexpectedResult,
+            }
+            result = parser.parse();
+        }
+        try std.testing.expect(result == .err);
+        try std.testing.expect(!parser.tryRecover(result.err));
+        // It stays failed, and errors beyond the limit are not recorded.
+        try std.testing.expect(parser.parse() == .err);
+        try std.testing.expect(parser.errors_recovered > 50 and parser.errors_recovered < 200);
+        try std.testing.expectEqual(parser.errors_recovered, parser.getRecoveredErrors().len);
+        parser.reset();
+    }
+
+    // A thousand errors in a small document are no problem.
+    try parser.addInput(input[0..4000]);
+    try parser.addInput("]");
+    parser.endInput();
+    var result = parser.parse();
+    while (result != .completed) : (result = parser.parse()) {
+        if (result == .err) try std.testing.expect(parser.tryRecover(result.err));
+    }
+    defer freeValue(a, result.completed);
+    try std.testing.expectEqual(1000, parser.errors_recovered);
 }
