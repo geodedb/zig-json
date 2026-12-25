@@ -120,6 +120,35 @@ pub fn build(b: *std.Build) void {
     testdata_step.dependOn(&run_testdata_tests.step);
 
     // ============================================================
+    // Examples of the Documentation
+    // ============================================================
+
+    const extract_examples = b.addExecutable(.{
+        .name = "extract_examples",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/extract_examples.zig"),
+            .target = b.graph.host,
+        }),
+    });
+    const run_extract_examples = b.addRunArtifact(extract_examples);
+    run_extract_examples.addFileArg(b.path("docs/EXAMPLES.md"));
+
+    // The examples are compiled, not run.
+    const examples_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = run_extract_examples.addOutputFileArg("examples.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "json", .module = json_mod },
+            },
+        }),
+    });
+
+    const examples_step = b.step("test-examples", "Check that the examples in the documentation compile");
+    examples_step.dependOn(&examples_tests.step);
+
+    // ============================================================
     // JSON Schema Test Suite
     // ============================================================
 
@@ -161,6 +190,7 @@ pub fn build(b: *std.Build) void {
     test_all_step.dependOn(test_step);
     test_all_step.dependOn(accept_step);
     test_all_step.dependOn(testdata_step);
+    test_all_step.dependOn(examples_step);
     test_all_step.dependOn(schema_suite_step);
 
     // ============================================================

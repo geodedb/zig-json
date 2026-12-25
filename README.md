@@ -174,6 +174,7 @@ zig build test-all --summary all
 zig build test          # Unit tests
 zig build test-accept   # Acceptance tests
 zig build test-data     # Edge case tests
+zig build test-examples # Compile the examples of docs/EXAMPLES.md
 zig build test-schema   # JSON Schema test suite
 
 # Generate documentation

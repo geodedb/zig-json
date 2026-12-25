@@ -18,6 +18,7 @@
         "build.zig.zon",
         "src",
         "tests",
+        "docs/EXAMPLES.md",
         "testdata",
         "bench",
         "scripts/fetch-json-schema-test-suite.sh",
