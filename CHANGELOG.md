@@ -101,6 +101,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `UnmarshalErrorInfo.found` is a copy that stays valid after the document is
   freed. Free `path` and `found` with the new `UnmarshalErrorInfo.deinit`
   (SONNY-8483).
+- Inline fields get their default values, and a required field of an inline
+  struct that is missing fails with `MissingField`. `unmarshalWithInfo` fills
+  fields with the option `unknown`, and `free` frees them. If several members
+  match a field, the last one counts (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

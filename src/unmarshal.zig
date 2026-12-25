@@ -291,7 +291,7 @@ fn fromValueInternal(comptime T: type, allocator: std.mem.Allocator, value: Valu
 
         .@"struct" => |s| {
             if (value != .obj) return error.TypeMismatch;
-            return unmarshalStruct(T, s, allocator, value.obj, opts);
+            return unmarshalStruct(T, s, allocator, value.obj, opts, false);
         },
 
         .@"enum" => {
@@ -514,7 +514,7 @@ fn fromValueInternalWithPath(comptime T: type, allocator: std.mem.Allocator, val
             if (value != .obj) {
                 return .{ .err = makePathError(allocator, path, .type_mismatch, "Type mismatch", "object", valueTypeName(value)) };
             }
-            return unmarshalStructWithPath(T, s, allocator, value.obj, opts, path);
+            return unmarshalStructWithPath(T, s, allocator, value.obj, opts, path, false);
         },
 
         .@"enum" => {
@@ -581,145 +581,96 @@ fn unmarshalStruct(
     allocator: std.mem.Allocator,
     obj: []const Member,
     opts: UnmarshalOptions,
+    /// T is an inline field, and `obj` has members of other structs too.
+    comptime is_inline: bool,
 ) UnmarshalError!T {
     // SONNY-2417: the `inline for` loops below spend about 10 backward
     // branches of this function's comptime quota per field (measured on Zig
     // 0.16.0), so the default 1,000 ran out at about 100 fields. 64 per field
     // leaves 6x headroom at any width.
     @setEvalBranchQuota(1_000 + 64 * s.fields.len);
-    var result: T = undefined;
-    var fields_found: [s.fields.len]bool = [_]bool{false} ** s.fields.len;
-    // Track which fields hold owned heap memory so that, if a later field/member
-    // fails, the already-populated prefix is freed before the error propagates
-    // (ASR-011). Inline struct/optional fields are zero-initialized below and may
-    // accumulate owned memory across members, so they are tracked from the start.
-    var fields_owned: [s.fields.len]bool = [_]bool{false} ** s.fields.len;
-    errdefer freePopulatedFields(T, s, allocator, &result, fields_owned);
-
-    // Find unknown field at comptime (if any)
     const unknown_field_idx = comptime findUnknownFieldIndex(T, s);
+    var result: T = undefined;
+    // The fields that hold a value from the document. If a later field or
+    // member fails, they are freed before the error propagates (ASR-011).
+    var fields_found: [s.fields.len]bool = [_]bool{false} ** s.fields.len;
+    errdefer freePopulatedFields(T, s, allocator, &result, fields_found);
 
-    // Initialize inline struct fields and unknown field
-    inline for (s.fields, 0..) |field, i| {
-        const field_cfg = comptime getFieldConfig(T, field.name);
-        if (field_cfg.@"inline") {
-            const ft_info = @typeInfo(field.type);
-            if (ft_info == .@"struct") {
-                // Initialize with defaults/zeroes before populating
-                @field(result, field.name) = std.mem.zeroes(field.type);
-                fields_found[i] = true; // Mark as found - we'll populate it inline
-                fields_owned[i] = true; // May accumulate owned memory across members
-            } else if (ft_info == .optional) {
-                @field(result, field.name) = null;
-                fields_found[i] = true;
-                fields_owned[i] = true; // May accumulate owned memory across members
-            }
-        } else if (field_cfg.unknown) {
-            // Mark unknown field as found - we'll populate it with collected members
-            fields_found[i] = true;
-        }
-    }
-
-    // List to collect unknown members (only used if there's an unknown field)
-    var unknown_list: std.ArrayList(Member) = .empty;
-    var unknown_list_initialized = false;
-    errdefer {
-        // Clean up any cloned members on error
-        if (unknown_list_initialized) {
-            for (unknown_list.items) |m| {
-                allocator.free(m.k);
-                value_mod.free(allocator, m.v);
-            }
-            unknown_list.deinit(allocator);
-        }
-    }
-
-    // Process each JSON member
     for (obj) |member| {
-        var matched = false;
-        inline for (s.fields, 0..) |field, i| {
-            const json_name = comptime getJsonFieldName(T, field.name);
-            const field_cfg = comptime getFieldConfig(T, field.name);
-
-            // Skip if field is configured to be skipped or unknown
-            if (comptime field_cfg.skip or field_cfg.unknown) {
-                // Don't match this field
-            } else if (comptime field_cfg.@"inline") {
-                // Check if this key matches a field in the inline struct
-                if (try tryUnmarshalInlineField(field.type, &@field(result, field.name), allocator, member, opts)) {
-                    matched = true;
-                }
-            } else if (matchFieldName(member.k, json_name, opts.match_case_insensitive)) {
-                @field(result, field.name) = try fromValueInternal(
-                    field.type,
-                    allocator,
-                    member.v,
-                    opts,
-                );
-                fields_found[i] = true;
-                fields_owned[i] = true;
-                matched = true;
-            }
+        if (!is_inline and unknown_field_idx == null and !opts.ignore_unknown_fields) {
+            if (!structHasKey(T, member.k, opts.match_case_insensitive)) return error.UnknownField;
         }
-
-        if (!matched) {
-            if (unknown_field_idx != null) {
-                // Collect into unknown field - deep copy to own the memory
-                const cloned = try cloneMember(allocator, member);
-                try unknown_list.append(allocator, cloned);
-                unknown_list_initialized = true;
-            } else if (!opts.ignore_unknown_fields) {
-                return error.UnknownField;
+        inline for (s.fields, 0..) |field, i| {
+            const field_cfg = comptime getFieldConfig(T, field.name);
+            const json_name = comptime getJsonFieldName(T, field.name);
+            if (comptime !field_cfg.skip and !field_cfg.unknown and InlineStruct(T, field) == null) {
+                if (matchFieldName(member.k, json_name, opts.match_case_insensitive)) {
+                    const value = try fromValueInternal(field.type, allocator, member.v, opts);
+                    // The last member with the name counts.
+                    if (fields_found[i]) freeInternal(field.type, allocator, &@field(result, field.name));
+                    @field(result, field.name) = value;
+                    fields_found[i] = true;
+                }
             }
         }
     }
 
-    // Check required fields and set defaults BEFORE assigning unknown members.
-    // Doing this first means a MissingField error here is handled by the
-    // fields_owned / unknown_list errdefers above (ASR-011); the unknown field is
-    // always fields_found=true, so its own check is unaffected by the reorder.
+    // Fill the inline fields, check required fields and set defaults.
     inline for (s.fields, 0..) |field, i| {
         const field_cfg = comptime getFieldConfig(T, field.name);
-
-        if (!fields_found[i]) {
-            // Check if field has a default value
-            if (comptime field.default_value_ptr) |default_ptr| {
-                const default_val: *const field.type = @ptrCast(@alignCast(default_ptr));
-                @field(result, field.name) = default_val.*;
-            } else if (comptime field_cfg.skip) {
-                // Skipped field without default - zero initialize
-                @field(result, field.name) = std.mem.zeroes(field.type);
-            } else if (@typeInfo(field.type) == .optional) {
-                @field(result, field.name) = null;
-            } else {
-                return error.MissingField;
-            }
+        const Inline = comptime InlineStruct(T, field);
+        if (comptime field_cfg.unknown) {
+            // Assigned below
+        } else if (Inline != null and fillsInline(field, Inline.?, obj, opts)) {
+            @field(result, field.name) = try unmarshalStruct(Inline.?, @typeInfo(Inline.?).@"struct", allocator, obj, opts, true);
+            fields_found[i] = true;
+        } else if (!fields_found[i]) {
+            if (!setDefault(field, field_cfg, &@field(result, field.name))) return error.MissingField;
         }
     }
 
-    // Assign collected unknown members to the unknown field. After this point no
-    // further errors are returned, so the unknown field need not be tracked in
-    // fields_owned.
     if (unknown_field_idx) |idx| {
-        const unknown_slice = try unknown_list.toOwnedSlice(allocator);
-        inline for (s.fields, 0..) |field, i| {
-            if (i == idx) {
-                const field_cfg = comptime getFieldConfig(T, field.name);
-                if (field_cfg.unknown) {
-                    try assignUnknownMembers(field.type, &@field(result, field.name), unknown_slice, allocator);
-                }
-            }
-        }
-    } else if (unknown_list_initialized) {
-        // Clean up if we collected but have no unknown field (shouldn't happen normally)
-        for (unknown_list.items) |m| {
-            allocator.free(m.k);
-            value_mod.free(allocator, m.v);
-        }
-        unknown_list.deinit(allocator);
+        const field = s.fields[idx];
+        @field(result, field.name) = try collectUnknown(T, field.type, allocator, if (is_inline) &.{} else obj, opts);
     }
-
     return result;
+}
+
+/// The struct whose fields an inline field contributes, or null
+fn InlineStruct(comptime T: type, comptime field: std.builtin.Type.StructField) ?type {
+    const field_cfg = getFieldConfig(T, field.name);
+    if (!field_cfg.@"inline" or field_cfg.skip or field_cfg.unknown) return null;
+    const Child = switch (@typeInfo(field.type)) {
+        .optional => |opt| opt.child,
+        else => field.type,
+    };
+    return if (@typeInfo(Child) == .@"struct") Child else null;
+}
+
+/// Whether an inline field is read from the document. An optional field and one
+/// with a default value need at least one member for that.
+fn fillsInline(comptime field: std.builtin.Type.StructField, comptime Child: type, obj: []const Member, opts: UnmarshalOptions) bool {
+    if (comptime @typeInfo(field.type) != .optional and field.default_value_ptr == null) return true;
+    for (obj) |member| {
+        if (structHasKey(Child, member.k, opts.match_case_insensitive)) return true;
+    }
+    return false;
+}
+
+/// Set a field that has no member. Returns false if the field is required.
+fn setDefault(comptime field: std.builtin.Type.StructField, comptime field_cfg: FieldConfig, result: *field.type) bool {
+    if (comptime field.default_value_ptr) |default_ptr| {
+        const default_val: *const field.type = @ptrCast(@alignCast(default_ptr));
+        result.* = default_val.*;
+    } else if (comptime field_cfg.skip) {
+        // Skipped field without default - zero initialize
+        result.* = std.mem.zeroes(field.type);
+    } else if (@typeInfo(field.type) == .optional) {
+        result.* = null;
+    } else {
+        return false;
+    }
+    return true;
 }
 
 /// Free the owned heap memory of struct fields that were already populated when
@@ -779,41 +730,58 @@ fn isStringHashMapValue(comptime T: type) bool {
     return false;
 }
 
-/// Assign unknown members to []Member, ?[]Member, or StringHashMap(Value)
-fn assignUnknownMembers(comptime T: type, ptr: *T, members: []Member, allocator: std.mem.Allocator) !void {
-    const info = @typeInfo(T);
-    if (info == .optional) {
-        const Child = info.optional.child;
-        if (comptime isStringHashMapValue(Child)) {
-            if (members.len > 0) {
-                var map = Child.init(allocator);
-                for (members) |m| {
-                    try map.put(m.k, m.v);
-                }
-                ptr.* = map;
-            } else {
-                ptr.* = null;
+/// Copy the members that no field of T takes to a []Member or a
+/// StringHashMap(Value), or to an optional of them, which is null without members
+fn collectUnknown(
+    comptime T: type,
+    comptime FieldType: type,
+    allocator: std.mem.Allocator,
+    obj: []const Member,
+    opts: UnmarshalOptions,
+) UnmarshalError!FieldType {
+    const is_optional = @typeInfo(FieldType) == .optional;
+    const Container = if (is_optional) @typeInfo(FieldType).optional.child else FieldType;
+
+    if (comptime isStringHashMapValue(Container)) {
+        var map = Container.init(allocator);
+        errdefer freeStringHashMap(allocator, &map);
+        for (obj) |member| {
+            if (structHasKey(T, member.k, opts.match_case_insensitive)) continue;
+            const copy = try cloneMember(allocator, member);
+            const entry = map.getOrPut(copy.k) catch {
+                value_mod.freeMember(allocator, copy);
+                return error.OutOfMemory;
+            };
+            if (entry.found_existing) {
+                allocator.free(copy.k);
+                value_mod.free(allocator, entry.value_ptr.*);
             }
-            // Free the slice since we've moved the data to the map
-            allocator.free(members);
-        } else {
-            if (members.len > 0) {
-                ptr.* = members;
-            } else {
-                ptr.* = null;
-            }
+            entry.value_ptr.* = copy.v;
         }
-    } else if (comptime isStringHashMapValue(T)) {
-        // Initialize the map and populate it
-        ptr.* = T.init(allocator);
-        for (members) |m| {
-            try ptr.put(m.k, m.v);
-        }
-        // Free the slice since we've moved the data to the map
-        allocator.free(members);
-    } else {
-        ptr.* = members;
+        return if (is_optional and map.count() == 0) null else map;
     }
+
+    var list: std.ArrayList(Member) = .empty;
+    errdefer {
+        for (list.items) |member| value_mod.freeMember(allocator, member);
+        list.deinit(allocator);
+    }
+    for (obj) |member| {
+        if (structHasKey(T, member.k, opts.match_case_insensitive)) continue;
+        try list.ensureUnusedCapacity(allocator, 1);
+        list.appendAssumeCapacity(try cloneMember(allocator, member));
+    }
+    if (is_optional and list.items.len == 0) return null;
+    return try list.toOwnedSlice(allocator);
+}
+
+fn freeStringHashMap(allocator: std.mem.Allocator, map: anytype) void {
+    var entries = map.iterator();
+    while (entries.next()) |entry| {
+        allocator.free(entry.key_ptr.*);
+        value_mod.free(allocator, entry.value_ptr.*);
+    }
+    map.deinit();
 }
 
 /// Maximum recursion depth when deep-cloning a caller-supplied Value tree during
@@ -838,99 +806,21 @@ fn cloneMember(allocator: std.mem.Allocator, member: Member) error{ OutOfMemory,
     return .{ .k = k, .v = try cloneValue(allocator, member.v) };
 }
 
-/// Try to unmarshal a JSON member into an inline struct field
-/// Returns true if the key matched and was handled
-fn tryUnmarshalInlineField(
-    comptime FieldType: type,
-    result_ptr: anytype,
-    allocator: std.mem.Allocator,
-    member: Member,
-    opts: UnmarshalOptions,
-) UnmarshalError!bool {
-    const ft_info = @typeInfo(FieldType);
-
-    if (ft_info == .optional) {
-        const ChildType = ft_info.optional.child;
-        const child_info = @typeInfo(ChildType);
-        if (child_info == .@"struct") {
-            // Check if this key matches any field in the inline struct
-            // We need to do a "dry run" check first since we can't uninitialize if no match
-            if (inlineStructHasKey(ChildType, member.k, opts.match_case_insensitive)) {
-                // Initialize the optional if needed
-                if (result_ptr.* == null) {
-                    result_ptr.* = std.mem.zeroes(ChildType);
-                }
-                return tryUnmarshalInlineStructMember(ChildType, &result_ptr.*.?, allocator, member, opts);
-            }
-        }
-    } else if (ft_info == .@"struct") {
-        return tryUnmarshalInlineStructMember(FieldType, result_ptr, allocator, member, opts);
-    }
-
-    return false;
-}
-
-/// Check at runtime if a key matches any field in an inline struct
-fn inlineStructHasKey(comptime T: type, key: []const u8, case_insensitive: bool) bool {
+/// Whether a field of a struct takes the member `key`
+fn structHasKey(comptime T: type, key: []const u8, case_insensitive: bool) bool {
     const s = @typeInfo(T).@"struct";
+    @setEvalBranchQuota(1_000 + 64 * s.fields.len);
 
     inline for (s.fields) |field| {
-        const json_name = comptime getJsonFieldName(T, field.name);
         const field_cfg = comptime getFieldConfig(T, field.name);
-
-        if (comptime field_cfg.skip) {
-            continue;
-        } else if (comptime field_cfg.@"inline") {
-            // Recursively check nested inline structs
-            const nested_info = @typeInfo(field.type);
-            if (nested_info == .@"struct") {
-                if (inlineStructHasKey(field.type, key, case_insensitive)) return true;
-            } else if (nested_info == .optional) {
-                const child_info = @typeInfo(nested_info.optional.child);
-                if (child_info == .@"struct") {
-                    if (inlineStructHasKey(nested_info.optional.child, key, case_insensitive)) return true;
-                }
-            }
-        } else if (matchFieldName(key, json_name, case_insensitive)) {
+        if (comptime field_cfg.skip or field_cfg.unknown) {
+            // Takes no member by its name
+        } else if (comptime InlineStruct(T, field)) |Child| {
+            if (structHasKey(Child, key, case_insensitive)) return true;
+        } else if (matchFieldName(key, comptime getJsonFieldName(T, field.name), case_insensitive)) {
             return true;
         }
     }
-
-    return false;
-}
-
-/// Try to match and unmarshal a member into an inline struct
-fn tryUnmarshalInlineStructMember(
-    comptime T: type,
-    result_ptr: *T,
-    allocator: std.mem.Allocator,
-    member: Member,
-    opts: UnmarshalOptions,
-) UnmarshalError!bool {
-    const s = @typeInfo(T).@"struct";
-
-    inline for (s.fields) |field| {
-        const json_name = comptime getJsonFieldName(T, field.name);
-        const field_cfg = comptime getFieldConfig(T, field.name);
-
-        if (comptime field_cfg.skip) {
-            continue;
-        } else if (comptime field_cfg.@"inline") {
-            // Recursively check nested inline fields
-            if (try tryUnmarshalInlineField(field.type, &@field(result_ptr.*, field.name), allocator, member, opts)) {
-                return true;
-            }
-        } else if (matchFieldName(member.k, json_name, opts.match_case_insensitive)) {
-            @field(result_ptr.*, field.name) = try fromValueInternal(
-                field.type,
-                allocator,
-                member.v,
-                opts,
-            );
-            return true;
-        }
-    }
-
     return false;
 }
 
@@ -968,181 +858,94 @@ fn unmarshalStructWithPath(
     obj: []const Member,
     opts: UnmarshalOptions,
     path: []const u8,
+    /// See `unmarshalStruct`.
+    comptime is_inline: bool,
 ) UnmarshalResult(T) {
-    // SONNY-2417: about 9 backward branches per field here; see
-    // unmarshalStruct.
-    @setEvalBranchQuota(1_000 + 64 * s.fields.len);
     var result: T = undefined;
+    // The fields that hold a value from the document. They are freed if a later
+    // field or member fails (ASR-011).
     var fields_found: [s.fields.len]bool = [_]bool{false} ** s.fields.len;
-    // Track owned fields so a later error frees the already-populated prefix
-    // (ASR-011). This function returns a result union (not an error union), so
-    // freeing must be done explicitly before every `.err` return.
-    var fields_owned: [s.fields.len]bool = [_]bool{false} ** s.fields.len;
-
-    // Initialize inline struct fields first
-    inline for (s.fields, 0..) |field, i| {
-        const field_cfg = comptime getFieldConfig(T, field.name);
-        if (field_cfg.@"inline") {
-            const ft_info = @typeInfo(field.type);
-            if (ft_info == .@"struct") {
-                @field(result, field.name) = std.mem.zeroes(field.type);
-                fields_found[i] = true;
-                fields_owned[i] = true; // May accumulate owned memory across members
-            } else if (ft_info == .optional) {
-                @field(result, field.name) = null;
-                fields_found[i] = true;
-                fields_owned[i] = true; // May accumulate owned memory across members
-            }
-        }
+    if (fillStructWithPath(T, s, allocator, &result, &fields_found, obj, opts, path, is_inline)) |err| {
+        freePopulatedFields(T, s, allocator, &result, fields_found);
+        return .{ .err = err };
     }
-
-    // Process each JSON member
-    for (obj) |member| {
-        var matched = false;
-        inline for (s.fields, 0..) |field, i| {
-            const json_name = comptime getJsonFieldName(T, field.name);
-            const field_cfg = comptime getFieldConfig(T, field.name);
-
-            if (comptime field_cfg.skip) {
-                // Don't match this field
-            } else if (comptime field_cfg.@"inline") {
-                // Check if this key matches a field in the inline struct
-                const inline_result = tryUnmarshalInlineFieldWithPath(field.type, &@field(result, field.name), allocator, member, opts, path);
-                switch (inline_result) {
-                    .matched => matched = true,
-                    .not_matched => {},
-                    .err => |e| {
-                        freePopulatedFields(T, s, allocator, &result, fields_owned);
-                        return .{ .err = e };
-                    },
-                }
-            } else if (matchFieldName(member.k, json_name, opts.match_case_insensitive)) {
-                const field_path = pointer.append(path, json_name, allocator) catch {
-                    freePopulatedFields(T, s, allocator, &result, fields_owned);
-                    return .{ .err = makePathError(allocator, path, .out_of_memory, "Out of memory building path", null, null) };
-                };
-                defer allocator.free(field_path);
-
-                const field_result = fromValueInternalWithPath(field.type, allocator, member.v, opts, field_path);
-                switch (field_result) {
-                    .ok => |v| {
-                        @field(result, field.name) = v;
-                        fields_found[i] = true;
-                        fields_owned[i] = true;
-                        matched = true;
-                    },
-                    .err => |e| {
-                        freePopulatedFields(T, s, allocator, &result, fields_owned);
-                        return .{ .err = e };
-                    },
-                }
-            }
-        }
-
-        if (!matched and !opts.ignore_unknown_fields) {
-            freePopulatedFields(T, s, allocator, &result, fields_owned);
-            return .{ .err = makeFoundError(allocator, path, .unknown_field, "Unknown field", null, member.k) };
-        }
-    }
-
-    // Check required fields and set defaults
-    inline for (s.fields, 0..) |field, i| {
-        const field_cfg = comptime getFieldConfig(T, field.name);
-
-        if (!fields_found[i]) {
-            if (comptime field.default_value_ptr) |default_ptr| {
-                const default_val: *const field.type = @ptrCast(@alignCast(default_ptr));
-                @field(result, field.name) = default_val.*;
-            } else if (comptime field_cfg.skip) {
-                @field(result, field.name) = std.mem.zeroes(field.type);
-            } else if (@typeInfo(field.type) == .optional) {
-                @field(result, field.name) = null;
-            } else {
-                freePopulatedFields(T, s, allocator, &result, fields_owned);
-                return .{ .err = makePathError(allocator, path, .missing_field, "Missing required field", field.name, null) };
-            }
-        }
-    }
-
     return .{ .ok = result };
 }
 
-/// Result type for inline field matching with path tracking
-const InlineMatchResult = union(enum) {
-    matched: void,
-    not_matched: void,
-    err: UnmarshalErrorInfo,
-};
-
-/// Try to unmarshal a JSON member into an inline struct field with path tracking
-fn tryUnmarshalInlineFieldWithPath(
-    comptime FieldType: type,
-    result_ptr: anytype,
-    allocator: std.mem.Allocator,
-    member: Member,
-    opts: UnmarshalOptions,
-    path: []const u8,
-) InlineMatchResult {
-    const ft_info = @typeInfo(FieldType);
-
-    if (ft_info == .optional) {
-        const ChildType = ft_info.optional.child;
-        const child_info = @typeInfo(ChildType);
-        if (child_info == .@"struct") {
-            if (result_ptr.* == null) {
-                result_ptr.* = std.mem.zeroes(ChildType);
-            }
-            return tryUnmarshalInlineStructMemberWithPath(ChildType, &result_ptr.*.?, allocator, member, opts, path);
-        }
-    } else if (ft_info == .@"struct") {
-        return tryUnmarshalInlineStructMemberWithPath(FieldType, result_ptr, allocator, member, opts, path);
-    }
-
-    return .not_matched;
-}
-
-/// Try to match and unmarshal a member into an inline struct with path tracking
-fn tryUnmarshalInlineStructMemberWithPath(
+/// Counterpart of `unmarshalStruct`. Returns the error, if there is one.
+fn fillStructWithPath(
     comptime T: type,
-    result_ptr: *T,
+    comptime s: std.builtin.Type.Struct,
     allocator: std.mem.Allocator,
-    member: Member,
+    result: *T,
+    fields_found: *[s.fields.len]bool,
+    obj: []const Member,
     opts: UnmarshalOptions,
     path: []const u8,
-) InlineMatchResult {
-    const s = @typeInfo(T).@"struct";
+    comptime is_inline: bool,
+) ?UnmarshalErrorInfo {
+    // SONNY-2417: about 9 backward branches per field here; see
+    // unmarshalStruct.
+    @setEvalBranchQuota(1_000 + 64 * s.fields.len);
+    const unknown_field_idx = comptime findUnknownFieldIndex(T, s);
 
-    inline for (s.fields) |field| {
-        const json_name = comptime getJsonFieldName(T, field.name);
-        const field_cfg = comptime getFieldConfig(T, field.name);
-
-        if (comptime field_cfg.skip) {
-            continue;
-        } else if (comptime field_cfg.@"inline") {
-            const nested_result = tryUnmarshalInlineFieldWithPath(field.type, &@field(result_ptr.*, field.name), allocator, member, opts, path);
-            switch (nested_result) {
-                .matched => return .matched,
-                .not_matched => {},
-                .err => |e| return .{ .err = e },
+    for (obj) |member| {
+        if (!is_inline and unknown_field_idx == null and !opts.ignore_unknown_fields) {
+            if (!structHasKey(T, member.k, opts.match_case_insensitive)) {
+                return makeFoundError(allocator, path, .unknown_field, "Unknown field", null, member.k);
             }
-        } else if (matchFieldName(member.k, json_name, opts.match_case_insensitive)) {
-            const field_path = pointer.append(path, json_name, allocator) catch {
-                return .{ .err = makePathError(allocator, path, .out_of_memory, "Out of memory building path", null, null) };
-            };
-            defer allocator.free(field_path);
+        }
+        inline for (s.fields, 0..) |field, i| {
+            const field_cfg = comptime getFieldConfig(T, field.name);
+            const json_name = comptime getJsonFieldName(T, field.name);
+            if (comptime !field_cfg.skip and !field_cfg.unknown and InlineStruct(T, field) == null) {
+                if (matchFieldName(member.k, json_name, opts.match_case_insensitive)) {
+                    const field_path = pointer.append(path, json_name, allocator) catch {
+                        return makePathError(allocator, path, .out_of_memory, "Out of memory building path", null, null);
+                    };
+                    defer allocator.free(field_path);
 
-            const field_result = fromValueInternalWithPath(field.type, allocator, member.v, opts, field_path);
-            switch (field_result) {
-                .ok => |v| {
-                    @field(result_ptr.*, field.name) = v;
-                    return .matched;
-                },
-                .err => |e| return .{ .err = e },
+                    switch (fromValueInternalWithPath(field.type, allocator, member.v, opts, field_path)) {
+                        .ok => |value| {
+                            // The last member with the name counts.
+                            if (fields_found[i]) freeInternal(field.type, allocator, &@field(result, field.name));
+                            @field(result, field.name) = value;
+                            fields_found[i] = true;
+                        },
+                        .err => |e| return e,
+                    }
+                }
             }
         }
     }
 
-    return .not_matched;
+    // Fill the inline fields, check required fields and set defaults.
+    inline for (s.fields, 0..) |field, i| {
+        const field_cfg = comptime getFieldConfig(T, field.name);
+        const Inline = comptime InlineStruct(T, field);
+        if (comptime field_cfg.unknown) {
+            // Assigned below
+        } else if (Inline != null and fillsInline(field, Inline.?, obj, opts)) {
+            switch (unmarshalStructWithPath(Inline.?, @typeInfo(Inline.?).@"struct", allocator, obj, opts, path, true)) {
+                .ok => |value| @field(result, field.name) = value,
+                .err => |e| return e,
+            }
+            fields_found[i] = true;
+        } else if (!fields_found[i]) {
+            if (!setDefault(field, field_cfg, &@field(result, field.name))) {
+                return makePathError(allocator, path, .missing_field, "Missing required field", field.name, null);
+            }
+        }
+    }
+
+    if (unknown_field_idx) |idx| {
+        const field = s.fields[idx];
+        @field(result, field.name) = collectUnknown(T, field.type, allocator, if (is_inline) &.{} else obj, opts) catch |err| {
+            if (err == error.OutOfMemory) return makePathError(allocator, path, .out_of_memory, "Out of memory", null, null);
+            return makePathError(allocator, path, .json_parse, "Nesting too deep", null, null);
+        };
+    }
+    return null;
 }
 
 /// Tagged union unmarshaling with path tracking
@@ -1363,6 +1166,7 @@ fn freeInternal(comptime T: type, allocator: std.mem.Allocator, value: *T) void 
 
     if (T == Value) return value_mod.free(allocator, value.*);
     if (T == Number) return value_mod.free(allocator, .{ .num = value.* });
+    if (comptime isStringHashMapValue(T)) return freeStringHashMap(allocator, value);
 
     switch (info) {
         .pointer => |ptr| {
@@ -2567,4 +2371,114 @@ test "found stays valid after the document is freed" {
         defer err.deinit(allocator);
         try std.testing.expectEqualStrings(case[2], err.found.?);
     }
+}
+
+/// The same through both ways of unmarshaling
+fn expectUnmarshal(comptime T: type, expected: UnmarshalError!T, input: []const u8, opts: UnmarshalOptions) !void {
+    const allocator = std.testing.allocator;
+    var err = json.ParseError.init();
+    var doc = try json.parse(allocator, input, .{}, &err);
+    defer doc.deinit();
+    var plain = fromValueWithOptions(T, allocator, doc.root, opts);
+    defer if (plain) |*v| free(T, allocator, v) else |_| {};
+    try std.testing.expectEqualDeep(expected, plain);
+
+    var info = fromValueWithInfo(T, allocator, doc.root, opts);
+    defer switch (info) {
+        .ok => |*v| free(T, allocator, v),
+        .err => |e| e.deinit(allocator),
+    };
+    if (expected) |v| {
+        try std.testing.expect(info == .ok);
+        try std.testing.expectEqualDeep(v, info.ok);
+    } else |_| {
+        try std.testing.expect(info == .err);
+    }
+}
+
+test "inline fields have defaults and required members" {
+    const Inner = struct { q: []const u8, k: u8 = 7 };
+    const Outer = struct {
+        const json_config = .{ .in = FieldConfig{ .@"inline" = true } };
+        id: u8,
+        in: Inner,
+    };
+    try expectUnmarshal(Outer, .{ .id = 1, .in = .{ .q = "x" } }, "{\"id\":1,\"q\":\"x\"}", .{});
+    try expectUnmarshal(Outer, .{ .id = 1, .in = .{ .q = "x", .k = 9 } }, "{\"k\":9,\"id\":1,\"q\":\"x\"}", .{ .ignore_unknown_fields = false });
+    try expectUnmarshal(Outer, error.MissingField, "{\"id\":1}", .{});
+    try expectUnmarshal(Outer, error.MissingField, "{\"q\":\"x\"}", .{});
+    try expectUnmarshal(Outer, error.UnknownField, "{\"id\":1,\"q\":\"x\",\"in\":1}", .{ .ignore_unknown_fields = false });
+
+    const Optional = struct {
+        const json_config = .{ .in = FieldConfig{ .@"inline" = true } };
+        in: ?Inner,
+    };
+    try expectUnmarshal(Optional, .{ .in = null }, "{\"other\":1}", .{});
+    try expectUnmarshal(Optional, .{ .in = .{ .q = "x" } }, "{\"q\":\"x\"}", .{});
+    try expectUnmarshal(Optional, error.MissingField, "{\"k\":1}", .{});
+}
+
+test "the last of several matching members counts" {
+    const Named = struct { name: []const u8 };
+    try expectUnmarshal(Named, .{ .name = "c" }, "{\"name\":\"a\",\"NAME\":\"b\",\"Name\":\"c\"}", .{ .match_case_insensitive = true });
+}
+
+fn unmarshalUnknown(allocator: std.mem.Allocator, input: []const u8) !void {
+    const List = struct {
+        const json_config = .{ .extra = FieldConfig{ .unknown = true } };
+        id: u8,
+        extra: []Member,
+    };
+    var list = try unmarshal(List, allocator, input);
+    for (list.extra) |m| value_mod.freeMember(allocator, m);
+    allocator.free(list.extra);
+    _ = &list;
+}
+
+test "collecting unknown members frees everything when memory runs out" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, unmarshalUnknown, .{"{\"a\":[1,\"b\"],\"id\":1,\"c\":{\"d\":null},\"e\":2}"});
+}
+
+fn unmarshalUnknownMap(allocator: std.mem.Allocator, input: []const u8) !void {
+    const Map = struct {
+        const json_config = .{ .extra = FieldConfig{ .unknown = true } };
+        id: u8,
+        extra: std.StringHashMap(Value),
+    };
+    var map = try unmarshal(Map, allocator, input);
+    defer free(Map, allocator, &map);
+    try std.testing.expectEqual(3, map.extra.count());
+    try std.testing.expectEqualStrings("2", map.extra.get("e").?.num.lexeme);
+}
+
+test "unknown members in a map" {
+    const allocator = std.testing.allocator;
+    const input = "{\"a\":[1,\"b\"],\"id\":1,\"c\":{\"d\":null},\"e\":2}";
+    try std.testing.checkAllAllocationFailures(allocator, unmarshalUnknownMap, .{input});
+
+    const Both = struct {
+        const json_config = .{ .extra = FieldConfig{ .unknown = true }, .more = FieldConfig{ .@"inline" = true } };
+        const More = struct {
+            const json_config = .{ .rest = FieldConfig{ .unknown = true } };
+            a: []Value,
+            level: enum { low, high } = .high,
+            rest: ?[]Member,
+        };
+        id: u8,
+        more: More,
+        extra: ?std.StringHashMap(Value),
+    };
+    var both = unmarshalWithInfo(Both, allocator, input);
+    try std.testing.expect(both == .ok);
+    defer free(Both, allocator, &both.ok);
+    try std.testing.expectEqual(2, both.ok.extra.?.count());
+    try std.testing.expectEqual(2, both.ok.more.a.len);
+    try std.testing.expectEqual(.high, both.ok.more.level);
+    try std.testing.expectEqual(null, both.ok.more.rest);
+}
+
+test "errors free their texts" {
+    const result = unmarshalWithInfo(enum { a }, std.testing.allocator, "\"b\"");
+    defer result.err.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("b", result.err.found.?);
 }
