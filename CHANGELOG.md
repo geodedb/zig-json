@@ -121,6 +121,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (SONNY-8483).
 - Objects with repeated names are equal only if both have the same values for
   each name, in the same order (SONNY-8483).
+- Exponents of numbers are exact up to 2147483646 instead of 1000000000. For
+  numbers beyond that, `compileSchema` and `validate` report a limit where they
+  could only guess the result (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

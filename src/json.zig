@@ -103,6 +103,8 @@ pub const Number = struct {
     lexeme: []const u8,
     sign: i8,
     digits: []const u8,
+    /// `std.math.maxInt(i32)` also stands for everything above it, and
+    /// `-std.math.maxInt(i32)` for everything below it.
     exp10: i32,
 
     pub fn isInteger(self: Number) bool {

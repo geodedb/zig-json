@@ -19,7 +19,8 @@ fn BudgetError(comptime Budget: type) type {
 
 /// Whether `a` and `b` are equal, accounting for every comparison: that of two
 /// objects takes up to the product of their sizes. Members are equal in any
-/// order, but those with the same name must be in the same one.
+/// order, but those with the same name must be in the same one. With exponents
+/// beyond the limit of `Number`, equality can take all of the budget.
 pub fn eql(budget: anytype, a: Value, b: Value) BudgetError(@TypeOf(budget))!bool {
     try budget.step(1);
     if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
@@ -29,7 +30,13 @@ pub fn eql(budget: anytype, a: Value, b: Value) BudgetError(@TypeOf(budget))!boo
         .num => |n| {
             // `compare` reads both to the end.
             try budget.step(n.digits.len / 16 + b.num.digits.len / 16);
-            return number_mod.compare(n, b.num) == 0;
+            const x = number_mod.split(n);
+            const y = number_mod.split(b.num);
+            if (number_mod.compareParts(x, y) != 0) return false;
+            // Nobody knows whether these are equal, so no budget allows it. A
+            // step has been taken, so this is more than any has left.
+            if (x.saturated()) try budget.step(std.math.maxInt(u64));
+            return true;
         },
         .str => |str| return eqlStr(budget, str, b.str),
         .arr => |items| {

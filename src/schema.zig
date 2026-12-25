@@ -823,6 +823,7 @@ fn regexCompileError(e: error{ InvalidPattern, OutOfMemory, WorkLimit }, err: *P
 fn parseNumberKeyword(n: Number, err: *ParseError) error{JsonParse}!number_mod.Parts {
     const parts = number_mod.split(n);
     if (parts.kind != .finite) return invalidSchema(err);
+    if (parts.saturated()) return schemaLimit(err);
     return parts;
 }
 
@@ -1408,6 +1409,9 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
     if (number) |num| {
         // Infinity and NaN fail every numeric keyword.
         const finite = num.kind == .finite;
+        const compared = node.minimum != null or node.maximum != null or
+            node.exclusive_minimum != null or node.exclusive_maximum != null or node.multiple_of != null;
+        if (compared and num.saturated()) return error.ValidationLimit;
 
         if (node.minimum) |min| {
             if (!finite or number_mod.compareParts(num, min) < 0) {
@@ -3545,5 +3549,48 @@ test "SONNY-8483: a compiled schema does not need its document" {
             a.free(report.errors);
         }
         try std.testing.expect(report.ok);
+    }
+}
+
+test "SONNY-8483: exponents beyond the limit give no verdict" {
+    const a = std.testing.allocator;
+    var err = json.ParseError.init();
+    for ([_]struct { []const u8, []const u8, ?bool }{
+        .{ "{\"maximum\":1e1000000000}", "1e2000000000", false },
+        .{ "{\"const\":1e1000000000}", "1e2000000000", false },
+        .{ "{\"exclusiveMinimum\":1e-2000000000}", "1e-1000000000", true },
+        .{ "{\"maximum\":10}", "1e99999999999", null },
+        .{ "{\"exclusiveMinimum\":0}", "1e-99999999999", null },
+        .{ "{\"multipleOf\":3}", "1e99999999999", null },
+        .{ "{\"const\":1e99999999998}", "1e99999999999", null },
+        .{ "{\"enum\":[1e-99999999998]}", "1e-99999999999", null },
+        .{ "{\"uniqueItems\":true}", "[1e99999999998,1e99999999999]", null },
+        .{ "{\"not\":{\"const\":1e99999999998}}", "1e99999999999", null },
+        // Clear all the same
+        .{ "{\"const\":2e99999999999}", "1e99999999999", false },
+        .{ "{\"const\":-1e99999999999}", "1e99999999999", false },
+        .{ "{\"const\":1e-99999999999}", "1e99999999999", false },
+        .{ "{\"const\":1e1000000000}", "1e99999999999", false },
+        .{ "{\"type\":\"integer\"}", "1e99999999999", true },
+        .{ "{\"type\":\"integer\"}", "1e-99999999999", false },
+        .{ "{\"maximum\":0}", "0e99999999999", true },
+        .{ "{\"maxLength\":1e99999999999}", "\"a\"", true },
+    }) |case| {
+        const schema_json, const text, const want = case;
+        errdefer std.debug.print("schema: {s}\ninstance: {s}\n", .{ schema_json, text });
+        var inst = try json.parse(a, text, .{}, &err);
+        defer inst.deinit();
+        const got: ?bool = verdict(schema_json, inst.root, .{}) catch |e| switch (e) {
+            error.ValidationLimit => null,
+            else => return e,
+        };
+        try std.testing.expectEqual(want, got);
+    }
+    for ([_][]const u8{ "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf" }) |keyword| {
+        for ([_][]const u8{ "1e99999999999", "1e-99999999999" }) |bound| {
+            const schema_json = try std.fmt.allocPrint(a, "{{\"{s}\":{s}}}", .{ keyword, bound });
+            defer a.free(schema_json);
+            try std.testing.expectEqual(.SchemaLimit, try compileCode(a, schema_json, .{}, null));
+        }
     }
 }
