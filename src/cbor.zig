@@ -246,6 +246,12 @@ pub const Encoder = struct {
         }
     }
 
+    /// The nearest f64, which must not be infinity
+    fn parseFinite(lexeme: []const u8) error{InvalidFloat}!f64 {
+        const f = std.fmt.parseFloat(f64, lexeme) catch return error.InvalidFloat;
+        return if (std.math.isFinite(f)) f else error.InvalidFloat;
+    }
+
     fn encodeNumber(self: *Self, num: json.Number) !void {
         // Try to parse as integer first
         const lexeme = num.lexeme;
@@ -273,7 +279,7 @@ pub const Encoder = struct {
                 // Unsigned integer
                 const val = std.fmt.parseInt(u64, lexeme, 10) catch {
                     // Fall through to float
-                    const f = std.fmt.parseFloat(f64, lexeme) catch return error.InvalidFloat;
+                    const f = try parseFinite(lexeme);
                     try self.writeFloat64(f);
                     return;
                 };
@@ -281,7 +287,7 @@ pub const Encoder = struct {
             } else {
                 // Negative integer: CBOR stores -1 - value in 64 bits.
                 const val = std.fmt.parseInt(i65, lexeme, 10) catch {
-                    const f = std.fmt.parseFloat(f64, lexeme) catch return error.InvalidFloat;
+                    const f = try parseFinite(lexeme);
                     try self.writeFloat64(f);
                     return;
                 };
@@ -293,7 +299,7 @@ pub const Encoder = struct {
             }
         } else {
             // Float
-            const f = std.fmt.parseFloat(f64, lexeme) catch return error.InvalidFloat;
+            const f = try parseFinite(lexeme);
             try self.writeFloat64(f);
         }
     }
@@ -2199,4 +2205,15 @@ test "maps with equal names can be allowed" {
     try std.testing.expectEqual(@as(usize, 2), value.obj.len);
     try std.testing.expectError(error.DuplicateKey, decode(std.testing.allocator, "\xa2\x61a\x01\x61a\x02", .{}));
     try std.testing.expectError(error.TrailingData, decode(std.testing.allocator, "\x01\x02", .{}));
+}
+
+test "SONNY-8483: a number that is too large is not written as infinity" {
+    const a = std.testing.allocator;
+    const huge = "1" ++ "0" ** 400;
+    for ([_][]const u8{ "1e999", "-1e999", "1.5e99999999999", huge, "-" ++ huge }) |text| {
+        var err: json.ParseError = undefined;
+        var doc = try json.parse(a, text, .{}, &err);
+        defer doc.deinit();
+        try std.testing.expectError(error.InvalidFloat, encode(a, doc.root, .{}));
+    }
 }
