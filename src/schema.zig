@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const string_map = @import("string_map.zig");
+const format_mod = @import("format.zig");
 const json = @import("json.zig");
 const pointer = @import("pointer.zig");
 const regex_mod = @import("regex_ecma262.zig");
@@ -155,6 +156,7 @@ const CompileLimits = struct {
     work: u64,
     /// What is left of `max_external_schemas`
     external: u32,
+    opts: SchemaOptions,
     /// The schema to compile, and the external schemas in the order in which
     /// they were fetched
     documents: std.ArrayList(SchemaDocument) = .empty,
@@ -249,7 +251,7 @@ pub fn compile(a: std.mem.Allocator, doc: *const Document, opts: SchemaOptions, 
     errdefer arena.deinit();
     const alloc = arena.allocator();
 
-    var limits: CompileLimits = .{ .scratch = a, .bytes = opts.max_schema_bytes, .work = opts.max_schema_work, .external = opts.max_external_schemas };
+    var limits: CompileLimits = .{ .scratch = a, .bytes = opts.max_schema_bytes, .work = opts.max_schema_work, .external = opts.max_external_schemas, .opts = opts };
     try limits.spendValue(doc.root, 0, err);
     const root = try compileNode(alloc, doc.root, "", &limits, err, 0);
 
@@ -608,7 +610,13 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, limits: *Co
                         node.pattern = re;
                     }
                 } else if (std.mem.eql(u8, m.k, "format")) {
-                    if (m.v == .str) node.format = try a.dupe(u8, m.v.str);
+                    if (limits.opts.format_assertion and !limits.opts.ignore_unknown_formats and
+                        findFormat(m.v.str, limits.opts) == null)
+                    {
+                        err.* = .{ .code = .UnknownFormat, .line = 1, .col = 1, .offset = 0 };
+                        return error.JsonParse;
+                    }
+                    node.format = try a.dupe(u8, m.v.str);
                 } else if (std.mem.eql(u8, m.k, "minItems")) {
                     if (m.v == .num) node.min_items = try parseIntKeyword(m.v.num, err);
                 } else if (std.mem.eql(u8, m.k, "maxItems")) {
@@ -877,10 +885,12 @@ fn parseTypeKeyword(v: Value, err: *ParseError) error{JsonParse}!std.EnumSet(Typ
 
 /// Why validation stopped before it reached a verdict.
 ///
+/// `error.UnknownFormat` is for a schema that was compiled with other options.
+///
 /// None of these says that an instance does or does not match. They therefore
 /// end the whole validation, through every nested context: inside `not`, `if`,
 /// `oneOf`, ... "could not tell" must never be read as "did not match".
-const ValidateError = error{ OutOfMemory, RegexLimit, ValidationLimit, DepthLimit, RefUnresolved };
+const ValidateError = error{ OutOfMemory, RegexLimit, ValidationLimit, DepthLimit, RefUnresolved, UnknownFormat };
 
 /// Steps for visiting one schema node with one value.
 const node_steps = 8;
@@ -961,6 +971,26 @@ const ValidationContext = struct {
             error.RegexLimit => if (max < allowed) error.ValidationLimit else error.RegexLimit,
             error.OutOfMemory => error.OutOfMemory,
         };
+    }
+
+    /// Whether `str` has the format `name`.
+    fn hasFormat(self: *ValidationContext, name: []const u8, str: []const u8) ValidateError!bool {
+        const known = findFormat(name, self.opts) orelse return if (self.opts.ignore_unknown_formats) true else error.UnknownFormat;
+        try self.spend(str.len / 16);
+        const format = switch (known) {
+            .custom => |validator| return validator.validate(str),
+            .built_in => |format| format,
+        };
+        if (format != .regex) return format_mod.matches(format, str);
+
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        _ = regex_mod.Regex.compileWithin(str, arena.allocator(), self.allocator, self.steps) catch |e| return switch (e) {
+            error.InvalidPattern => false,
+            error.WorkLimit => error.ValidationLimit,
+            error.OutOfMemory => error.OutOfMemory,
+        };
+        return true;
     }
 
     /// Whether two of `items` are equal. Only those with the same hash are
@@ -1413,8 +1443,7 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
 
         if (node.format) |fmt| {
             if (ctx.opts.format_assertion) {
-                try ctx.spend(str.len / 16);
-                if (!validateFormat(str, fmt, ctx.opts)) {
+                if (!try ctx.hasFormat(fmt, str)) {
                     var msg_buf: [64]u8 = undefined;
                     const msg = std.fmt.bufPrint(&msg_buf, "must match format {s}", .{fmt}) catch "invalid format";
                     try ctx.addError(inst_ptr, node.location, "format", msg);
@@ -1740,36 +1769,17 @@ fn countUtf8CodePoints(str: []const u8) u64 {
     return count;
 }
 
-fn validateFormat(str: []const u8, fmt: []const u8, opts: SchemaOptions) bool {
-    // Check custom format validators first
-    if (opts.custom_formats) |custom| {
-        for (custom) |validator| {
-            if (std.mem.eql(u8, validator.name, fmt)) {
-                return validator.validate(str);
-            }
-        }
-    }
+const KnownFormat = union(enum) {
+    custom: json.FormatValidator,
+    built_in: format_mod.Format,
+};
 
-    // Built-in format validators
-    if (std.mem.eql(u8, fmt, "email")) {
-        return std.mem.indexOf(u8, str, "@") != null;
+/// What checks the format `name`. Those of the caller come first.
+fn findFormat(name: []const u8, opts: SchemaOptions) ?KnownFormat {
+    for (opts.custom_formats orelse &.{}) |validator| {
+        if (std.mem.eql(u8, validator.name, name)) return .{ .custom = validator };
     }
-    if (std.mem.eql(u8, fmt, "uri")) {
-        return std.mem.indexOf(u8, str, "://") != null;
-    }
-    if (std.mem.eql(u8, fmt, "date")) {
-        if (str.len != 10) return false;
-        return str[4] == '-' and str[7] == '-';
-    }
-    if (std.mem.eql(u8, fmt, "date-time")) {
-        return std.mem.indexOf(u8, str, "T") != null;
-    }
-    if (std.mem.eql(u8, fmt, "uuid")) {
-        if (str.len != 36) return false;
-        return str[8] == '-' and str[13] == '-' and str[18] == '-' and str[23] == '-';
-    }
-    // Unknown formats pass
-    return true;
+    return .{ .built_in = std.meta.stringToEnum(format_mod.Format, name) orelse return null };
 }
 
 test "validate type string" {
@@ -3419,4 +3429,59 @@ test "SONNY-8483: only a schema that does not exist can be replaced" {
         serve.fail = error.Timeout;
         try std.testing.expectEqual(.ResolverFailed, try compileCode(a, schema_json, .{}, resolver));
     }
+}
+
+test "SONNY-8483: formats are checked, and unknown ones are refused" {
+    const a = std.testing.allocator;
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "date-time", "T", false },               .{ "date-time", "2024-01-01T00:00:00Z", true },
+        .{ "email", "@", false },                   .{ "email", "a@b.c", true },
+        .{ "date", "abcd-ef-gh", false },           .{ "date", "2024-01-01", true },
+        .{ "time", "x", false },                    .{ "time", "00:00:00Z", true },
+        .{ "hostname", "-", false },                .{ "hostname", "a.b", true },
+        .{ "ipv4", "anything", false },             .{ "ipv4", "10.0.0.1", true },
+        .{ "ipv6", "anything", false },             .{ "ipv6", "::1", true },
+        .{ "uri", "://", false },                   .{ "uri", "urn:isbn:1", true },
+        .{ "uri", "a", false },                     .{ "uri-reference", "a", true },
+        .{ "uri-reference", ":", false },           .{ "uuid", "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz", false },
+        .{ "regex", "(", false },                   .{ "regex", "^a+$", true },
+        .{ "regex", "a{1000}{1000}{1000}", false },
+    }) |case| {
+        const format, const text, const want = case;
+        errdefer std.debug.print("{s}: {s}\n", .{ format, text });
+        const schema_json = try std.fmt.allocPrint(a, "{{\"format\":\"{s}\"}}", .{format});
+        defer a.free(schema_json);
+        if (verdict(schema_json, .{ .str = text }, .{})) |got| {
+            try std.testing.expectEqual(want, got);
+        } else |err| {
+            // Too large a pattern is no verdict.
+            try std.testing.expectEqual(error.ValidationLimit, err);
+            try std.testing.expect(!want);
+        }
+        // Only strings have a format, and an annotation has no effect.
+        try std.testing.expect(try verdict(schema_json, .null, .{}));
+        try std.testing.expect(try verdict(schema_json, .{ .str = text }, .{ .format_assertion = false }));
+    }
+
+    const unknown = "{\"properties\":{\"a\":{\"format\":\"ipv5\"}}}";
+    try std.testing.expectEqual(.UnknownFormat, try compileCode(a, unknown, .{}, null));
+    try std.testing.expectEqual(null, try compileCode(a, unknown, .{ .format_assertion = false }, null));
+    try std.testing.expectEqual(null, try compileCode(a, unknown, .{ .ignore_unknown_formats = true }, null));
+    const custom = [_]json.FormatValidator{.{ .name = "ipv5", .validate = struct {
+        fn validate(text: []const u8) bool {
+            return text.len == 5;
+        }
+    }.validate }};
+    try std.testing.expectEqual(null, try compileCode(a, unknown, .{ .custom_formats = &custom }, null));
+
+    // The options for `validate` can be others than those for `compile`.
+    var err = json.ParseError.init();
+    var doc = try json.parse(a, "{\"format\":\"ipv5\"}", .{}, &err);
+    defer doc.deinit();
+    var compiled = try compile(a, &doc, .{ .format_assertion = false }, null, &err);
+    defer compiled.deinit();
+    try std.testing.expectError(error.UnknownFormat, validate(a, &compiled, .{ .str = "a" }, .{}));
+    var report = try validate(a, &compiled, .{ .str = "a" }, .{ .custom_formats = &custom });
+    defer report.deinit(a);
+    try std.testing.expect(!report.ok);
 }

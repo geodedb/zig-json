@@ -110,6 +110,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it (SONNY-8483).
 - `ldCompact` no longer uses a compact IRI or an IRI as a key if the context
   defines it as a term with another meaning (SONNY-8483).
+- `validate` checks the formats date-time, date, time, email, hostname, ipv4,
+  ipv6, uri, uri-reference, uuid and regex. With `format_assertion`,
+  which is the default, `compileSchema` fails with the new
+  `ErrorCode.UnknownFormat` for every other format that is not in
+  `custom_formats`; `SchemaOptions.ignore_unknown_formats` accepts them. The new
+  `error.UnknownFormat` of `validate` is for a schema compiled with other options
+  (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

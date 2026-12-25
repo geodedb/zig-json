@@ -453,6 +453,13 @@ A keyword with a value it cannot have, such as `"maxLength": -1` or
 `"required": "name"`, makes the schema invalid (`ErrorCode.SchemaInvalid`).
 Unknown keywords are ignored.
 
+`format` is checked unless `format_assertion` is false. The formats are
+`date-time`, `date`, `time`, `email`, `hostname`, `ipv4`, `ipv6`, `uri`,
+`uri-reference`, `uuid`, `regex` and those in `custom_formats`. Host names are
+ASCII; the Unicode form of a label with `xn--` is not checked. A schema with any
+other format does not compile (`ErrorCode.UnknownFormat`), unless
+`ignore_unknown_formats` is true. Pass the same options to `validate`.
+
 The resolver is asked once for every URI that a reference needs and that `doc`
 does not define itself, even if another external schema contains a schema with
 that URI. Schemas with the same URI must be equal. If the resolver returns
@@ -1093,6 +1100,7 @@ pub const SchemaOptions = struct {
     max_ref_depth: u16 = 64,
     max_errors: u16 = 8,
     format_assertion: bool = true,
+    ignore_unknown_formats: bool = false,
     regex_max_steps: u32 = 1_000_000, // for every 256 bytes of a string
     max_validation_steps: u64 = 100_000_000,
     custom_formats: ?[]const FormatValidator = null,
