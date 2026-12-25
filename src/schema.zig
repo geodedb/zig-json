@@ -58,7 +58,7 @@ pub const SchemaNode = struct {
     ref: ?[]const u8 = null,
     dynamic_ref: ?[]const u8 = null,
 
-    schema_type: ?[]const []const u8 = null,
+    schema_type: ?std.EnumSet(TypeName) = null,
     const_val: ?Value = null,
     enum_vals: ?[]Value = null,
 
@@ -110,6 +110,8 @@ pub const SchemaNode = struct {
     is_bool_schema: bool = false,
     bool_value: bool = true,
 };
+
+const TypeName = enum { null, boolean, string, array, object, number, integer };
 
 const PatternProperty = struct {
     pattern: *regex_mod.Regex,
@@ -453,7 +455,7 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, limits: *Co
                     // Draft 2019-09. Ignoring it would accept what it rejects.
                     return unresolvedRef(err);
                 } else if (std.mem.eql(u8, m.k, "type")) {
-                    node.schema_type = try parseTypeKeyword(a, m.v);
+                    node.schema_type = try parseTypeKeyword(m.v, err);
                 } else if (std.mem.eql(u8, m.k, "const")) {
                     node.const_val = m.v;
                 } else if (std.mem.eql(u8, m.k, "enum")) {
@@ -702,22 +704,18 @@ fn parseIntKeyword(n: Number) ?u64 {
     return value;
 }
 
-fn parseTypeKeyword(a: std.mem.Allocator, v: Value) !?[]const []const u8 {
-    switch (v) {
-        .str => |s| {
-            var types: std.ArrayList([]const u8) = .empty;
-            try types.append(a, try a.dupe(u8, s));
-            return try types.toOwnedSlice(a);
-        },
-        .arr => |arr| {
-            var types: std.ArrayList([]const u8) = .empty;
-            for (arr) |item| {
-                if (item == .str) try types.append(a, try a.dupe(u8, item.str));
-            }
-            return try types.toOwnedSlice(a);
-        },
-        else => return null,
+/// The types a `type` keyword names. Unknown and repeated names are invalid.
+fn parseTypeKeyword(v: Value, err: *ParseError) error{JsonParse}!std.EnumSet(TypeName) {
+    var types: std.EnumSet(TypeName) = .empty;
+    const names = if (v == .arr) v.arr else &[_]Value{v};
+    if (names.len == 0) return invalidSchema(err);
+    for (names) |name| {
+        if (name != .str) return invalidSchema(err);
+        const t = std.meta.stringToEnum(TypeName, name.str) orelse return invalidSchema(err);
+        if (types.contains(t)) return invalidSchema(err);
+        types.insert(t);
     }
+    return types;
 }
 
 /// Why validation stopped before it reached a verdict.
@@ -1245,14 +1243,18 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
 
     // Type validation
     if (node.schema_type) |types| {
-        var type_valid = false;
-        try ctx.spend(types.len / 8);
-        for (types) |t| {
-            if (matchType(inst, t)) {
-                type_valid = true;
-                break;
-            }
-        }
+        const type_valid = switch (inst) {
+            .null => types.contains(.null),
+            .bool => types.contains(.boolean),
+            .str => types.contains(.string),
+            .arr => types.contains(.array),
+            .obj => types.contains(.object),
+            .num => |num| types.contains(.number) or integer: {
+                if (!types.contains(.integer)) break :integer false;
+                try ctx.spend(num.digits.len / 16);
+                break :integer number_mod.isInteger(num);
+            },
+        };
         if (!type_valid) {
             try ctx.addError(inst_ptr, node.location, "type", "type mismatch");
         }
@@ -1684,19 +1686,6 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
             }
         }
     }
-}
-
-fn matchType(v: Value, t: []const u8) bool {
-    if (std.mem.eql(u8, t, "null")) return v == .null;
-    if (std.mem.eql(u8, t, "boolean")) return v == .bool;
-    if (std.mem.eql(u8, t, "string")) return v == .str;
-    if (std.mem.eql(u8, t, "array")) return v == .arr;
-    if (std.mem.eql(u8, t, "object")) return v == .obj;
-    if (std.mem.eql(u8, t, "number")) return v == .num;
-    if (std.mem.eql(u8, t, "integer")) {
-        return v == .num and number_mod.isInteger(v.num);
-    }
-    return false;
 }
 
 /// Count UTF-8 code points in a string (for JSON Schema minLength/maxLength)
@@ -3013,4 +3002,49 @@ test "SONNY-8483: a reference under patternProperties stays in its resource" {
     try std.testing.expect(!try verdict(schema_json, .{ .obj = &number }, .{}));
     number[0].v = .{ .str = "" };
     try std.testing.expect(try verdict(schema_json, .{ .obj = &number }, .{}));
+}
+
+test "SONNY-8483: the names of a type are known and different" {
+    const a = std.testing.allocator;
+    const bad = [_][]const u8{
+        "\"int\"", "\"\"", "[\"string\",\"any\"]", "[\"null\",\"null\"]", "[]", "[1]", "1", "null",
+    };
+    for (bad) |value| {
+        const schema_json = try std.fmt.allocPrint(a, "{{\"type\":{s}}}", .{value});
+        defer a.free(schema_json);
+        errdefer std.debug.print("type: {s}\n", .{value});
+        try std.testing.expectEqual(.SchemaInvalid, try compileCode(a, schema_json, .{}, null));
+    }
+
+    const names = [_][]const u8{ "null", "boolean", "string", "array", "object", "number", "integer" };
+    const accepted = [_][]const u8{ "null", "true", "\"\"", "[]", "{}", "1.5", "10" };
+    for (names, 0..) |name, i| for (accepted, 0..) |inst_json, j| {
+        const schema_json = try std.fmt.allocPrint(a, "{{\"type\":[\"{s}\"]}}", .{name});
+        defer a.free(schema_json);
+        var err = json.ParseError.init();
+        var inst = try json.parse(a, inst_json, .{}, &err);
+        defer inst.deinit();
+        // An integer is a number as well.
+        const expected = i == j or (i == 5 and j == 6);
+        try std.testing.expectEqual(expected, try verdict(schema_json, inst.root, .{}));
+    };
+}
+
+test "SONNY-8483: the step budget covers the type of long numbers" {
+    const a = std.testing.allocator;
+    const text = try a.alloc(u8, 100_000);
+    defer a.free(text);
+    @memset(text, '0');
+    text[0] = '1';
+    text[1] = '.';
+    text[text.len - 1] = '1';
+    var err = json.ParseError.init();
+    var inst = try json.parse(a, text, .{}, &err);
+    defer inst.deinit();
+    const schema_json =
+        \\{"type":"integer"}
+    ;
+    try std.testing.expect(!try verdict(schema_json, inst.root, .{}));
+    // Apart from the type, one node with a long number takes about 6,300 steps.
+    try std.testing.expectError(error.ValidationLimit, verdict(schema_json, inst.root, .{ .max_validation_steps = 7_000 }));
 }
