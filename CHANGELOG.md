@@ -98,6 +98,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fields of type `Number` (SONNY-8483).
 - `toValue` converts enum values without a name to their integer, as `encode`
   does (SONNY-8483).
+- `UnmarshalErrorInfo.found` is a copy that stays valid after the document is
+  freed. Free `path` and `found` with the new `UnmarshalErrorInfo.deinit`
+  (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

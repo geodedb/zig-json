@@ -73,6 +73,15 @@ pub const UnmarshalErrorInfo = struct {
     found: ?[]const u8 = null,
     /// Human-readable error message
     message: []const u8,
+    /// `found` was allocated; `deinit` frees it.
+    found_is_copy: bool = false,
+
+    /// Free the texts of an error that this module returned, with the allocator
+    /// that was given to it.
+    pub fn deinit(self: UnmarshalErrorInfo, allocator: std.mem.Allocator) void {
+        allocator.free(self.path);
+        if (self.found_is_copy) allocator.free(self.found.?);
+    }
 
     /// Format error as a string
     pub fn format(self: UnmarshalErrorInfo, allocator: std.mem.Allocator) ![]u8 {
@@ -103,6 +112,14 @@ fn makePathError(allocator: std.mem.Allocator, path: []const u8, kind: Unmarshal
         .expected = expected,
         .found = found,
     };
+}
+
+/// `makePathError` with a copy of `found`, for text that belongs to the document
+fn makeFoundError(allocator: std.mem.Allocator, path: []const u8, kind: UnmarshalErrorKind, message: []const u8, expected: ?[]const u8, found: []const u8) UnmarshalErrorInfo {
+    var err = makePathError(allocator, path, kind, message, expected, null);
+    err.found = allocator.dupe(u8, found) catch return err;
+    err.found_is_copy = true;
+    return err;
 }
 
 /// Unmarshaling options
@@ -345,7 +362,7 @@ fn fromValueInternalWithPath(comptime T: type, allocator: std.mem.Allocator, val
                 return .{ .err = makePathError(allocator, path, .type_mismatch, "Type mismatch", "number", valueTypeName(value)) };
             }
             const result = numberToInt(T, value.num) catch {
-                return .{ .err = makePathError(allocator, path, .integer_overflow, "Integer overflow", @typeName(T), value.num.lexeme) };
+                return .{ .err = makeFoundError(allocator, path, .integer_overflow, "Integer overflow", @typeName(T), value.num.lexeme) };
             };
             return .{ .ok = result };
         },
@@ -353,14 +370,14 @@ fn fromValueInternalWithPath(comptime T: type, allocator: std.mem.Allocator, val
         .float => {
             if (value == .num) {
                 const result = numberToFloat(T, value.num) catch {
-                    return .{ .err = makePathError(allocator, path, .invalid_format, "Invalid float format", @typeName(T), value.num.lexeme) };
+                    return .{ .err = makeFoundError(allocator, path, .invalid_format, "Invalid float format", @typeName(T), value.num.lexeme) };
                 };
                 return .{ .ok = result };
             } else if (value == .str and opts.allow_nan_infinity) {
                 if (parseNanInfinity(T, value.str)) |result| {
                     return .{ .ok = result };
                 }
-                return .{ .err = makePathError(allocator, path, .invalid_format, "Invalid NaN/Infinity string", "NaN, Infinity, or -Infinity", value.str) };
+                return .{ .err = makeFoundError(allocator, path, .invalid_format, "Invalid NaN/Infinity string", "NaN, Infinity, or -Infinity", value.str) };
             }
             return .{ .err = makePathError(allocator, path, .type_mismatch, "Type mismatch", "number", valueTypeName(value)) };
         },
@@ -503,18 +520,18 @@ fn fromValueInternalWithPath(comptime T: type, allocator: std.mem.Allocator, val
         .@"enum" => {
             if (value == .str) {
                 const result = std.meta.stringToEnum(T, value.str) orelse {
-                    return .{ .err = makePathError(allocator, path, .invalid_format, "Invalid enum value", @typeName(T), value.str) };
+                    return .{ .err = makeFoundError(allocator, path, .invalid_format, "Invalid enum value", @typeName(T), value.str) };
                 };
                 return .{ .ok = result };
             } else if (value == .num) {
                 const int_val = numberToInt(std.meta.Tag(T), value.num) catch {
-                    return .{ .err = makePathError(allocator, path, .integer_overflow, "Enum integer overflow", @typeName(T), value.num.lexeme) };
+                    return .{ .err = makeFoundError(allocator, path, .integer_overflow, "Enum integer overflow", @typeName(T), value.num.lexeme) };
                 };
                 // Checked conversion: rejects in-range-but-undefined values of
                 // exhaustive enums (NEW-002). Non-exhaustive enums accept any
                 // in-range integer.
                 const result = std.enums.fromInt(T, int_val) orelse {
-                    return .{ .err = makePathError(allocator, path, .invalid_format, "Invalid enum value", @typeName(T), value.num.lexeme) };
+                    return .{ .err = makeFoundError(allocator, path, .invalid_format, "Invalid enum value", @typeName(T), value.num.lexeme) };
                 };
                 return .{ .ok = result };
             }
@@ -1024,7 +1041,7 @@ fn unmarshalStructWithPath(
 
         if (!matched and !opts.ignore_unknown_fields) {
             freePopulatedFields(T, s, allocator, &result, fields_owned);
-            return .{ .err = makePathError(allocator, path, .unknown_field, "Unknown field", null, member.k) };
+            return .{ .err = makeFoundError(allocator, path, .unknown_field, "Unknown field", null, member.k) };
         }
     }
 
@@ -1165,7 +1182,7 @@ fn unmarshalTaggedUnionWithPath(
         }
     }
 
-    return .{ .err = makePathError(allocator, path, .invalid_format, "Unknown union variant", @typeName(T), member.k) };
+    return .{ .err = makeFoundError(allocator, path, .invalid_format, "Unknown union variant", @typeName(T), member.k) };
 }
 
 /// Get JSON field name from json_config or use field name
@@ -1607,7 +1624,7 @@ test "unmarshalWithInfo returns detailed error for type mismatch" {
     switch (result) {
         .ok => try std.testing.expect(false), // Should be error
         .err => |err| {
-            defer if (err.path.len > 0) std.testing.allocator.free(err.path);
+            defer err.deinit(std.testing.allocator);
             try std.testing.expectEqualStrings("/value", err.path);
             try std.testing.expect(err.kind == .type_mismatch);
             try std.testing.expect(err.expected != null);
@@ -1624,7 +1641,7 @@ test "unmarshalWithInfo returns path for nested error" {
     switch (result) {
         .ok => try std.testing.expect(false),
         .err => |err| {
-            defer if (err.path.len > 0) std.testing.allocator.free(err.path);
+            defer err.deinit(std.testing.allocator);
             try std.testing.expectEqualStrings("/inner/count", err.path);
             try std.testing.expect(err.kind == .type_mismatch);
         },
@@ -1637,7 +1654,7 @@ test "unmarshalWithInfo returns path for array element error" {
     switch (result) {
         .ok => try std.testing.expect(false),
         .err => |err| {
-            defer if (err.path.len > 0) std.testing.allocator.free(err.path);
+            defer err.deinit(std.testing.allocator);
             try std.testing.expectEqualStrings("/2", err.path);
             try std.testing.expect(err.kind == .type_mismatch);
         },
@@ -1652,7 +1669,7 @@ test "unmarshalWithInfo returns error for missing required field" {
     switch (result) {
         .ok => try std.testing.expect(false),
         .err => |err| {
-            defer if (err.path.len > 0) std.testing.allocator.free(err.path);
+            defer err.deinit(std.testing.allocator);
             try std.testing.expect(err.kind == .missing_field);
             // Path should point to the struct (empty path is not allocated)
             try std.testing.expectEqualStrings("", err.path);
@@ -1686,7 +1703,7 @@ test "NASR-004: WithInfo single-pointer pointee failure does not leak" {
     switch (result) {
         .ok => try std.testing.expect(false), // Should be error
         .err => |info| {
-            defer if (info.path.len > 0) std.testing.allocator.free(info.path);
+            defer info.deinit(std.testing.allocator);
             try std.testing.expect(info.kind == .type_mismatch);
         },
     }
@@ -2220,7 +2237,7 @@ test "ASR-011 WithPath struct: later field error frees earlier owned string fiel
     switch (result) {
         .ok => try std.testing.expect(false),
         .err => |err| {
-            defer if (err.path.len > 0) std.testing.allocator.free(err.path);
+            defer err.deinit(std.testing.allocator);
             try std.testing.expect(err.kind == .type_mismatch);
             try std.testing.expectEqualStrings("/age", err.path);
         },
@@ -2240,7 +2257,7 @@ test "ASR-011 WithPath slice of structs: element error frees built structs and s
     switch (result) {
         .ok => try std.testing.expect(false),
         .err => |err| {
-            defer if (err.path.len > 0) std.testing.allocator.free(err.path);
+            defer err.deinit(std.testing.allocator);
             try std.testing.expect(err.kind == .type_mismatch);
             try std.testing.expectEqualStrings("/2/age", err.path);
         },
@@ -2320,7 +2337,7 @@ test "NEW-002: out-of-range number for exhaustive enum returns .err via WithInfo
     switch (result) {
         .ok => try std.testing.expect(false), // Should be error, not abort
         .err => |err| {
-            defer if (err.path.len > 0) std.testing.allocator.free(err.path);
+            defer err.deinit(std.testing.allocator);
             try std.testing.expect(err.kind == .invalid_format);
         },
     }
@@ -2420,7 +2437,7 @@ test "SONNY-2443: failures free the []const and *const fields already built (ASR
         switch (unmarshalWithInfo(ConstPolicy, a, case.input)) {
             .ok => return error.TestUnexpectedResult,
             .err => |err| {
-                defer if (err.path.len > 0) a.free(err.path);
+                defer err.deinit(a);
                 try std.testing.expect(err.kind == .type_mismatch);
                 try std.testing.expectEqualStrings(case.path, err.path);
             },
@@ -2529,4 +2546,25 @@ test "a field of type Number takes a number" {
     try std.testing.expectError(error.TypeMismatch, unmarshal(Holder, allocator,
         \\{"n":{"lexeme":"1","sign":1,"digits":"1","exp10":0}}
     ));
+}
+
+test "found stays valid after the document is freed" {
+    const allocator = std.testing.allocator;
+    const cases = .{
+        .{ union(enum) { a: u8, b: u8 }, "{\"no such variant\":1}", "no such variant" },
+        .{ u8, "123456", "123456" },
+        .{ enum { a, b }, "\"no such name\"", "no such name" },
+        .{ struct { a: u8 = 0 }, "{\"no such field\":1}", "no such field" },
+    };
+    inline for (cases) |case| {
+        const result = result: {
+            var parse_error = json.ParseError.init();
+            var doc = try json.parse(allocator, case[1], .{}, &parse_error);
+            defer doc.deinit();
+            break :result fromValueWithInfo(case[0], allocator, doc.root, .{ .ignore_unknown_fields = false });
+        };
+        const err = result.err;
+        defer err.deinit(allocator);
+        try std.testing.expectEqualStrings(case[2], err.found.?);
+    }
 }
