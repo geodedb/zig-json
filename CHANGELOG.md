@@ -58,6 +58,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Numbers compare by value whatever module made them. `NaN` and infinities are no
   integers, fail every numeric keyword of a schema, and are not valid as one
   (SONNY-8483).
+- `validate` returns `DepthLimit` when `max_ref_depth` is exceeded instead of an
+  invalid report, and can return `RefUnresolved`. A pattern above a limit of the
+  engine fails to compile with `ErrorCode.SchemaLimit`, and `regex_max_steps`
+  applies to every 256 bytes of a string (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

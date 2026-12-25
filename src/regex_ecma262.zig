@@ -29,13 +29,14 @@ pub const Regex = struct {
 
     pub fn compile(pattern: []const u8, a: std.mem.Allocator) error{ InvalidPattern, OutOfMemory }!Regex {
         var work: u64 = std.math.maxInt(u64);
-        return compileWithin(pattern, a, a, &work) catch |e| switch (e) {
-            error.WorkLimit => unreachable, // `max_compile_work` is reached first
-            error.InvalidPattern, error.OutOfMemory => |other| return other,
+        return compileWithin(pattern, a, a, &work) catch |e| return switch (e) {
+            error.WorkLimit => error.InvalidPattern,
+            error.InvalidPattern, error.OutOfMemory => |other| other,
         };
     }
 
-    /// Like `compile`, but fails with `error.WorkLimit` when `work` is used up:
+    /// Like `compile`, but fails with `error.WorkLimit` when the pattern exceeds
+    /// a limit of the engine, or when `work` is used up:
     /// one for each instruction copied, and one for each four bytes the result
     /// keeps. What is not part of the result is allocated with `scratch`.
     pub fn compileWithin(pattern: []const u8, a: std.mem.Allocator, scratch: std.mem.Allocator, work: *u64) ParseError!Regex {
@@ -133,7 +134,7 @@ const CompiledRegex = struct {
 /// Without this cap a pattern such as `"a{1000000000}"` would expand to ~10^9
 /// `Instruction` structs (~40 GB) at compile time — a trivial OOM/DoS vector
 /// whenever a pattern is attacker-supplied (SEC-0005). Repetitions exceeding
-/// this bound are rejected with `error.InvalidPattern`. `{n,}` has no upper
+/// this bound are rejected with `error.WorkLimit`. `{n,}` has no upper
 /// limit: it compiles to `n` copies followed by a `*` loop.
 const max_repeat: usize = 1000;
 
@@ -145,7 +146,7 @@ const max_repeat: usize = 1000;
 /// ceiling is enforced *during* expansion (in `Frag.concat`, which every
 /// fragment merge funnels through, plus a final guard in `compilePattern`) so
 /// the multiplication is caught early — after at most ~2x this bound of
-/// transient allocation — and rejected with `error.InvalidPattern`. The value
+/// transient allocation — and rejected with `error.WorkLimit`. The value
 /// is generous enough for any realistic schema `pattern` while making the DoS
 /// vector cheap to reject.
 const max_program_insts: usize = 100_000;
@@ -161,7 +162,7 @@ const max_compile_work: usize = 64 * max_program_insts;
 /// groups (SEC-0027). `parseAtom` recurses into `parseAlternation` for each
 /// `(`; without a bound a pattern such as `"(" ** 100000` overflows the native
 /// stack at compile time. Patterns nesting groups beyond this depth are
-/// rejected with `error.InvalidPattern`. Mirrors the parser's structural
+/// rejected with `error.WorkLimit`. Mirrors the parser's structural
 /// `max_depth` convention.
 const max_parse_depth: usize = 256;
 
@@ -179,11 +180,11 @@ const Frag = struct {
 
     /// Number of instructions in the fragment as a `u32` (the width of jump and
     /// split targets). QUAL-0040: a checked conversion instead of a bare
-    /// `@intCast`, so an over-wide fragment returns `error.InvalidPattern`
+    /// `@intCast`, so an over-wide fragment returns `error.WorkLimit`
     /// rather than panicking. In practice the `max_program_insts` ceiling
     /// rejects long before `u32` could overflow, so the error path is defensive.
     fn len(self: *const Frag) ParseError!u32 {
-        return std.math.cast(u32, self.items.items.len) orelse error.InvalidPattern;
+        return std.math.cast(u32, self.items.items.len) orelse error.WorkLimit;
     }
 
     fn append(self: *Frag, a: std.mem.Allocator, inst: Instruction) !void {
@@ -217,7 +218,7 @@ const Frag = struct {
             }
             self.items.appendAssumeCapacity(copy);
         }
-        if (self.items.items.len > max_program_insts) return error.InvalidPattern;
+        if (self.items.items.len > max_program_insts) return error.WorkLimit;
     }
 };
 
@@ -255,7 +256,7 @@ const Parser = struct {
     /// Append `other` to `dest`, consuming it, within the compile budget.
     fn concat(self: *Parser, dest: *Frag, other: *Frag) ParseError!void {
         self.work += other.items.items.len;
-        if (self.work > max_compile_work) return error.InvalidPattern;
+        if (self.work > max_compile_work) return error.WorkLimit;
         try self.spend(other.items.items.len);
         try dest.concat(self.a, other);
     }
@@ -393,9 +394,9 @@ const Parser = struct {
         while (self.peek()) |d| {
             if (d < '0' or d > '9') break;
             have_min = true;
-            min = std.math.mul(usize, min, 10) catch return error.InvalidPattern;
-            min = std.math.add(usize, min, d - '0') catch return error.InvalidPattern;
-            if (min > max_repeat) return error.InvalidPattern;
+            min = std.math.mul(usize, min, 10) catch return error.WorkLimit;
+            min = std.math.add(usize, min, d - '0') catch return error.WorkLimit;
+            if (min > max_repeat) return error.WorkLimit;
             self.pos += 1;
         }
 
@@ -408,9 +409,9 @@ const Parser = struct {
                     max = 0;
                     while (self.peek()) |d| {
                         if (d < '0' or d > '9') break;
-                        max = std.math.mul(usize, max, 10) catch return error.InvalidPattern;
-                        max = std.math.add(usize, max, d - '0') catch return error.InvalidPattern;
-                        if (max > max_repeat) return error.InvalidPattern;
+                        max = std.math.mul(usize, max, 10) catch return error.WorkLimit;
+                        max = std.math.add(usize, max, d - '0') catch return error.WorkLimit;
+                        if (max > max_repeat) return error.WorkLimit;
                         self.pos += 1;
                     }
                 } else {
@@ -484,7 +485,7 @@ const Parser = struct {
                 // SEC-0027: bound group-nesting recursion so a deeply nested
                 // `(((…)))` pattern cannot overflow the native stack at compile
                 // time. Checked *before* recursing into `parseAlternation`.
-                if (self.depth >= max_parse_depth) return error.InvalidPattern;
+                if (self.depth >= max_parse_depth) return error.WorkLimit;
                 self.depth += 1;
                 defer self.depth -= 1;
                 // Support (?:...) non-capturing prefix; capture groups are
@@ -775,7 +776,7 @@ fn compilePattern(pattern: []const u8, a: std.mem.Allocator, scratch: std.mem.Al
     // SEC-0025: final guard on total program size. `Frag.concat` enforces the
     // ceiling during every merge; this catches any single-fragment program that
     // never went through a `concat` (and documents the invariant at the seam).
-    if (frag.items.items.len > max_program_insts) return error.InvalidPattern;
+    if (frag.items.items.len > max_program_insts) return error.WorkLimit;
 
     try frag.items.append(scratch, .{ .op = .match_end });
     try parser.spend(frag.items.items.len * @sizeOf(Instruction) / 4);

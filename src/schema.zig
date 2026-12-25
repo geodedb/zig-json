@@ -748,9 +748,7 @@ fn parseTypeKeyword(v: Value, err: *ParseError) error{JsonParse}!std.EnumSet(Typ
 /// None of these says that an instance does or does not match. They therefore
 /// end the whole validation, through every nested context: inside `not`, `if`,
 /// `oneOf`, ... "could not tell" must never be read as "did not match".
-/// `validate` turns `DepthLimit` into an invalid report that names the limit
-/// and returns the others to the caller.
-const ValidateError = error{ OutOfMemory, RegexLimit, ValidationLimit, DepthLimit };
+const ValidateError = error{ OutOfMemory, RegexLimit, ValidationLimit, DepthLimit, RefUnresolved };
 
 /// Steps for visiting one schema node with one value.
 const node_steps = 8;
@@ -767,9 +765,6 @@ const ValidationContext = struct {
     /// Set by the first failed keyword. `errors` cannot tell, because
     /// `max_errors` limits what it records.
     failed: bool,
-    /// Where `exceedDepth` leaves its error. Shared with nested contexts and
-    /// owned by `validate`.
-    limit: *?ValidationError,
     /// What is left of `max_validation_steps`. Shared with nested contexts:
     /// their number is what can grow out of proportion.
     steps: *u64,
@@ -781,12 +776,11 @@ const ValidationContext = struct {
     scope: ?*const Scope,
     evaluated_props: std.StringHashMap(void),
     evaluated_items: std.AutoHashMap(usize, void),
-    fn init(a: std.mem.Allocator, sch: *const CompiledSchema, opts: SchemaOptions, limit: *?ValidationError, steps: *u64, scratch: *regex_mod.Scratch) ValidationContext {
+    fn init(a: std.mem.Allocator, sch: *const CompiledSchema, opts: SchemaOptions, steps: *u64, scratch: *regex_mod.Scratch) ValidationContext {
         return .{
             .allocator = a,
             .errors = .empty,
             .failed = false,
-            .limit = limit,
             .steps = steps,
             .scratch = scratch,
             .opts = opts,
@@ -800,7 +794,7 @@ const ValidationContext = struct {
     /// A context for a subschema whose failures do not fail `self`.
     fn nested(self: *ValidationContext) error{ValidationLimit}!ValidationContext {
         try self.spend(2 * node_steps);
-        var ctx = init(self.allocator, self.schema, self.opts, self.limit, self.steps, self.scratch);
+        var ctx = init(self.allocator, self.schema, self.opts, self.steps, self.scratch);
         ctx.scope = self.scope;
         return ctx;
     }
@@ -839,11 +833,12 @@ const ValidationContext = struct {
 
     /// Match `str` against `pattern` within both step limits.
     fn matches(self: *ValidationContext, pattern: *const regex_mod.Regex, str: []const u8) ValidateError!bool {
-        const max = @min(self.opts.regex_max_steps, self.steps.*);
+        const allowed = @as(u64, self.opts.regex_max_steps) * (1 + str.len / 256);
+        const max = @min(allowed, self.steps.*, std.math.maxInt(u32));
         var budget: regex_mod.Budget = .{ .remaining = @intCast(max) };
         defer self.steps.* -= max - budget.remaining;
         return pattern.matchWithin(str, &budget, self.scratch) catch |e| switch (e) {
-            error.RegexLimit => if (max < self.opts.regex_max_steps) error.ValidationLimit else error.RegexLimit,
+            error.RegexLimit => if (max < allowed) error.ValidationLimit else error.RegexLimit,
             error.OutOfMemory => error.OutOfMemory,
         };
     }
@@ -893,30 +888,6 @@ const ValidationContext = struct {
         errdefer freeError(self.allocator, err);
         try self.errors.append(self.allocator, err);
     }
-
-    /// Record which depth limit was exceeded and stop the whole validation.
-    fn exceedDepth(self: *ValidationContext, inst_ptr: []const u8, schema_ptr: []const u8, keyword: []const u8, message: []const u8) ValidateError {
-        self.limit.* = try makeError(self.allocator, inst_ptr, schema_ptr, keyword, message);
-        return error.DepthLimit;
-    }
-
-    /// Stop the whole validation at a reference that leads to no schema, in the
-    /// same way. `compile` does not let one pass.
-    fn unresolved(self: *ValidationContext, inst_ptr: []const u8, schema_ptr: []const u8, keyword: []const u8) ValidateError {
-        return self.exceedDepth(inst_ptr, schema_ptr, keyword, "RefUnresolved: reference leads to no schema");
-    }
-
-    /// Move the recorded limit error into `errors`, in place of the last one
-    /// when `max_errors` is reached: it is the reason there is no real verdict.
-    fn reportLimit(self: *ValidationContext) !void {
-        self.failed = true;
-        if (self.opts.max_errors == 0) return;
-        if (self.errors.items.len >= self.opts.max_errors) {
-            freeError(self.allocator, self.errors.pop().?);
-        }
-        try self.errors.append(self.allocator, self.limit.*.?);
-        self.limit.* = null;
-    }
 };
 
 fn makeError(a: std.mem.Allocator, inst_ptr: []const u8, schema_ptr: []const u8, keyword: []const u8, message: []const u8) !ValidationError {
@@ -948,20 +919,16 @@ fn freeError(a: std.mem.Allocator, err: ValidationError) void {
 /// instance is valid is then unknown, and the caller must not accept it.
 /// Returns `error.ValidationLimit` in the same way when the whole validation
 /// needs more than `opts.max_validation_steps` steps.
-/// Exceeding a depth limit gives an invalid report whose error names the limit.
+/// Returns `error.DepthLimit` when following references takes more than
+/// `opts.max_ref_depth` levels, or instance and schema are nested too deeply.
 pub fn validate(a: std.mem.Allocator, sch: *const CompiledSchema, inst: Value, opts: SchemaOptions) !ValidationReport {
-    var limit: ?ValidationError = null;
-    defer if (limit) |err| freeError(a, err);
     var steps = opts.max_validation_steps;
     var scratch: regex_mod.Scratch = .{ .a = a };
     defer scratch.deinit();
-    var ctx = ValidationContext.init(a, sch, opts, &limit, &steps, &scratch);
+    var ctx = ValidationContext.init(a, sch, opts, &steps, &scratch);
     errdefer ctx.deinit();
 
-    validateNode(&ctx, inst, sch.root, "", 0, 0) catch |e| switch (e) {
-        error.DepthLimit => try ctx.reportLimit(),
-        error.OutOfMemory, error.RegexLimit, error.ValidationLimit => |other| return other,
-    };
+    try validateNode(&ctx, inst, sch.root, "", 0, 0);
 
     const errors = try ctx.errors.toOwnedSlice(a);
 
@@ -1149,28 +1116,15 @@ fn navigateSchema(node: *const SchemaNode, segment: []const u8) ?*const SchemaNo
 fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, inst_ptr: []const u8, depth: u16, sdepth: u16) ValidateError!void {
     // Defense-in-depth (NQUAL): bound the TOTAL structural recursion depth
     // (every nested validateNode call -- structural keywords AND $ref hops)
-    // separately from the `$ref`-only `depth` counter below. A caller that
-    // hand-builds a pathologically deep schema or instance tree could otherwise
-    // overflow the native stack during validation. Like the $ref-depth case,
-    // this FAILS CLOSED: it stops the whole validation with an invalid report
-    // rather than silently returning, which would be a fail-open bypass.
-    // Parsed schemas/instances can never reach this (parser nesting cap is well
-    // below `max_schema_depth`).
-    if (sdepth > max_schema_depth) {
-        return ctx.exceedDepth(inst_ptr, node.location, "maxDepth", "SchemaLimit: schema/instance structural depth exceeded max_schema_depth");
-    }
-
-    // ASR-021 / GAP-002: $ref-depth exceed must FAIL CLOSED on this enforcement
-    // boundary. A bare `return` here reported the instance as VALID once a $ref
-    // chain (e.g. a self-referential {"$ref":"#"}) exceeded max_ref_depth, which
-    // is a fail-OPEN validation bypass. So did recording an ordinary error,
-    // which a surrounding `not` turned into a match (SONNY-8483). Instead, stop
-    // the whole validation with an invalid report. The keyword/message surface the
-    // RefDepthLimit code (json.zig ErrorCode.RefDepthLimit); ValidationError has
-    // no dedicated code field, so the name is carried in the message string.
-    if (depth > ctx.opts.max_ref_depth) {
-        return ctx.exceedDepth(inst_ptr, node.location, "$ref", "RefDepthLimit: $ref depth exceeded max_ref_depth");
-    }
+    // separately from the `$ref`-only `depth` counter. A caller that hand-builds
+    // a pathologically deep schema or instance tree could otherwise overflow the
+    // native stack during validation. Parsed schemas/instances can never reach
+    // this (parser nesting cap is well below `max_schema_depth`).
+    //
+    // ASR-021 / GAP-002: exceeding either limit must not look like a match, nor
+    // like a mismatch, which a surrounding `not` turns into a match. It ends the
+    // whole validation without a verdict (SONNY-8483).
+    if (sdepth > max_schema_depth or depth > ctx.opts.max_ref_depth) return error.DepthLimit;
 
     try ctx.spend(node_steps);
 
@@ -1191,12 +1145,12 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
     };
 
     if (node.ref != null) {
-        const ref_node = node.ref_node orelse return ctx.unresolved(inst_ptr, node.location, "$ref");
+        const ref_node = node.ref_node orelse return error.RefUnresolved;
         try validateNode(ctx, inst, ref_node, inst_ptr, depth + 1, sdepth + 1);
     }
 
     if (node.dynamic_ref != null) {
-        var ref_node = node.dynamic_ref_node orelse return ctx.unresolved(inst_ptr, node.location, "$dynamicRef");
+        var ref_node = node.dynamic_ref_node orelse return error.RefUnresolved;
         if (node.dynamic_ref_anchor) |name| {
             // The outermost resource with an anchor of that name wins.
             var next = ctx.scope;
@@ -1921,8 +1875,8 @@ fn freeReport(allocator: std.mem.Allocator, result: ValidationReport) void {
 // ASR-021 / GAP-002 (validation bypass): a self-referential {"$ref":"#"} schema
 // that exceeds max_ref_depth must FAIL CLOSED. Before the fix, validateNode did a
 // bare `return` on depth exceed, so the instance was reported VALID (fail-open).
-// Now a RefDepthLimit validation error is recorded and the report is INVALID.
-test "ASR-021: self-referential \\$ref depth exceed reports invalid, not valid" {
+// Validation now ends with an error: there is no verdict.
+test "ASR-021: exceeding the \\$ref depth is an error" {
     const allocator = std.testing.allocator;
 
     const schema_json = "{\"$ref\":\"#\"}";
@@ -1933,58 +1887,14 @@ test "ASR-021: self-referential \\$ref depth exceed reports invalid, not valid" 
     var compiled = try compile(allocator, &schema_doc, .{}, null, &err);
     defer compiled.deinit();
 
-    const inst_json = "42";
-    var inst_doc = try json.parse(allocator, inst_json, .{}, &err);
-    defer inst_doc.deinit();
-
-    const result = try validate(allocator, &compiled, inst_doc.root, .{});
-    defer freeReport(allocator, result);
-
-    // Must NOT silently pass; the infinite self-reference exceeds max_ref_depth.
-    try std.testing.expect(!result.ok);
-    try std.testing.expect(result.errors.len >= 1);
-
-    // The error must surface the RefDepthLimit code (carried in the message,
-    // since ValidationError has no dedicated code field) and the $ref keyword.
-    var saw_ref_depth = false;
-    for (result.errors) |e| {
-        if (std.mem.eql(u8, e.keyword, "$ref") and
-            std.mem.indexOf(u8, e.message, "RefDepthLimit") != null)
-        {
-            saw_ref_depth = true;
-        }
-    }
-    try std.testing.expect(saw_ref_depth);
-}
-
-// ASR-021: with a small max_ref_depth the same bypass is reproduced quickly and
-// still fails closed (independent of the default depth of 64).
-test "ASR-021: \\$ref depth exceed fails closed with small max_ref_depth" {
-    const allocator = std.testing.allocator;
-
-    const schema_json = "{\"$ref\":\"#\"}";
-    var err = json.ParseError.init();
-    var schema_doc = try json.parse(allocator, schema_json, .{}, &err);
-    defer schema_doc.deinit();
-
-    var compiled = try compile(allocator, &schema_doc, .{}, null, &err);
-    defer compiled.deinit();
-
-    const inst_json = "true";
-    var inst_doc = try json.parse(allocator, inst_json, .{}, &err);
-    defer inst_doc.deinit();
-
-    const result = try validate(allocator, &compiled, inst_doc.root, .{ .max_ref_depth = 4 });
-    defer freeReport(allocator, result);
-
-    try std.testing.expect(!result.ok);
+    try std.testing.expectError(error.DepthLimit, validate(allocator, &compiled, .null, .{}));
+    try std.testing.expectError(error.DepthLimit, validate(allocator, &compiled, .null, .{ .max_ref_depth = 4 }));
 }
 
 // ASR-021 (regression guard): a normal, shallow $ref chain that resolves within
 // the depth limit must still validate correctly -- only the EXCEEDED case changed
-// from valid->invalid. Here $ref points at a $defs subschema and the instance is
-// validated against it (valid case passes, invalid case fails on `type`, NOT on
-// RefDepthLimit).
+// from a verdict to an error. Here $ref points at a $defs subschema and the instance is
+// validated against it (valid case passes, invalid case fails on `type`).
 test "ASR-021: shallow \\$ref chain within depth limit still validates" {
     const allocator = std.testing.allocator;
 
@@ -2018,16 +1928,14 @@ test "ASR-021: shallow \\$ref chain within depth limit still validates" {
         const result = try validate(allocator, &compiled, inst_doc.root, .{});
         defer freeReport(allocator, result);
         try std.testing.expect(!result.ok);
-        for (result.errors) |e| {
-            try std.testing.expect(std.mem.indexOf(u8, e.message, "RefDepthLimit") == null);
-        }
+        try std.testing.expectEqualStrings("type", result.errors[0].keyword);
     }
 }
 
 // ASR-021 (regression guard): a recursive schema validating finite data that
 // terminates BELOW the depth limit must still pass. A linked-list node whose
 // `next` is either null or another node; the data nests only a few levels deep,
-// far under max_ref_depth, so no RefDepthLimit error is produced.
+// far under max_ref_depth, so the limit is not reached.
 test "ASR-021: finite recursive \\$ref data within depth limit validates" {
     const allocator = std.testing.allocator;
 
@@ -2331,17 +2239,7 @@ test "NQUAL: validation structural depth over max_schema_depth fails closed (no 
     // Raise the ref-depth cap above the structural cap so the structural guard
     // is the one that trips.
     const opts = SchemaOptions{ .max_ref_depth = max_schema_depth * 4, .max_errors = 8 };
-    const result = try validate(allocator, &compiled, inst_root, opts);
-    defer freeReport(allocator, result);
-
-    // Fail-closed: the report MUST be invalid (not silently valid), and the
-    // SchemaLimit structural-depth error MUST be present.
-    try std.testing.expect(!result.ok);
-    var found = false;
-    for (result.errors) |e| {
-        if (std.mem.indexOf(u8, e.message, "SchemaLimit") != null) found = true;
-    }
-    try std.testing.expect(found);
+    try std.testing.expectError(error.DepthLimit, validate(allocator, &compiled, inst_root, opts));
 }
 
 /// Build a `levels`-deep nested `{"x":{"x": ... {"x": null} ... }}` instance
@@ -2490,7 +2388,7 @@ fn forEachUndecidable(sub: []const u8, instance: Value, comptime check: fn ([]co
     }
 }
 
-const few_steps: SchemaOptions = .{ .regex_max_steps = 1000 };
+const few_steps: SchemaOptions = .{ .regex_max_steps = 100 };
 
 test "SONNY-8483: an exhausted regex budget fails the whole validation" {
     const check = struct {
@@ -2507,35 +2405,6 @@ test "SONNY-8483: an exhausted regex budget fails the whole validation" {
     var members = [_]Member{.{ .k = padded, .v = .null }};
     try forEachUndecidable("{\"patternProperties\":{\"<script\":false}}", .{ .obj = &members }, check);
     try forEachUndecidable("{\"propertyNames\":{\"pattern\":\"<script\"}}", .{ .obj = &members }, check);
-}
-
-test "SONNY-8483: an exceeded depth limit makes the whole report invalid" {
-    const check = struct {
-        fn run(schema_json: []const u8, inst: Value) anyerror!void {
-            const allocator = std.testing.allocator;
-            var err = json.ParseError.init();
-            var schema_doc = try json.parse(allocator, schema_json, .{}, &err);
-            defer schema_doc.deinit();
-            var compiled = try compile(allocator, &schema_doc, .{}, null, &err);
-            defer compiled.deinit();
-            for ([_]u16{ 0, 1, 8 }) |max_errors| {
-                var report = try validate(allocator, &compiled, inst, .{ .max_errors = max_errors });
-                defer report.deinit(allocator);
-                try std.testing.expect(!report.ok);
-                try std.testing.expect(report.errors.len <= max_errors);
-                if (max_errors == 0) continue;
-                var named = false;
-                for (report.errors) |e| {
-                    if (std.mem.indexOf(u8, e.message, "RefDepthLimit") != null) named = true;
-                }
-                try std.testing.expect(named);
-            }
-        }
-    }.run;
-    // A $ref that only ever leads to itself.
-    try forEachUndecidable(
-        \\{"$id":"https://example.org/loop","$ref":"https://example.org/loop"}
-    , .null, check);
 }
 
 test "SONNY-8483: max_errors = 0 still reports an invalid instance" {
@@ -2919,10 +2788,7 @@ test "SONNY-8483: validation stops at a reference that leads to no schema" {
     var compiled = try compile(a, &schema_doc, .{}, null, &err);
     defer compiled.deinit();
     compiled.root.not.?.ref_node = null;
-    var report = try validate(a, &compiled, .null, .{});
-    defer report.deinit(a);
-    try std.testing.expect(!report.ok);
-    try std.testing.expect(std.mem.startsWith(u8, report.errors[0].message, "RefUnresolved"));
+    try std.testing.expectError(error.RefUnresolved, validate(a, &compiled, .null, .{}));
 }
 
 test "SONNY-8483: identifiers and references work under every keyword" {
@@ -3145,4 +3011,52 @@ test "SONNY-8483: equal numbers are not unique however they are written" {
         .{ .num = .{ .lexeme = "100", .digits = "100", .sign = 1, .exp10 = 0 } },
     };
     try std.testing.expect(!try verdict("{\"uniqueItems\":true}", .{ .arr = &items }, .{}));
+}
+
+test "SONNY-8483: a long string gets more steps for a pattern" {
+    const a = std.testing.allocator;
+    const base64 = try a.alloc(u8, 300_000);
+    defer a.free(base64);
+    @memset(base64, 'A');
+    try std.testing.expect(try verdict("{\"pattern\":\"^[A-Za-z0-9+/]*={0,2}$\"}", .{ .str = base64 }, .{}));
+}
+
+test "SONNY-8483: a pattern above a limit is not called invalid" {
+    const a = std.testing.allocator;
+    const limited = [_][]const u8{
+        "^.{1,2000}$", "a{99999999999999999999}", "((a{1000}){1000}){10}", "(" ** 300 ++ "a" ++ ")" ** 300,
+    };
+    for (limited) |pattern| {
+        for (0..2) |i| {
+            const schema_json = if (i == 0)
+                try std.fmt.allocPrint(a, "{{\"pattern\":\"{s}\"}}", .{pattern})
+            else
+                try std.fmt.allocPrint(a, "{{\"patternProperties\":{{\"{s}\":true}}}}", .{pattern});
+            defer a.free(schema_json);
+            errdefer std.debug.print("pattern: {s}\n", .{pattern});
+            try std.testing.expectEqual(.SchemaLimit, try compileCode(a, schema_json, .{}, null));
+        }
+    }
+}
+
+test "SONNY-8483: an exceeded depth limit is an error, not a verdict" {
+    const check = struct {
+        fn run(schema_json: []const u8, inst: Value) anyerror!void {
+            try std.testing.expectError(error.DepthLimit, verdict(schema_json, inst, .{}));
+        }
+    }.run;
+    // A $ref that only ever leads to itself.
+    try forEachUndecidable(
+        \\{"$id":"https://example.org/loop","$ref":"https://example.org/loop"}
+    , .null, check);
+
+    // A valid list that is longer than the limit
+    const a = std.testing.allocator;
+    const list = try buildDeepXInstance(a, 100);
+    defer freeSchemaValue(a, list);
+    const schema_json =
+        \\{"properties":{"x":{"$ref":"#"}}}
+    ;
+    try std.testing.expectError(error.DepthLimit, verdict(schema_json, list, .{}));
+    try std.testing.expect(try verdict(schema_json, list, .{ .max_ref_depth = 100 }));
 }
