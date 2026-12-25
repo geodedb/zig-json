@@ -808,46 +808,57 @@ pub const SIMDFeatures = struct {
 
 ### `AsyncParser`
 
-Incremental async JSON parser:
+Incremental parser. It buffers the input, yields while it looks for the end of
+the document, and then parses it like `json.parse`:
 
 ```zig
 var parser = json.AsyncParser.init(allocator, .{});
 defer parser.deinit();
 
-// Feed data incrementally
-try parser.feed(chunk1);
-try parser.feed(chunk2);
+try parser.addInput("{\"a\": [1,");
+try parser.addInput(" 2]}");
+parser.endInput();
 
-// Get result when complete
-if (try parser.finish()) |doc| {
-    defer doc.deinit();
-    // Use parsed document
-}
+while (true) switch (parser.parse()) {
+    .yielded => |progress| std.debug.print("{d} bytes\n", .{progress.bytes_processed}),
+    .completed => |value| {
+        defer json.freeAsyncValue(allocator, value);
+        break;
+    },
+    .need_data => break, // only before `endInput`
+    .err => |e| return std.debug.print("{s} at offset {d}\n", .{ e.message, e.offset }),
+};
 ```
 
 ### Error Recovery
 
-```zig
-var parser = json.AsyncParser.init(allocator, .{
-    .recovery_mode = .skip_value,
-});
+After an error, `tryRecover` removes the array item that caused it. The next
+`parse` starts again at the beginning of the document:
 
-// Parser will attempt to recover from errors
-try parser.feed(malformed_json);
+```zig
+var parser = json.AsyncParser.init(allocator, .{ .recovery_mode = .skip_value });
+defer parser.deinit();
+try parser.addInput("[1, x, 3]");
+parser.endInput();
+
+var result = parser.parse();
+while (result == .err and parser.tryRecover(result.err)) result = parser.parse();
+defer if (result == .completed) json.freeAsyncValue(allocator, result.completed);
 std.debug.print("Recovered from {d} errors\n", .{parser.errors_recovered});
 ```
 
 ### `AsyncIterator`
 
-Iterate over streaming JSON values:
+Iterate over the items of an array or the values of an object:
 
 ```zig
-var iter = json.AsyncIterator.init(allocator);
+var iter = json.AsyncIterator.init(allocator, .{});
 defer iter.deinit();
+try iter.addInput("[1, 2, 3]");
 
-while (try iter.feed(chunk)) |value| {
-    defer iter.freeValue(value);
-    // Process complete value
+while (iter.next()) |value| {
+    // `value` belongs to the iterator.
+    std.debug.print("{s}\n", .{value.num.lexeme});
 }
 ```
 
@@ -1067,8 +1078,11 @@ pub const SchemaOptions = struct {
 ```zig
 pub const AsyncParseOptions = struct {
     max_depth: u16 = 256,
+    max_bytes: usize = 8 * 1024 * 1024,
     max_nodes: u32 = 1_000_000,
-    chunk_size: usize = 4096,
+    yield_interval: usize = 4096,
+    max_string_len: usize = 1024 * 1024,
+    total_size: ?usize = null,
     recovery_mode: ErrorRecoveryMode = .none,
 };
 

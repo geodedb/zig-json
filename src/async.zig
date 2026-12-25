@@ -15,9 +15,7 @@
 
 const std = @import("std");
 const json = @import("json.zig");
-const tokenizer_mod = @import("tokenizer.zig");
 const number_mod = @import("number.zig");
-const unicode = @import("unicode.zig");
 
 /// Async parser state
 pub const AsyncState = enum {
@@ -96,6 +94,10 @@ pub const ErrorRecoveryMode = enum {
 pub const AsyncParseOptions = struct {
     /// Maximum nesting depth
     max_depth: u16 = 256,
+    /// Maximum number of buffered bytes, as in `json.ParseOptions`
+    max_bytes: usize = 8 * 1024 * 1024,
+    /// Maximum number of values, as in `json.ParseOptions`
+    max_nodes: u32 = 1_000_000,
     /// Yield every N bytes processed
     yield_interval: usize = 4096,
     /// Maximum decoded string length (enforced by the string scanner; a string
@@ -112,25 +114,13 @@ pub const AsyncParseOptions = struct {
     recovery_mode: ErrorRecoveryMode = .none,
 };
 
-/// Incremental async JSON parser
+/// Incremental async JSON parser.
+///
+/// The input is buffered while `parse` looks for the end of the document, and
+/// yields. The document is then parsed by `json.parse`, so that both parsers
+/// accept the same documents.
 pub const AsyncParser = struct {
     const Self = @This();
-
-    /// Internal parse error set (explicit to break recursive inference)
-    pub const InternalError = error{
-        UnexpectedEof,
-        UnexpectedToken,
-        InvalidString,
-        // String length exceeded options.max_string_len. Named to match the
-        // synchronous tokenizer (src/tokenizer.zig), which returns
-        // error.StringTooLong on the same condition (NQUAL-004).
-        StringTooLong,
-        InvalidEscape,
-        InvalidNumber,
-        DepthExceeded,
-        OutOfMemory,
-        ContinueContainer,
-    };
 
     /// Current state
     state: AsyncState,
@@ -146,8 +136,6 @@ pub const AsyncParser = struct {
     line: u32,
     /// Column number
     col: u32,
-    /// Value stack for incremental construction
-    value_stack: std.ArrayList(StackEntry),
     /// Current nesting depth
     depth: u16,
     /// Bytes processed since last yield
@@ -164,33 +152,13 @@ pub const AsyncParser = struct {
     errors_recovered: usize,
     /// List of recovered errors (when recovery mode is enabled)
     recovered_errors: std.ArrayList(ParseError),
+    /// Whether `endInput` was called
+    ended: bool,
+    /// What `parse` found at `pos` while it looked for the end of the document
+    scan: Scan,
 
-    /// Stack entry for value construction
-    const StackEntry = struct {
-        value_type: ValueType,
-        items: std.ArrayList(json.Value),
-        members: std.ArrayList(json.Member),
-        pending_key: ?[]const u8,
-
-        const ValueType = enum { array, object };
-
-        fn deinit(self: *StackEntry, allocator: std.mem.Allocator) void {
-            for (self.items.items) |item| {
-                freeValue(allocator, item);
-            }
-            self.items.deinit(allocator);
-
-            for (self.members.items) |m| {
-                allocator.free(m.k);
-                freeValue(allocator, m.v);
-            }
-            self.members.deinit(allocator);
-
-            if (self.pending_key) |k| {
-                allocator.free(k);
-            }
-        }
-    };
+    /// Where the search for the end of a document stands.
+    const Scan = enum { start, between, scalar, string, escape, done, recovered };
 
     /// Initialize a new async parser
     pub fn init(allocator: std.mem.Allocator, opts: AsyncParseOptions) Self {
@@ -202,7 +170,6 @@ pub const AsyncParser = struct {
             .pos = 0,
             .line = 1,
             .col = 1,
-            .value_stack = .empty,
             .depth = 0,
             .bytes_since_yield = 0,
             .total_bytes_processed = 0,
@@ -211,22 +178,23 @@ pub const AsyncParser = struct {
             .last_error = null,
             .errors_recovered = 0,
             .recovered_errors = .empty,
+            .ended = false,
+            .scan = .start,
         };
     }
 
     /// Clean up parser resources
     pub fn deinit(self: *Self) void {
         self.input.deinit(self.allocator);
-        for (self.value_stack.items) |*entry| {
-            entry.deinit(self.allocator);
-        }
-        self.value_stack.deinit(self.allocator);
         self.recovered_errors.deinit(self.allocator);
     }
 
     /// Add input data to the parser
     pub fn addInput(self: *Self, data: []const u8) !void {
-        try self.input.appendSlice(self.allocator, data);
+        // One byte too many is enough for `parse` to report the limit.
+        const room = self.opts.max_bytes +| 1 -| self.input.items.len;
+        try self.input.appendSlice(self.allocator, data[0..@min(data.len, room)]);
+        self.ended = false;
         if (self.state == .waiting_for_data) {
             self.state = .ready;
         }
@@ -234,7 +202,7 @@ pub const AsyncParser = struct {
 
     /// Signal end of input
     pub fn endInput(self: *Self) void {
-        // Mark that no more data will come
+        self.ended = true;
         if (self.state == .waiting_for_data) {
             self.state = .ready;
         }
@@ -249,14 +217,7 @@ pub const AsyncParser = struct {
     /// Reset the parser for reuse
     pub fn reset(self: *Self) void {
         self.input.clearRetainingCapacity();
-        self.pos = 0;
-        self.line = 1;
-        self.col = 1;
-        for (self.value_stack.items) |*entry| {
-            entry.deinit(self.allocator);
-        }
-        self.value_stack.clearRetainingCapacity();
-        self.depth = 0;
+        self.restart();
         self.bytes_since_yield = 0;
         self.total_bytes_processed = 0;
         self.values_parsed = 0;
@@ -264,7 +225,17 @@ pub const AsyncParser = struct {
         self.last_error = null;
         self.errors_recovered = 0;
         self.recovered_errors.clearRetainingCapacity();
+        self.ended = false;
         self.state = .ready;
+    }
+
+    /// Go to the start of the input buffer.
+    fn restart(self: *Self) void {
+        self.pos = 0;
+        self.line = 1;
+        self.col = 1;
+        self.depth = 0;
+        self.scan = .start;
     }
 
     /// Parse incrementally, yielding periodically
@@ -284,9 +255,24 @@ pub const AsyncParser = struct {
         }
 
         self.state = .parsing;
+        if (self.scan == .recovered) {
+            self.seek(0);
+            self.restart();
+        }
 
-        const result = self.parseInternal();
-        return result;
+        while (self.scan != .done and self.pos < self.input.items.len) {
+            if (self.bytes_since_yield >= @max(1, self.opts.yield_interval)) {
+                self.bytes_since_yield = 0;
+                self.state = .ready;
+                return .{ .yielded = self.getProgress() };
+            }
+            self.scanByte();
+        }
+        if (self.scan != .done and !self.ended and self.input.items.len <= self.opts.max_bytes) {
+            self.state = .waiting_for_data;
+            return .{ .need_data = 1 };
+        }
+        return self.parseDocument();
     }
 
     /// Get current progress
@@ -385,6 +371,7 @@ pub const AsyncParser = struct {
         self.errors_recovered += 1;
 
         // Skip to the next value
+        const start = self.pos;
         self.skipToNextValue();
         self.skipWhitespace();
 
@@ -400,7 +387,23 @@ pub const AsyncParser = struct {
             c == '{' or c == '[' or c == 't' or c == 'f' or
             c == 'n' or c == '-' or (c >= '0' and c <= '9'))
         {
-            // We're at a recovery point - clear failed state
+            // We're at a recovery point - remove what was skipped, and the
+            // comma before it if nothing follows. The document is then parsed
+            // again.
+            var removed = false;
+            for (self.input.items[start..self.pos]) |*skipped| {
+                removed = removed or skipped.* != ' ';
+                skipped.* = ' ';
+            }
+            if (c == '}' or c == ']') {
+                const before = std.mem.trimEnd(u8, self.input.items[0..start], " \t\r\n");
+                if (std.mem.endsWith(u8, before, ",")) {
+                    self.input.items[before.len - 1] = ' ';
+                    removed = true;
+                }
+            }
+            if (!removed) return false;
+            self.scan = .recovered;
             self.state = .parsing;
             self.last_error = null;
             return true;
@@ -413,560 +416,119 @@ pub const AsyncParser = struct {
     // Internal parsing functions
     // =========================================================================
 
-    fn parseInternal(self: *Self) AsyncParseResult {
-        // If we have a value on the stack, we're in the middle of an object/array
-        if (self.value_stack.items.len > 0) {
-            return self.continueContainer();
+    /// Look at one byte. `scan` is `.done` when no more input can turn the
+    /// document into another one, or an invalid document into a valid one.
+    fn scanByte(self: *Self) void {
+        const c = self.input.items[self.pos];
+        switch (self.scan) {
+            .done, .recovered => return,
+            .escape => self.scan = .string,
+            .string => switch (c) {
+                '\\' => self.scan = .escape,
+                '"' => self.endOfValue(),
+                else => {},
+            },
+            .start, .between, .scalar => switch (c) {
+                ' ', '\t', '\r', '\n' => if (self.scan == .scalar) self.endOfValue(),
+                '"' => {
+                    self.values_parsed += 1;
+                    self.scan = .string;
+                },
+                '[', '{' => {
+                    self.values_parsed += 1;
+                    if (self.depth > self.opts.max_depth or self.depth == std.math.maxInt(u16)) {
+                        self.scan = .done;
+                    } else {
+                        self.depth += 1;
+                        self.scan = .between;
+                    }
+                },
+                ']', '}' => {
+                    self.depth -|= 1;
+                    self.endOfValue();
+                },
+                ',' => self.endOfValue(),
+                ':' => {
+                    // The string before it was a key.
+                    self.values_parsed -|= 1;
+                    self.endOfValue();
+                },
+                else => {
+                    if (self.scan != .scalar) self.values_parsed += 1;
+                    self.scan = .scalar;
+                    // A byte order mark is not a value.
+                    if (self.pos < 3 and std.mem.startsWith(u8, "\xEF\xBB\xBF", self.input.items[0 .. self.pos + 1])) {
+                        self.values_parsed -= 1;
+                        self.scan = .start;
+                    }
+                },
+            },
         }
-
-        // Parse a new value
-        self.skipWhitespace();
-
-        if (self.pos >= self.input.items.len) {
-            self.state = .waiting_for_data;
-            return .{ .need_data = 1 };
+        self.advance();
+        if (self.scan == .scalar and self.depth == 0) {
+            for ([_][]const u8{ "null", "true", "false" }) |word| {
+                const before = std.mem.cutSuffix(u8, self.input.items[0..self.pos], word) orelse continue;
+                if (before.len == 0 or std.mem.findScalar(u8, "\xBF \t\r\n", before[before.len - 1]) != null) self.scan = .done;
+            }
         }
+    }
 
-        const value = self.parseValue() catch |err| {
-            return self.handleError(err);
+    fn endOfValue(self: *Self) void {
+        self.scan = if (self.depth == 0) .done else .between;
+    }
+
+    /// Parse the buffered document.
+    fn parseDocument(self: *Self) AsyncParseResult {
+        var err = json.ParseError.init();
+        var doc = json.parse(self.allocator, self.input.items, .{
+            .max_bytes = self.opts.max_bytes,
+            .max_depth = self.opts.max_depth,
+            .max_nodes = self.opts.max_nodes,
+        }, &err) catch |e| {
+            if (e == error.OutOfMemory) return self.fail(.out_of_memory, "OutOfMemory");
+            self.seek(@min(err.offset, self.input.items.len));
+            self.line = err.line;
+            self.col = err.col;
+            return self.fail(switch (err.code) {
+                .UnexpectedEof => .unexpected_eof,
+                .InvalidUtf8 => .invalid_utf8,
+                .InvalidString => .invalid_string,
+                .InvalidEscape, .InvalidSurrogate => .invalid_escape,
+                .InvalidNumber => .invalid_number,
+                .DepthLimit => .depth_exceeded,
+                else => .unexpected_token,
+            }, @tagName(err.code));
         };
+        defer doc.deinit();
 
-        // Check for yield
-        if (self.shouldYield()) {
-            // For now, we can't yield in the middle of a primitive
-            // This would require more complex state management
-        }
-
-        // Skip trailing whitespace
-        self.skipWhitespace();
-
-        if (self.pos < self.input.items.len) {
-            // Trailing garbage
-            return .{ .err = .{
-                .code = .unexpected_token,
-                .line = self.line,
-                .col = self.col,
-                .offset = self.pos,
-                .message = "Unexpected trailing content",
-            } };
-        }
-
+        const value = cloneValue(self.allocator, doc.root, self.opts.max_string_len) catch |e| return switch (e) {
+            error.OutOfMemory => self.fail(.out_of_memory, "OutOfMemory"),
+            error.StringTooLong => self.fail(.invalid_string, "StringTooLong"),
+        };
+        self.seek(self.input.items.len);
+        // What is added from here on is another document.
+        self.input.clearRetainingCapacity();
+        self.restart();
         self.state = .completed;
         return .{ .completed = value };
     }
 
-    fn continueContainer(self: *Self) AsyncParseResult {
-        while (self.value_stack.items.len > 0) {
-            if (self.canceled) {
-                return .{ .err = .{
-                    .code = .canceled,
-                    .line = self.line,
-                    .col = self.col,
-                    .offset = self.pos,
-                    .message = "Parse canceled",
-                } };
-            }
-
-            if (self.shouldYield()) {
-                self.state = .ready;
-                return .{ .yielded = self.getProgress() };
-            }
-
-            const entry = &self.value_stack.items[self.value_stack.items.len - 1];
-
-            self.skipWhitespace();
-
-            if (self.pos >= self.input.items.len) {
-                self.state = .waiting_for_data;
-                return .{ .need_data = 1 };
-            }
-
-            const c = self.input.items[self.pos];
-
-            if (entry.value_type == .array) {
-                if (c == ']') {
-                    self.advance();
-                    self.depth -= 1;
-
-                    // Complete the array
-                    const arr = entry.items.toOwnedSlice(self.allocator) catch {
-                        return self.handleError(error.OutOfMemory);
-                    };
-                    const value = json.Value{ .arr = arr };
-                    _ = self.value_stack.pop();
-
-                    // Add to parent or return
-                    if (self.value_stack.items.len > 0) {
-                        self.addValueToParent(value) catch |err| {
-                            return self.handleError(err);
-                        };
-                    } else {
-                        self.skipWhitespace();
-                        self.state = .completed;
-                        return .{ .completed = value };
-                    }
-                } else {
-                    // Expect comma between elements
-                    if (entry.items.items.len > 0) {
-                        if (c != ',') {
-                            return .{ .err = .{
-                                .code = .unexpected_token,
-                                .line = self.line,
-                                .col = self.col,
-                                .offset = self.pos,
-                                .message = "Expected ',' or ']'",
-                            } };
-                        }
-                        self.advance();
-                        self.skipWhitespace();
-                    }
-
-                    // Parse next element
-                    const elem = self.parseValue() catch |err| {
-                        return self.handleError(err);
-                    };
-                    entry.items.append(self.allocator, elem) catch {
-                        return self.handleError(error.OutOfMemory);
-                    };
-                }
-            } else {
-                // Object
-                if (c == '}') {
-                    self.advance();
-                    self.depth -= 1;
-
-                    // Complete the object
-                    const obj = entry.members.toOwnedSlice(self.allocator) catch {
-                        return self.handleError(error.OutOfMemory);
-                    };
-                    const value = json.Value{ .obj = obj };
-                    _ = self.value_stack.pop();
-
-                    // Add to parent or return
-                    if (self.value_stack.items.len > 0) {
-                        self.addValueToParent(value) catch |err| {
-                            return self.handleError(err);
-                        };
-                    } else {
-                        self.skipWhitespace();
-                        self.state = .completed;
-                        return .{ .completed = value };
-                    }
-                } else {
-                    // Expect comma between members
-                    if (entry.members.items.len > 0) {
-                        if (c != ',') {
-                            return .{ .err = .{
-                                .code = .unexpected_token,
-                                .line = self.line,
-                                .col = self.col,
-                                .offset = self.pos,
-                                .message = "Expected ',' or '}'",
-                            } };
-                        }
-                        self.advance();
-                        self.skipWhitespace();
-                    }
-
-                    // Parse key
-                    if (self.pos >= self.input.items.len) {
-                        self.state = .waiting_for_data;
-                        return .{ .need_data = 1 };
-                    }
-
-                    if (self.input.items[self.pos] != '"') {
-                        return .{ .err = .{
-                            .code = .unexpected_token,
-                            .line = self.line,
-                            .col = self.col,
-                            .offset = self.pos,
-                            .message = "Expected string key",
-                        } };
-                    }
-
-                    const key = self.parseString() catch |err| {
-                        return self.handleError(err);
-                    };
-
-                    self.skipWhitespace();
-
-                    if (self.pos >= self.input.items.len or self.input.items[self.pos] != ':') {
-                        self.allocator.free(key);
-                        return .{ .err = .{
-                            .code = .unexpected_token,
-                            .line = self.line,
-                            .col = self.col,
-                            .offset = self.pos,
-                            .message = "Expected ':'",
-                        } };
-                    }
-                    self.advance();
-
-                    // Parse value
-                    const val = self.parseValue() catch |err| {
-                        self.allocator.free(key);
-                        return self.handleError(err);
-                    };
-
-                    entry.members.append(self.allocator, .{ .k = key, .v = val }) catch {
-                        self.allocator.free(key);
-                        freeValue(self.allocator, val);
-                        return self.handleError(error.OutOfMemory);
-                    };
-                }
-            }
-        }
-
-        return .{ .err = .{
-            .code = .unexpected_token,
+    fn fail(self: *Self, code: ParseError.ErrorCode, message: []const u8) AsyncParseResult {
+        self.state = .failed;
+        self.last_error = .{
+            .code = code,
             .line = self.line,
             .col = self.col,
             .offset = self.pos,
-            .message = "Internal parser error",
-        } };
-    }
-
-    fn parseValue(self: *Self) InternalError!json.Value {
-        self.skipWhitespace();
-
-        if (self.pos >= self.input.items.len) {
-            return error.UnexpectedEof;
-        }
-
-        const c = self.input.items[self.pos];
-
-        self.values_parsed += 1;
-
-        return switch (c) {
-            'n' => self.parseNull(),
-            't', 'f' => self.parseBool(),
-            '"' => blk: {
-                const s = try self.parseString();
-                break :blk json.Value{ .str = s };
-            },
-            '[' => self.parseArray(),
-            '{' => self.parseObject(),
-            '-', '0'...'9' => self.parseNumber(),
-            else => error.UnexpectedToken,
+            .message = message,
         };
+        return .{ .err = self.last_error.? };
     }
 
-    fn parseNull(self: *Self) InternalError!json.Value {
-        if (self.pos + 4 > self.input.items.len) {
-            return error.UnexpectedEof;
-        }
-        if (!std.mem.eql(u8, self.input.items[self.pos..][0..4], "null")) {
-            return error.UnexpectedToken;
-        }
-        self.pos += 4;
-        self.col += 4;
-        self.bytes_since_yield += 4;
-        self.total_bytes_processed += 4;
-        return .null;
-    }
-
-    fn parseBool(self: *Self) InternalError!json.Value {
-        if (self.input.items[self.pos] == 't') {
-            if (self.pos + 4 > self.input.items.len) {
-                return error.UnexpectedEof;
-            }
-            if (!std.mem.eql(u8, self.input.items[self.pos..][0..4], "true")) {
-                return error.UnexpectedToken;
-            }
-            self.pos += 4;
-            self.col += 4;
-            self.bytes_since_yield += 4;
-            self.total_bytes_processed += 4;
-            return .{ .bool = true };
-        } else {
-            if (self.pos + 5 > self.input.items.len) {
-                return error.UnexpectedEof;
-            }
-            if (!std.mem.eql(u8, self.input.items[self.pos..][0..5], "false")) {
-                return error.UnexpectedToken;
-            }
-            self.pos += 5;
-            self.col += 5;
-            self.bytes_since_yield += 5;
-            self.total_bytes_processed += 5;
-            return .{ .bool = false };
-        }
-    }
-
-    fn parseString(self: *Self) InternalError![]const u8 {
-        if (self.input.items[self.pos] != '"') {
-            return error.UnexpectedToken;
-        }
-        self.advance();
-
-        var result: std.ArrayList(u8) = .empty;
-        errdefer result.deinit(self.allocator);
-
-        while (self.pos < self.input.items.len) {
-            const c = self.input.items[self.pos];
-
-            // Enforce the configured maximum decoded string length. This caps
-            // unbounded buffer growth from a single oversized string (a DoS
-            // guard) the same way the synchronous tokenizer does. Checked on the
-            // decoded length so escape sequences cannot bypass the limit.
-            // Matches the tokenizer's boundary and error name exactly: use `>`
-            // (accept exactly max_string_len bytes, reject at max+1) and return
-            // error.StringTooLong (NQUAL-004).
-            if (result.items.len > self.opts.max_string_len) {
-                return error.StringTooLong;
-            }
-
-            if (c == '"') {
-                self.advance();
-                return result.toOwnedSlice(self.allocator);
-            }
-
-            if (c < 0x20) {
-                return error.InvalidString;
-            }
-
-            if (c == '\\') {
-                self.advance();
-                if (self.pos >= self.input.items.len) {
-                    return error.UnexpectedEof;
-                }
-                const escaped = self.input.items[self.pos];
-                switch (escaped) {
-                    '"' => try result.append(self.allocator, '"'),
-                    '\\' => try result.append(self.allocator, '\\'),
-                    '/' => try result.append(self.allocator, '/'),
-                    'b' => try result.append(self.allocator, 0x08),
-                    'f' => try result.append(self.allocator, 0x0C),
-                    'n' => try result.append(self.allocator, '\n'),
-                    'r' => try result.append(self.allocator, '\r'),
-                    't' => try result.append(self.allocator, '\t'),
-                    'u' => {
-                        self.advance();
-                        if (self.pos + 4 > self.input.items.len) {
-                            return error.InvalidEscape;
-                        }
-                        const hex = self.input.items[self.pos..][0..4];
-                        const cp = unicode.parseHex4(hex) orelse return error.InvalidEscape;
-                        self.pos += 4;
-                        self.col += 4;
-                        self.bytes_since_yield += 4;
-                        self.total_bytes_processed += 4;
-
-                        var scalar: u21 = cp;
-                        if (cp >= 0xd800 and cp <= 0xdbff) {
-                            const tail = self.input.items[self.pos..];
-                            if (tail.len < 6 or !std.mem.eql(u8, tail[0..2], "\\u")) return error.InvalidEscape;
-                            const low = unicode.parseHex4(tail[2..6]) orelse return error.InvalidEscape;
-                            if (low < 0xdc00 or low > 0xdfff) return error.InvalidEscape;
-                            scalar = 0x10000 + (@as(u21, cp - 0xd800) << 10) + (low - 0xdc00);
-                            for (0..6) |_| self.advance();
-                        } else if (cp >= 0xdc00 and cp <= 0xdfff) return error.InvalidEscape;
-                        var bytes: [4]u8 = undefined;
-                        const n = unicode.encodeUtf8(scalar, &bytes) catch return error.InvalidEscape;
-                        try result.appendSlice(self.allocator, bytes[0..n]);
-                        continue;
-                    },
-                    else => return error.InvalidEscape,
-                }
-                self.advance();
-            } else {
-                try result.append(self.allocator, c);
-                self.advance();
-            }
-        }
-
-        return error.UnexpectedEof;
-    }
-
-    fn parseNumber(self: *Self) InternalError!json.Value {
-        const start = self.pos;
-
-        // Optional sign
-        if (self.pos < self.input.items.len and self.input.items[self.pos] == '-') {
-            self.advance();
-        }
-
-        // Integer part
-        if (self.pos >= self.input.items.len) return error.InvalidNumber;
-
-        if (self.input.items[self.pos] == '0') {
-            self.advance();
-        } else if (self.input.items[self.pos] >= '1' and self.input.items[self.pos] <= '9') {
-            while (self.pos < self.input.items.len and
-                self.input.items[self.pos] >= '0' and self.input.items[self.pos] <= '9')
-            {
-                self.advance();
-            }
-        } else {
-            return error.InvalidNumber;
-        }
-
-        // Fractional part
-        if (self.pos < self.input.items.len and self.input.items[self.pos] == '.') {
-            self.advance();
-            if (self.pos >= self.input.items.len or
-                self.input.items[self.pos] < '0' or self.input.items[self.pos] > '9')
-            {
-                return error.InvalidNumber;
-            }
-            while (self.pos < self.input.items.len and
-                self.input.items[self.pos] >= '0' and self.input.items[self.pos] <= '9')
-            {
-                self.advance();
-            }
-        }
-
-        // Exponent part
-        if (self.pos < self.input.items.len and
-            (self.input.items[self.pos] == 'e' or self.input.items[self.pos] == 'E'))
-        {
-            self.advance();
-            if (self.pos < self.input.items.len and
-                (self.input.items[self.pos] == '+' or self.input.items[self.pos] == '-'))
-            {
-                self.advance();
-            }
-            if (self.pos >= self.input.items.len or
-                self.input.items[self.pos] < '0' or self.input.items[self.pos] > '9')
-            {
-                return error.InvalidNumber;
-            }
-            while (self.pos < self.input.items.len and
-                self.input.items[self.pos] >= '0' and self.input.items[self.pos] <= '9')
-            {
-                self.advance();
-            }
-        }
-
-        // `lexeme` points into `self.input`, which is freed when the parser is
-        // deinitialized (and the input buffer may also be reallocated as more
-        // data arrives). Build a canonically-normalized `Number` whose storage
-        // is owned independently of the input buffer:
-        //   * `digits`/`exp10` are produced by the SAME routine the main parser
-        //     uses (`number.parseNumber`), so async- and main-parser numbers
-        //     agree under `compare`/`isInteger`/`Value.eql` (QUAL-003).
-        //   * `lexeme` is duped so it survives parser teardown.
-        // Both allocations are released by this module's `freeValue` for `.num`.
-        const lexeme_slice = self.input.items[start..self.pos];
-        const lexeme_owned = self.allocator.dupe(u8, lexeme_slice) catch {
-            return error.OutOfMemory;
-        };
-        errdefer self.allocator.free(lexeme_owned);
-
-        // `number.parseNumber` allocates and normalizes `digits`; it derives
-        // `sign`/`exp10` from the lexeme. We feed it the owned lexeme so the
-        // returned `Number.lexeme` and our `lexeme_owned` are the same buffer.
-        const num = number_mod.parseNumber(lexeme_owned, self.allocator) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-        };
-        return .{ .num = num };
-    }
-
-    fn parseArray(self: *Self) InternalError!json.Value {
-        if (self.input.items[self.pos] != '[') {
-            return error.UnexpectedToken;
-        }
-        self.advance();
-        self.depth += 1;
-
-        if (self.depth > self.opts.max_depth) {
-            return error.DepthExceeded;
-        }
-
-        // Push array onto stack
-        try self.value_stack.append(self.allocator, .{
-            .value_type = .array,
-            .items = .empty,
-            .members = .empty,
-            .pending_key = null,
-        });
-
-        self.skipWhitespace();
-
-        // Check for empty array
-        if (self.pos < self.input.items.len and self.input.items[self.pos] == ']') {
-            self.advance();
-            self.depth -= 1;
-            _ = self.value_stack.pop();
-            return .{ .arr = &[_]json.Value{} };
-        }
-
-        // Parse first element
-        const elem = try self.parseValue();
-        self.value_stack.items[self.value_stack.items.len - 1].items.append(self.allocator, elem) catch {
-            return error.OutOfMemory;
-        };
-
-        // The rest will be handled by continueContainer
-        return error.ContinueContainer;
-    }
-
-    fn parseObject(self: *Self) InternalError!json.Value {
-        if (self.input.items[self.pos] != '{') {
-            return error.UnexpectedToken;
-        }
-        self.advance();
-        self.depth += 1;
-
-        if (self.depth > self.opts.max_depth) {
-            return error.DepthExceeded;
-        }
-
-        // Push object onto stack
-        try self.value_stack.append(self.allocator, .{
-            .value_type = .object,
-            .items = .empty,
-            .members = .empty,
-            .pending_key = null,
-        });
-
-        self.skipWhitespace();
-
-        // Check for empty object
-        if (self.pos < self.input.items.len and self.input.items[self.pos] == '}') {
-            self.advance();
-            self.depth -= 1;
-            _ = self.value_stack.pop();
-            return .{ .obj = &[_]json.Member{} };
-        }
-
-        // Parse first key-value
-        if (self.input.items[self.pos] != '"') {
-            return error.UnexpectedToken;
-        }
-
-        const key = try self.parseString();
-        self.skipWhitespace();
-
-        if (self.pos >= self.input.items.len or self.input.items[self.pos] != ':') {
-            self.allocator.free(key);
-            return error.UnexpectedToken;
-        }
-        self.advance();
-
-        const val = try self.parseValue();
-        self.value_stack.items[self.value_stack.items.len - 1].members.append(self.allocator, .{ .k = key, .v = val }) catch {
-            self.allocator.free(key);
-            freeValue(self.allocator, val);
-            return error.OutOfMemory;
-        };
-
-        // The rest will be handled by continueContainer
-        return error.ContinueContainer;
-    }
-
-    fn addValueToParent(self: *Self, value: json.Value) InternalError!void {
-        if (self.value_stack.items.len == 0) return;
-
-        var parent = &self.value_stack.items[self.value_stack.items.len - 1];
-        if (parent.value_type == .array) {
-            try parent.items.append(self.allocator, value);
-        } else {
-            if (parent.pending_key) |key| {
-                try parent.members.append(self.allocator, .{ .k = key, .v = value });
-                parent.pending_key = null;
-            }
-        }
+    /// Set the position without looking at the bytes on the way.
+    fn seek(self: *Self, pos: usize) void {
+        self.total_bytes_processed = self.total_bytes_processed -| self.pos + pos;
+        self.pos = pos;
     }
 
     fn skipWhitespace(self: *Self) void {
@@ -993,49 +555,50 @@ pub const AsyncParser = struct {
             self.total_bytes_processed += 1;
         }
     }
-
-    fn shouldYield(self: *Self) bool {
-        if (self.bytes_since_yield >= self.opts.yield_interval) {
-            self.bytes_since_yield = 0;
-            return true;
-        }
-        return false;
-    }
-
-    fn handleError(self: *Self, err: anyerror) AsyncParseResult {
-        self.state = .failed;
-        const code: ParseError.ErrorCode = switch (err) {
-            error.UnexpectedEof => .unexpected_eof,
-            error.UnexpectedToken => .unexpected_token,
-            error.InvalidUtf8 => .invalid_utf8,
-            error.InvalidString => .invalid_string,
-            // String-too-long shares the `invalid_string` result code; the
-            // distinct internal error name only mirrors the tokenizer's
-            // (NQUAL-004).
-            error.StringTooLong => .invalid_string,
-            error.InvalidEscape => .invalid_escape,
-            error.InvalidNumber => .invalid_number,
-            error.DepthExceeded => .depth_exceeded,
-            error.OutOfMemory => .out_of_memory,
-            error.ContinueContainer => {
-                // Not an error - need to continue container parsing
-                self.state = .parsing;
-                return self.continueContainer();
-            },
-            else => .unexpected_token,
-        };
-
-        self.last_error = .{
-            .code = code,
-            .line = self.line,
-            .col = self.col,
-            .offset = self.pos,
-            .message = @errorName(err),
-        };
-
-        return .{ .err = self.last_error.? };
-    }
 };
+
+/// Copy a value of the main parser, which is freed with its document, into
+/// memory for `freeValue`.
+fn cloneValue(a: std.mem.Allocator, value: json.Value, max_string_len: usize) error{ OutOfMemory, StringTooLong }!json.Value {
+    switch (value) {
+        .null, .bool => return value,
+        .num => |n| {
+            const lexeme = try a.dupe(u8, n.lexeme);
+            errdefer a.free(lexeme);
+            return .{ .num = .{ .lexeme = lexeme, .sign = n.sign, .digits = try a.dupe(u8, n.digits), .exp10 = n.exp10 } };
+        },
+        .str => |s| {
+            if (s.len > max_string_len) return error.StringTooLong;
+            return .{ .str = try a.dupe(u8, s) };
+        },
+        .arr => |items| {
+            var copy = try std.ArrayList(json.Value).initCapacity(a, items.len);
+            errdefer {
+                for (copy.items) |item| freeValue(a, item);
+                copy.deinit(a);
+            }
+            for (items) |item| copy.appendAssumeCapacity(try cloneValue(a, item, max_string_len));
+            return .{ .arr = try copy.toOwnedSlice(a) };
+        },
+        .obj => |members| {
+            var copy = try std.ArrayList(json.Member).initCapacity(a, members.len);
+            errdefer {
+                for (copy.items) |m| {
+                    a.free(m.k);
+                    freeValue(a, m.v);
+                }
+                copy.deinit(a);
+            }
+            for (members) |m| {
+                if (m.k.len > max_string_len) return error.StringTooLong;
+                const key = try a.dupe(u8, m.k);
+                errdefer a.free(key);
+                copy.appendAssumeCapacity(.{ .k = key, .v = try cloneValue(a, m.v, max_string_len) });
+            }
+            return .{ .obj = try copy.toOwnedSlice(a) };
+        },
+    }
+}
 
 /// Free a JSON value and all its children
 ///
@@ -1744,5 +1307,141 @@ test "SONNY-2780: final surrogate pair counts four decoded bytes" {
             try std.testing.expect(result == .completed);
             try std.testing.expectEqualStrings("😀", result.completed.str);
         }
+    }
+}
+
+/// Documents, valid and invalid, on which both parsers must agree.
+const corpus = [_][]const u8{
+    "null",                           "true",                                "false",                                                   "42",
+    "-0.5e+10",                       "\"a\\n\\u0041\\uD83D\\uDE00\"",       " [ ] ",                                                   "{}",
+    "[[],{},[[]],{\"a\":{}}]",        "[1,[2,[3,[4,[5,[6,[7,[8,[9]]]]]]]]]", "{\"a\":[1,2],\"b\":{\"c\":[{\"d\":null}]},\"e\":\"]}\"}", "[{\"a\":1},{\"b\":[]},[2,{}]]",
+    "{\"a\\\"b\":{\"c\":1},\"d\":2}", "\xEF\xBB\xBF[1]",                     "\"\xC3\xA9\"",                                            "",
+    " ",                              "{",                                   "[",                                                       "{\"a\"",
+    "{\"a\":",                        "[1,",                                 "[1,]",                                                    "{\"a\":1,}",
+    "[1 2]",                          "[,1]",                                "{1:2}",                                                   "{\"a\" 1}",
+    "[1}",                            "{\"a\":1]",                           "]",                                                       "[1] 2",
+    "{} x",                           "[] ]",                                "1 2",                                                     "nul",
+    "nulll",                          "tru",                                 "01",                                                      "1.",
+    "-",                              "1e",                                  "\"abc",                                                   "\"\\",
+    "\"\\u00",                        "\"\\uD83D\"",                         "\"\\x\"",                                                 "\"\x01\"",
+    "\"\xFF\"",                       "\"\xC3",                              "{\"a\":1,\"a\":2}",                                       "[\"\xE2\x82\"]",
+    "[1]\n",                          "\xEF\xBB",                            "'a'",                                                     "[/**/1]",
+};
+
+/// Feed `input` in the parts that end at `first` and `second`.
+fn parseInParts(a: std.mem.Allocator, input: []const u8, first: usize, second: usize, opts: AsyncParseOptions) AsyncParseResult {
+    var parser = AsyncParser.init(a, opts);
+    defer parser.deinit();
+    var result: AsyncParseResult = .{ .need_data = 1 };
+    for ([_][]const u8{ input[0..first], input[first..second], input[second..] }, 0..) |part, i| {
+        if (result == .completed) freeValue(a, result.completed);
+        // More input after a value: both together are one document here.
+        if (result != .need_data) parser.reset();
+        const from = if (result == .need_data) part else input[0..if (i == 1) second else input.len];
+        parser.addInput(from) catch return .{ .need_data = 0 };
+        if (i == 2) parser.endInput();
+        result = parser.parse();
+        while (result == .yielded) result = parser.parse();
+    }
+    return result;
+}
+
+test "SONNY-8483: both parsers agree however the input is split" {
+    const a = std.testing.allocator;
+    for (corpus) |input| {
+        errdefer std.debug.print("input: {s}\n", .{input});
+        var err = json.ParseError.init();
+        var expected: ?json.Document = json.parse(a, input, .{}, &err) catch null;
+        defer if (expected) |*doc| doc.deinit();
+        for (0..input.len + 1) |first| for (first..input.len + 1) |second| for ([_]usize{ 1, 4096 }) |interval| {
+            const result = parseInParts(a, input, first, second, .{ .yield_interval = interval });
+            defer if (result == .completed) freeValue(a, result.completed);
+            if (expected) |doc| {
+                try std.testing.expect(result == .completed);
+                try std.testing.expect(result.completed.eql(doc.root));
+            } else {
+                try std.testing.expect(result == .err);
+            }
+        };
+        const whole = parseAsync(a, input, .{}, null) catch null;
+        defer if (whole) |value| freeValue(a, value);
+        try std.testing.expectEqual(expected != null, whole != null);
+    }
+}
+
+test "SONNY-8483: both parsers have the same limits" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { []const u8, AsyncParseOptions, ?ParseError.ErrorCode }{
+        .{ "[[[1]]]", .{ .max_depth = 3 }, null },
+        .{ "[[[]]]", .{ .max_depth = 2 }, .depth_exceeded },
+        .{ "[[[[1]]]]", .{ .max_depth = 2 }, .depth_exceeded },
+        .{ "[1,2]", .{ .max_bytes = 5 }, null },
+        .{ "[1,2]", .{ .max_bytes = 4 }, .unexpected_token },
+        .{ "[1,2]", .{ .max_nodes = 3 }, null },
+        .{ "[1,2]", .{ .max_nodes = 2 }, .unexpected_token },
+        .{ "{\"abc\":1}", .{ .max_string_len = 2 }, .invalid_string },
+    };
+    for (cases) |case| {
+        const input, const opts, const code = case;
+        errdefer std.debug.print("input: {s}\n", .{input});
+        var err = json.ParseError.init();
+        var doc: ?json.Document = json.parse(a, input, .{ .max_depth = opts.max_depth, .max_bytes = opts.max_bytes, .max_nodes = opts.max_nodes }, &err) catch null;
+        defer if (doc) |*d| d.deinit();
+        if (code != .invalid_string) try std.testing.expectEqual(code == null, doc != null);
+        const result = parseInParts(a, input, 2, 3, opts);
+        defer if (result == .completed) freeValue(a, result.completed);
+        if (code) |expected| {
+            try std.testing.expect(result == .err);
+            try std.testing.expectEqual(expected, result.err.code);
+        } else {
+            try std.testing.expect(result == .completed);
+        }
+    }
+}
+
+test "SONNY-8483: the async parser frees everything when memory runs out" {
+    const Run = struct {
+        fn run(a: std.mem.Allocator) !void {
+            const value = try parseAsync(a, "{\"a\":[1,{\"b\":\"c\"},[]],\"d\":\"\\u0041\"}", .{}, null);
+            freeValue(a, value);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Run.run, .{});
+}
+
+test "SONNY-8483: the async parser goes on after recovered errors" {
+    const a = std.testing.allocator;
+    for ([_]struct { []const u8, []const u8, usize }{
+        .{ "[1, x, 3]", "[1,3]", 1 },
+        .{ "[x, 2, y, 4, z]", "[2,4]", 3 },
+        .{ "[x]", "[]", 1 },
+    }) |case| {
+        const input, const expected, const errors = case;
+        var parser = AsyncParser.init(a, .{ .recovery_mode = .skip_value });
+        defer parser.deinit();
+        try parser.addInput(input);
+        parser.endInput();
+        var result = parser.parse();
+        while (result == .err and parser.tryRecover(result.err)) result = parser.parse();
+        try std.testing.expect(result == .completed);
+        defer freeValue(a, result.completed);
+        try std.testing.expectEqual(errors, parser.errors_recovered);
+        var err = json.ParseError.init();
+        var doc = try json.parse(a, expected, .{}, &err);
+        defer doc.deinit();
+        try std.testing.expect(result.completed.eql(doc.root));
+    }
+}
+
+test "SONNY-8483: the async parser takes one document after another" {
+    const a = std.testing.allocator;
+    var parser = AsyncParser.init(a, .{});
+    defer parser.deinit();
+    for ([_][]const u8{ "[1]", "{\"a\":[]}", "\"b\"" }) |input| {
+        try parser.addInput(input);
+        const result = parser.parse();
+        try std.testing.expect(result == .completed);
+        freeValue(a, result.completed);
+        try std.testing.expect(parser.parse() == .need_data);
     }
 }
