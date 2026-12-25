@@ -17,6 +17,7 @@ const json = @import("json.zig");
 const encode_mod = @import("encode.zig");
 const number_mod = @import("number.zig");
 const pointer = @import("pointer.zig");
+const value_mod = @import("value.zig");
 
 const Value = json.Value;
 const Member = json.Member;
@@ -72,6 +73,15 @@ pub const UnmarshalErrorInfo = struct {
     found: ?[]const u8 = null,
     /// Human-readable error message
     message: []const u8,
+    /// `found` was allocated; `deinit` frees it.
+    found_is_copy: bool = false,
+
+    /// Free the texts of an error that this module returned, with the allocator
+    /// that was given to it.
+    pub fn deinit(self: UnmarshalErrorInfo, allocator: std.mem.Allocator) void {
+        allocator.free(self.path);
+        if (self.found_is_copy) allocator.free(self.found.?);
+    }
 
     /// Format error as a string
     pub fn format(self: UnmarshalErrorInfo, allocator: std.mem.Allocator) ![]u8 {
@@ -102,6 +112,14 @@ fn makePathError(allocator: std.mem.Allocator, path: []const u8, kind: Unmarshal
         .expected = expected,
         .found = found,
     };
+}
+
+/// `makePathError` with a copy of `found`, for text that belongs to the document
+fn makeFoundError(allocator: std.mem.Allocator, path: []const u8, kind: UnmarshalErrorKind, message: []const u8, expected: ?[]const u8, found: []const u8) UnmarshalErrorInfo {
+    var err = makePathError(allocator, path, kind, message, expected, null);
+    err.found = allocator.dupe(u8, found) catch return err;
+    err.found_is_copy = true;
+    return err;
 }
 
 /// Unmarshaling options
@@ -172,6 +190,13 @@ pub fn free(comptime T: type, allocator: std.mem.Allocator, value: *T) void {
 
 fn fromValueInternal(comptime T: type, allocator: std.mem.Allocator, value: Value, opts: UnmarshalOptions) UnmarshalError!T {
     const info = @typeInfo(T);
+
+    // A copy, since the document can be freed before the result
+    if (T == Value) return cloneValue(allocator, value);
+    if (T == Number) {
+        if (value != .num) return error.TypeMismatch;
+        return (try cloneValue(allocator, value)).num;
+    }
 
     // Check for custom unmarshaler first
     if (comptime encode_mod.hasJsonUnmarshal(T)) {
@@ -265,12 +290,8 @@ fn fromValueInternal(comptime T: type, allocator: std.mem.Allocator, value: Valu
         },
 
         .@"struct" => |s| {
-            // Special case: json.Value - return as-is
-            if (T == Value) {
-                return value;
-            }
             if (value != .obj) return error.TypeMismatch;
-            return unmarshalStruct(T, s, allocator, value.obj, opts);
+            return unmarshalStruct(T, s, allocator, value.obj, opts, false);
         },
 
         .@"enum" => {
@@ -311,6 +332,14 @@ fn fromValueInternal(comptime T: type, allocator: std.mem.Allocator, value: Valu
 fn fromValueInternalWithPath(comptime T: type, allocator: std.mem.Allocator, value: Value, opts: UnmarshalOptions, path: []const u8) UnmarshalResult(T) {
     const info = @typeInfo(T);
 
+    if (T == Value or T == Number) {
+        if (fromValueInternal(T, allocator, value, opts)) |copy| return .{ .ok = copy } else |err| switch (err) {
+            error.OutOfMemory => return .{ .err = makePathError(allocator, path, .out_of_memory, "Out of memory", null, null) },
+            error.TypeMismatch => return .{ .err = makePathError(allocator, path, .type_mismatch, "Type mismatch", "number", valueTypeName(value)) },
+            else => return .{ .err = makePathError(allocator, path, .json_parse, "Nesting too deep", null, null) },
+        }
+    }
+
     // Check for custom unmarshaler first
     if (comptime encode_mod.hasJsonUnmarshal(T)) {
         const result = T.jsonUnmarshal(allocator, value) catch |err| {
@@ -333,7 +362,7 @@ fn fromValueInternalWithPath(comptime T: type, allocator: std.mem.Allocator, val
                 return .{ .err = makePathError(allocator, path, .type_mismatch, "Type mismatch", "number", valueTypeName(value)) };
             }
             const result = numberToInt(T, value.num) catch {
-                return .{ .err = makePathError(allocator, path, .integer_overflow, "Integer overflow", @typeName(T), value.num.lexeme) };
+                return .{ .err = makeFoundError(allocator, path, .integer_overflow, "Integer overflow", @typeName(T), value.num.lexeme) };
             };
             return .{ .ok = result };
         },
@@ -341,14 +370,14 @@ fn fromValueInternalWithPath(comptime T: type, allocator: std.mem.Allocator, val
         .float => {
             if (value == .num) {
                 const result = numberToFloat(T, value.num) catch {
-                    return .{ .err = makePathError(allocator, path, .invalid_format, "Invalid float format", @typeName(T), value.num.lexeme) };
+                    return .{ .err = makeFoundError(allocator, path, .invalid_format, "Invalid float format", @typeName(T), value.num.lexeme) };
                 };
                 return .{ .ok = result };
             } else if (value == .str and opts.allow_nan_infinity) {
                 if (parseNanInfinity(T, value.str)) |result| {
                     return .{ .ok = result };
                 }
-                return .{ .err = makePathError(allocator, path, .invalid_format, "Invalid NaN/Infinity string", "NaN, Infinity, or -Infinity", value.str) };
+                return .{ .err = makeFoundError(allocator, path, .invalid_format, "Invalid NaN/Infinity string", "NaN, Infinity, or -Infinity", value.str) };
             }
             return .{ .err = makePathError(allocator, path, .type_mismatch, "Type mismatch", "number", valueTypeName(value)) };
         },
@@ -482,30 +511,27 @@ fn fromValueInternalWithPath(comptime T: type, allocator: std.mem.Allocator, val
         },
 
         .@"struct" => |s| {
-            if (T == Value) {
-                return .{ .ok = value };
-            }
             if (value != .obj) {
                 return .{ .err = makePathError(allocator, path, .type_mismatch, "Type mismatch", "object", valueTypeName(value)) };
             }
-            return unmarshalStructWithPath(T, s, allocator, value.obj, opts, path);
+            return unmarshalStructWithPath(T, s, allocator, value.obj, opts, path, false);
         },
 
         .@"enum" => {
             if (value == .str) {
                 const result = std.meta.stringToEnum(T, value.str) orelse {
-                    return .{ .err = makePathError(allocator, path, .invalid_format, "Invalid enum value", @typeName(T), value.str) };
+                    return .{ .err = makeFoundError(allocator, path, .invalid_format, "Invalid enum value", @typeName(T), value.str) };
                 };
                 return .{ .ok = result };
             } else if (value == .num) {
                 const int_val = numberToInt(std.meta.Tag(T), value.num) catch {
-                    return .{ .err = makePathError(allocator, path, .integer_overflow, "Enum integer overflow", @typeName(T), value.num.lexeme) };
+                    return .{ .err = makeFoundError(allocator, path, .integer_overflow, "Enum integer overflow", @typeName(T), value.num.lexeme) };
                 };
                 // Checked conversion: rejects in-range-but-undefined values of
                 // exhaustive enums (NEW-002). Non-exhaustive enums accept any
                 // in-range integer.
                 const result = std.enums.fromInt(T, int_val) orelse {
-                    return .{ .err = makePathError(allocator, path, .invalid_format, "Invalid enum value", @typeName(T), value.num.lexeme) };
+                    return .{ .err = makeFoundError(allocator, path, .invalid_format, "Invalid enum value", @typeName(T), value.num.lexeme) };
                 };
                 return .{ .ok = result };
             }
@@ -555,145 +581,96 @@ fn unmarshalStruct(
     allocator: std.mem.Allocator,
     obj: []const Member,
     opts: UnmarshalOptions,
+    /// T is an inline field, and `obj` has members of other structs too.
+    comptime is_inline: bool,
 ) UnmarshalError!T {
     // SONNY-2417: the `inline for` loops below spend about 10 backward
     // branches of this function's comptime quota per field (measured on Zig
     // 0.16.0), so the default 1,000 ran out at about 100 fields. 64 per field
     // leaves 6x headroom at any width.
     @setEvalBranchQuota(1_000 + 64 * s.fields.len);
-    var result: T = undefined;
-    var fields_found: [s.fields.len]bool = [_]bool{false} ** s.fields.len;
-    // Track which fields hold owned heap memory so that, if a later field/member
-    // fails, the already-populated prefix is freed before the error propagates
-    // (ASR-011). Inline struct/optional fields are zero-initialized below and may
-    // accumulate owned memory across members, so they are tracked from the start.
-    var fields_owned: [s.fields.len]bool = [_]bool{false} ** s.fields.len;
-    errdefer freePopulatedFields(T, s, allocator, &result, fields_owned);
-
-    // Find unknown field at comptime (if any)
     const unknown_field_idx = comptime findUnknownFieldIndex(T, s);
+    var result: T = undefined;
+    // The fields that hold a value from the document. If a later field or
+    // member fails, they are freed before the error propagates (ASR-011).
+    var fields_found: [s.fields.len]bool = [_]bool{false} ** s.fields.len;
+    errdefer freePopulatedFields(T, s, allocator, &result, fields_found);
 
-    // Initialize inline struct fields and unknown field
-    inline for (s.fields, 0..) |field, i| {
-        const field_cfg = comptime getFieldConfig(T, field.name);
-        if (field_cfg.@"inline") {
-            const ft_info = @typeInfo(field.type);
-            if (ft_info == .@"struct") {
-                // Initialize with defaults/zeroes before populating
-                @field(result, field.name) = std.mem.zeroes(field.type);
-                fields_found[i] = true; // Mark as found - we'll populate it inline
-                fields_owned[i] = true; // May accumulate owned memory across members
-            } else if (ft_info == .optional) {
-                @field(result, field.name) = null;
-                fields_found[i] = true;
-                fields_owned[i] = true; // May accumulate owned memory across members
-            }
-        } else if (field_cfg.unknown) {
-            // Mark unknown field as found - we'll populate it with collected members
-            fields_found[i] = true;
-        }
-    }
-
-    // List to collect unknown members (only used if there's an unknown field)
-    var unknown_list: std.ArrayList(Member) = .empty;
-    var unknown_list_initialized = false;
-    errdefer {
-        // Clean up any cloned members on error
-        if (unknown_list_initialized) {
-            for (unknown_list.items) |m| {
-                allocator.free(m.k);
-                freeClonedValue(allocator, m.v);
-            }
-            unknown_list.deinit(allocator);
-        }
-    }
-
-    // Process each JSON member
     for (obj) |member| {
-        var matched = false;
-        inline for (s.fields, 0..) |field, i| {
-            const json_name = comptime getJsonFieldName(T, field.name);
-            const field_cfg = comptime getFieldConfig(T, field.name);
-
-            // Skip if field is configured to be skipped or unknown
-            if (comptime field_cfg.skip or field_cfg.unknown) {
-                // Don't match this field
-            } else if (comptime field_cfg.@"inline") {
-                // Check if this key matches a field in the inline struct
-                if (try tryUnmarshalInlineField(field.type, &@field(result, field.name), allocator, member, opts)) {
-                    matched = true;
-                }
-            } else if (matchFieldName(member.k, json_name, opts.match_case_insensitive)) {
-                @field(result, field.name) = try fromValueInternal(
-                    field.type,
-                    allocator,
-                    member.v,
-                    opts,
-                );
-                fields_found[i] = true;
-                fields_owned[i] = true;
-                matched = true;
-            }
+        if (!is_inline and unknown_field_idx == null and !opts.ignore_unknown_fields) {
+            if (!structHasKey(T, member.k, opts.match_case_insensitive)) return error.UnknownField;
         }
-
-        if (!matched) {
-            if (unknown_field_idx != null) {
-                // Collect into unknown field - deep copy to own the memory
-                const cloned = try cloneMember(allocator, member);
-                try unknown_list.append(allocator, cloned);
-                unknown_list_initialized = true;
-            } else if (!opts.ignore_unknown_fields) {
-                return error.UnknownField;
+        inline for (s.fields, 0..) |field, i| {
+            const field_cfg = comptime getFieldConfig(T, field.name);
+            const json_name = comptime getJsonFieldName(T, field.name);
+            if (comptime !field_cfg.skip and !field_cfg.unknown and InlineStruct(T, field) == null) {
+                if (matchFieldName(member.k, json_name, opts.match_case_insensitive)) {
+                    const value = try fromValueInternal(field.type, allocator, member.v, opts);
+                    // The last member with the name counts.
+                    if (fields_found[i]) freeInternal(field.type, allocator, &@field(result, field.name));
+                    @field(result, field.name) = value;
+                    fields_found[i] = true;
+                }
             }
         }
     }
 
-    // Check required fields and set defaults BEFORE assigning unknown members.
-    // Doing this first means a MissingField error here is handled by the
-    // fields_owned / unknown_list errdefers above (ASR-011); the unknown field is
-    // always fields_found=true, so its own check is unaffected by the reorder.
+    // Fill the inline fields, check required fields and set defaults.
     inline for (s.fields, 0..) |field, i| {
         const field_cfg = comptime getFieldConfig(T, field.name);
-
-        if (!fields_found[i]) {
-            // Check if field has a default value
-            if (comptime field.default_value_ptr) |default_ptr| {
-                const default_val: *const field.type = @ptrCast(@alignCast(default_ptr));
-                @field(result, field.name) = default_val.*;
-            } else if (comptime field_cfg.skip) {
-                // Skipped field without default - zero initialize
-                @field(result, field.name) = std.mem.zeroes(field.type);
-            } else if (@typeInfo(field.type) == .optional) {
-                @field(result, field.name) = null;
-            } else {
-                return error.MissingField;
-            }
+        const Inline = comptime InlineStruct(T, field);
+        if (comptime field_cfg.unknown) {
+            // Assigned below
+        } else if (Inline != null and fillsInline(field, Inline.?, obj, opts)) {
+            @field(result, field.name) = try unmarshalStruct(Inline.?, @typeInfo(Inline.?).@"struct", allocator, obj, opts, true);
+            fields_found[i] = true;
+        } else if (!fields_found[i]) {
+            if (!setDefault(field, field_cfg, &@field(result, field.name))) return error.MissingField;
         }
     }
 
-    // Assign collected unknown members to the unknown field. After this point no
-    // further errors are returned, so the unknown field need not be tracked in
-    // fields_owned.
     if (unknown_field_idx) |idx| {
-        const unknown_slice = try unknown_list.toOwnedSlice(allocator);
-        inline for (s.fields, 0..) |field, i| {
-            if (i == idx) {
-                const field_cfg = comptime getFieldConfig(T, field.name);
-                if (field_cfg.unknown) {
-                    try assignUnknownMembers(field.type, &@field(result, field.name), unknown_slice, allocator);
-                }
-            }
-        }
-    } else if (unknown_list_initialized) {
-        // Clean up if we collected but have no unknown field (shouldn't happen normally)
-        for (unknown_list.items) |m| {
-            allocator.free(m.k);
-            freeClonedValue(allocator, m.v);
-        }
-        unknown_list.deinit(allocator);
+        const field = s.fields[idx];
+        @field(result, field.name) = try collectUnknown(T, field.type, allocator, if (is_inline) &.{} else obj, opts);
     }
-
     return result;
+}
+
+/// The struct whose fields an inline field contributes, or null
+fn InlineStruct(comptime T: type, comptime field: std.builtin.Type.StructField) ?type {
+    const field_cfg = getFieldConfig(T, field.name);
+    if (!field_cfg.@"inline" or field_cfg.skip or field_cfg.unknown) return null;
+    const Child = switch (@typeInfo(field.type)) {
+        .optional => |opt| opt.child,
+        else => field.type,
+    };
+    return if (@typeInfo(Child) == .@"struct") Child else null;
+}
+
+/// Whether an inline field is read from the document. An optional field and one
+/// with a default value need at least one member for that.
+fn fillsInline(comptime field: std.builtin.Type.StructField, comptime Child: type, obj: []const Member, opts: UnmarshalOptions) bool {
+    if (comptime @typeInfo(field.type) != .optional and field.default_value_ptr == null) return true;
+    for (obj) |member| {
+        if (structHasKey(Child, member.k, opts.match_case_insensitive)) return true;
+    }
+    return false;
+}
+
+/// Set a field that has no member. Returns false if the field is required.
+fn setDefault(comptime field: std.builtin.Type.StructField, comptime field_cfg: FieldConfig, result: *field.type) bool {
+    if (comptime field.default_value_ptr) |default_ptr| {
+        const default_val: *const field.type = @ptrCast(@alignCast(default_ptr));
+        result.* = default_val.*;
+    } else if (comptime field_cfg.skip) {
+        // Skipped field without default - zero initialize
+        result.* = std.mem.zeroes(field.type);
+    } else if (@typeInfo(field.type) == .optional) {
+        result.* = null;
+    } else {
+        return false;
+    }
+    return true;
 }
 
 /// Free the owned heap memory of struct fields that were already populated when
@@ -753,41 +730,58 @@ fn isStringHashMapValue(comptime T: type) bool {
     return false;
 }
 
-/// Assign unknown members to []Member, ?[]Member, or StringHashMap(Value)
-fn assignUnknownMembers(comptime T: type, ptr: *T, members: []Member, allocator: std.mem.Allocator) !void {
-    const info = @typeInfo(T);
-    if (info == .optional) {
-        const Child = info.optional.child;
-        if (comptime isStringHashMapValue(Child)) {
-            if (members.len > 0) {
-                var map = Child.init(allocator);
-                for (members) |m| {
-                    try map.put(m.k, m.v);
-                }
-                ptr.* = map;
-            } else {
-                ptr.* = null;
+/// Copy the members that no field of T takes to a []Member or a
+/// StringHashMap(Value), or to an optional of them, which is null without members
+fn collectUnknown(
+    comptime T: type,
+    comptime FieldType: type,
+    allocator: std.mem.Allocator,
+    obj: []const Member,
+    opts: UnmarshalOptions,
+) UnmarshalError!FieldType {
+    const is_optional = @typeInfo(FieldType) == .optional;
+    const Container = if (is_optional) @typeInfo(FieldType).optional.child else FieldType;
+
+    if (comptime isStringHashMapValue(Container)) {
+        var map = Container.init(allocator);
+        errdefer freeStringHashMap(allocator, &map);
+        for (obj) |member| {
+            if (structHasKey(T, member.k, opts.match_case_insensitive)) continue;
+            const copy = try cloneMember(allocator, member);
+            const entry = map.getOrPut(copy.k) catch {
+                value_mod.freeMember(allocator, copy);
+                return error.OutOfMemory;
+            };
+            if (entry.found_existing) {
+                allocator.free(copy.k);
+                value_mod.free(allocator, entry.value_ptr.*);
             }
-            // Free the slice since we've moved the data to the map
-            allocator.free(members);
-        } else {
-            if (members.len > 0) {
-                ptr.* = members;
-            } else {
-                ptr.* = null;
-            }
+            entry.value_ptr.* = copy.v;
         }
-    } else if (comptime isStringHashMapValue(T)) {
-        // Initialize the map and populate it
-        ptr.* = T.init(allocator);
-        for (members) |m| {
-            try ptr.put(m.k, m.v);
-        }
-        // Free the slice since we've moved the data to the map
-        allocator.free(members);
-    } else {
-        ptr.* = members;
+        return if (is_optional and map.count() == 0) null else map;
     }
+
+    var list: std.ArrayList(Member) = .empty;
+    errdefer {
+        for (list.items) |member| value_mod.freeMember(allocator, member);
+        list.deinit(allocator);
+    }
+    for (obj) |member| {
+        if (structHasKey(T, member.k, opts.match_case_insensitive)) continue;
+        try list.ensureUnusedCapacity(allocator, 1);
+        list.appendAssumeCapacity(try cloneMember(allocator, member));
+    }
+    if (is_optional and list.items.len == 0) return null;
+    return try list.toOwnedSlice(allocator);
+}
+
+fn freeStringHashMap(allocator: std.mem.Allocator, map: anytype) void {
+    var entries = map.iterator();
+    while (entries.next()) |entry| {
+        allocator.free(entry.key_ptr.*);
+        value_mod.free(allocator, entry.value_ptr.*);
+    }
+    map.deinit();
 }
 
 /// Maximum recursion depth when deep-cloning a caller-supplied Value tree during
@@ -796,206 +790,37 @@ fn assignUnknownMembers(comptime T: type, ptr: *T, members: []Member, allocator:
 /// `unknown` field. This bound prevents unbounded recursion / stack overflow.
 const max_clone_depth: usize = 512;
 
-/// Error returned for deep-clone recursion is folded into the existing JsonParse
-/// variant to avoid widening the public UnmarshalError set.
-const CloneError = std.mem.Allocator.Error || error{JsonParse};
+/// Copy a value for a field. Nesting that is too deep is folded into the
+/// existing JsonParse variant to avoid widening the public UnmarshalError set.
+fn cloneValue(allocator: std.mem.Allocator, value: Value) error{ OutOfMemory, JsonParse }!Value {
+    return value_mod.cloneBounded(allocator, value, max_clone_depth) catch |err| switch (err) {
+        error.OutOfMemory => |e| e,
+        error.DepthLimit => error.JsonParse,
+    };
+}
 
 /// Deep clone a Member (key and value)
-fn cloneMember(allocator: std.mem.Allocator, member: Member) CloneError!Member {
-    return cloneMemberDepth(allocator, member, 0);
-}
-
-fn cloneMemberDepth(allocator: std.mem.Allocator, member: Member, depth: usize) CloneError!Member {
+fn cloneMember(allocator: std.mem.Allocator, member: Member) error{ OutOfMemory, JsonParse }!Member {
     const k = try allocator.dupe(u8, member.k);
     errdefer allocator.free(k);
-    const v = try cloneValueDepth(allocator, member.v, depth);
-    return .{ .k = k, .v = v };
+    return .{ .k = k, .v = try cloneValue(allocator, member.v) };
 }
 
-/// Free a cloned Value tree
-fn freeClonedValue(allocator: std.mem.Allocator, value: Value) void {
-    switch (value) {
-        .null, .bool => {},
-        .num => |n| {
-            // Free lexeme, and digits if it doesn't point into lexeme
-            const digits_ptr = @intFromPtr(n.digits.ptr);
-            const lexeme_ptr = @intFromPtr(n.lexeme.ptr);
-            const lexeme_end = lexeme_ptr + n.lexeme.len;
-            if (digits_ptr < lexeme_ptr or digits_ptr >= lexeme_end) {
-                allocator.free(n.digits);
-            }
-            allocator.free(n.lexeme);
-        },
-        .str => |s| allocator.free(s),
-        .arr => |arr| {
-            for (arr) |item| freeClonedValue(allocator, item);
-            allocator.free(arr);
-        },
-        .obj => |obj| {
-            for (obj) |m| {
-                allocator.free(m.k);
-                freeClonedValue(allocator, m.v);
-            }
-            allocator.free(obj);
-        },
-    }
-}
-
-/// Deep clone a Value tree
-fn cloneValue(allocator: std.mem.Allocator, value: Value) CloneError!Value {
-    return cloneValueDepth(allocator, value, 0);
-}
-
-fn cloneValueDepth(allocator: std.mem.Allocator, value: Value, depth: usize) CloneError!Value {
-    if (depth >= max_clone_depth) return error.JsonParse;
-    switch (value) {
-        .null => return .null,
-        .bool => |b| return .{ .bool = b },
-        .num => |n| {
-            const lexeme = try allocator.dupe(u8, n.lexeme);
-            // Digits often point into lexeme, need to adjust
-            const digits_ptr = @intFromPtr(n.digits.ptr);
-            const lexeme_ptr = @intFromPtr(n.lexeme.ptr);
-            const lexeme_end = lexeme_ptr + n.lexeme.len;
-            const digits = if (digits_ptr >= lexeme_ptr and digits_ptr < lexeme_end) blk: {
-                const offset = digits_ptr - lexeme_ptr;
-                break :blk lexeme[offset .. offset + n.digits.len];
-            } else try allocator.dupe(u8, n.digits);
-            return .{ .num = .{
-                .lexeme = lexeme,
-                .sign = n.sign,
-                .digits = digits,
-                .exp10 = n.exp10,
-            } };
-        },
-        .str => |s| return .{ .str = try allocator.dupe(u8, s) },
-        .arr => |arr| {
-            const items = try allocator.alloc(Value, arr.len);
-            // Free already-cloned siblings and the backing array if a deeper clone
-            // fails (e.g. depth bound hit) so partial clones never leak.
-            var built: usize = 0;
-            errdefer {
-                for (items[0..built]) |item| freeClonedValue(allocator, item);
-                allocator.free(items);
-            }
-            for (arr, 0..) |item, i| {
-                items[i] = try cloneValueDepth(allocator, item, depth + 1);
-                built = i + 1;
-            }
-            return .{ .arr = items };
-        },
-        .obj => |obj| {
-            const members = try allocator.alloc(Member, obj.len);
-            var built: usize = 0;
-            errdefer {
-                for (members[0..built]) |m| {
-                    allocator.free(m.k);
-                    freeClonedValue(allocator, m.v);
-                }
-                allocator.free(members);
-            }
-            for (obj, 0..) |m, i| {
-                members[i] = try cloneMemberDepth(allocator, m, depth + 1);
-                built = i + 1;
-            }
-            return .{ .obj = members };
-        },
-    }
-}
-
-/// Try to unmarshal a JSON member into an inline struct field
-/// Returns true if the key matched and was handled
-fn tryUnmarshalInlineField(
-    comptime FieldType: type,
-    result_ptr: anytype,
-    allocator: std.mem.Allocator,
-    member: Member,
-    opts: UnmarshalOptions,
-) UnmarshalError!bool {
-    const ft_info = @typeInfo(FieldType);
-
-    if (ft_info == .optional) {
-        const ChildType = ft_info.optional.child;
-        const child_info = @typeInfo(ChildType);
-        if (child_info == .@"struct") {
-            // Check if this key matches any field in the inline struct
-            // We need to do a "dry run" check first since we can't uninitialize if no match
-            if (inlineStructHasKey(ChildType, member.k, opts.match_case_insensitive)) {
-                // Initialize the optional if needed
-                if (result_ptr.* == null) {
-                    result_ptr.* = std.mem.zeroes(ChildType);
-                }
-                return tryUnmarshalInlineStructMember(ChildType, &result_ptr.*.?, allocator, member, opts);
-            }
-        }
-    } else if (ft_info == .@"struct") {
-        return tryUnmarshalInlineStructMember(FieldType, result_ptr, allocator, member, opts);
-    }
-
-    return false;
-}
-
-/// Check at runtime if a key matches any field in an inline struct
-fn inlineStructHasKey(comptime T: type, key: []const u8, case_insensitive: bool) bool {
+/// Whether a field of a struct takes the member `key`
+fn structHasKey(comptime T: type, key: []const u8, case_insensitive: bool) bool {
     const s = @typeInfo(T).@"struct";
+    @setEvalBranchQuota(1_000 + 64 * s.fields.len);
 
     inline for (s.fields) |field| {
-        const json_name = comptime getJsonFieldName(T, field.name);
         const field_cfg = comptime getFieldConfig(T, field.name);
-
-        if (comptime field_cfg.skip) {
-            continue;
-        } else if (comptime field_cfg.@"inline") {
-            // Recursively check nested inline structs
-            const nested_info = @typeInfo(field.type);
-            if (nested_info == .@"struct") {
-                if (inlineStructHasKey(field.type, key, case_insensitive)) return true;
-            } else if (nested_info == .optional) {
-                const child_info = @typeInfo(nested_info.optional.child);
-                if (child_info == .@"struct") {
-                    if (inlineStructHasKey(nested_info.optional.child, key, case_insensitive)) return true;
-                }
-            }
-        } else if (matchFieldName(key, json_name, case_insensitive)) {
+        if (comptime field_cfg.skip or field_cfg.unknown) {
+            // Takes no member by its name
+        } else if (comptime InlineStruct(T, field)) |Child| {
+            if (structHasKey(Child, key, case_insensitive)) return true;
+        } else if (matchFieldName(key, comptime getJsonFieldName(T, field.name), case_insensitive)) {
             return true;
         }
     }
-
-    return false;
-}
-
-/// Try to match and unmarshal a member into an inline struct
-fn tryUnmarshalInlineStructMember(
-    comptime T: type,
-    result_ptr: *T,
-    allocator: std.mem.Allocator,
-    member: Member,
-    opts: UnmarshalOptions,
-) UnmarshalError!bool {
-    const s = @typeInfo(T).@"struct";
-
-    inline for (s.fields) |field| {
-        const json_name = comptime getJsonFieldName(T, field.name);
-        const field_cfg = comptime getFieldConfig(T, field.name);
-
-        if (comptime field_cfg.skip) {
-            continue;
-        } else if (comptime field_cfg.@"inline") {
-            // Recursively check nested inline fields
-            if (try tryUnmarshalInlineField(field.type, &@field(result_ptr.*, field.name), allocator, member, opts)) {
-                return true;
-            }
-        } else if (matchFieldName(member.k, json_name, opts.match_case_insensitive)) {
-            @field(result_ptr.*, field.name) = try fromValueInternal(
-                field.type,
-                allocator,
-                member.v,
-                opts,
-            );
-            return true;
-        }
-    }
-
     return false;
 }
 
@@ -1033,181 +858,94 @@ fn unmarshalStructWithPath(
     obj: []const Member,
     opts: UnmarshalOptions,
     path: []const u8,
+    /// See `unmarshalStruct`.
+    comptime is_inline: bool,
 ) UnmarshalResult(T) {
-    // SONNY-2417: about 9 backward branches per field here; see
-    // unmarshalStruct.
-    @setEvalBranchQuota(1_000 + 64 * s.fields.len);
     var result: T = undefined;
+    // The fields that hold a value from the document. They are freed if a later
+    // field or member fails (ASR-011).
     var fields_found: [s.fields.len]bool = [_]bool{false} ** s.fields.len;
-    // Track owned fields so a later error frees the already-populated prefix
-    // (ASR-011). This function returns a result union (not an error union), so
-    // freeing must be done explicitly before every `.err` return.
-    var fields_owned: [s.fields.len]bool = [_]bool{false} ** s.fields.len;
-
-    // Initialize inline struct fields first
-    inline for (s.fields, 0..) |field, i| {
-        const field_cfg = comptime getFieldConfig(T, field.name);
-        if (field_cfg.@"inline") {
-            const ft_info = @typeInfo(field.type);
-            if (ft_info == .@"struct") {
-                @field(result, field.name) = std.mem.zeroes(field.type);
-                fields_found[i] = true;
-                fields_owned[i] = true; // May accumulate owned memory across members
-            } else if (ft_info == .optional) {
-                @field(result, field.name) = null;
-                fields_found[i] = true;
-                fields_owned[i] = true; // May accumulate owned memory across members
-            }
-        }
+    if (fillStructWithPath(T, s, allocator, &result, &fields_found, obj, opts, path, is_inline)) |err| {
+        freePopulatedFields(T, s, allocator, &result, fields_found);
+        return .{ .err = err };
     }
-
-    // Process each JSON member
-    for (obj) |member| {
-        var matched = false;
-        inline for (s.fields, 0..) |field, i| {
-            const json_name = comptime getJsonFieldName(T, field.name);
-            const field_cfg = comptime getFieldConfig(T, field.name);
-
-            if (comptime field_cfg.skip) {
-                // Don't match this field
-            } else if (comptime field_cfg.@"inline") {
-                // Check if this key matches a field in the inline struct
-                const inline_result = tryUnmarshalInlineFieldWithPath(field.type, &@field(result, field.name), allocator, member, opts, path);
-                switch (inline_result) {
-                    .matched => matched = true,
-                    .not_matched => {},
-                    .err => |e| {
-                        freePopulatedFields(T, s, allocator, &result, fields_owned);
-                        return .{ .err = e };
-                    },
-                }
-            } else if (matchFieldName(member.k, json_name, opts.match_case_insensitive)) {
-                const field_path = pointer.append(path, json_name, allocator) catch {
-                    freePopulatedFields(T, s, allocator, &result, fields_owned);
-                    return .{ .err = makePathError(allocator, path, .out_of_memory, "Out of memory building path", null, null) };
-                };
-                defer allocator.free(field_path);
-
-                const field_result = fromValueInternalWithPath(field.type, allocator, member.v, opts, field_path);
-                switch (field_result) {
-                    .ok => |v| {
-                        @field(result, field.name) = v;
-                        fields_found[i] = true;
-                        fields_owned[i] = true;
-                        matched = true;
-                    },
-                    .err => |e| {
-                        freePopulatedFields(T, s, allocator, &result, fields_owned);
-                        return .{ .err = e };
-                    },
-                }
-            }
-        }
-
-        if (!matched and !opts.ignore_unknown_fields) {
-            freePopulatedFields(T, s, allocator, &result, fields_owned);
-            return .{ .err = makePathError(allocator, path, .unknown_field, "Unknown field", null, member.k) };
-        }
-    }
-
-    // Check required fields and set defaults
-    inline for (s.fields, 0..) |field, i| {
-        const field_cfg = comptime getFieldConfig(T, field.name);
-
-        if (!fields_found[i]) {
-            if (comptime field.default_value_ptr) |default_ptr| {
-                const default_val: *const field.type = @ptrCast(@alignCast(default_ptr));
-                @field(result, field.name) = default_val.*;
-            } else if (comptime field_cfg.skip) {
-                @field(result, field.name) = std.mem.zeroes(field.type);
-            } else if (@typeInfo(field.type) == .optional) {
-                @field(result, field.name) = null;
-            } else {
-                freePopulatedFields(T, s, allocator, &result, fields_owned);
-                return .{ .err = makePathError(allocator, path, .missing_field, "Missing required field", field.name, null) };
-            }
-        }
-    }
-
     return .{ .ok = result };
 }
 
-/// Result type for inline field matching with path tracking
-const InlineMatchResult = union(enum) {
-    matched: void,
-    not_matched: void,
-    err: UnmarshalErrorInfo,
-};
-
-/// Try to unmarshal a JSON member into an inline struct field with path tracking
-fn tryUnmarshalInlineFieldWithPath(
-    comptime FieldType: type,
-    result_ptr: anytype,
-    allocator: std.mem.Allocator,
-    member: Member,
-    opts: UnmarshalOptions,
-    path: []const u8,
-) InlineMatchResult {
-    const ft_info = @typeInfo(FieldType);
-
-    if (ft_info == .optional) {
-        const ChildType = ft_info.optional.child;
-        const child_info = @typeInfo(ChildType);
-        if (child_info == .@"struct") {
-            if (result_ptr.* == null) {
-                result_ptr.* = std.mem.zeroes(ChildType);
-            }
-            return tryUnmarshalInlineStructMemberWithPath(ChildType, &result_ptr.*.?, allocator, member, opts, path);
-        }
-    } else if (ft_info == .@"struct") {
-        return tryUnmarshalInlineStructMemberWithPath(FieldType, result_ptr, allocator, member, opts, path);
-    }
-
-    return .not_matched;
-}
-
-/// Try to match and unmarshal a member into an inline struct with path tracking
-fn tryUnmarshalInlineStructMemberWithPath(
+/// Counterpart of `unmarshalStruct`. Returns the error, if there is one.
+fn fillStructWithPath(
     comptime T: type,
-    result_ptr: *T,
+    comptime s: std.builtin.Type.Struct,
     allocator: std.mem.Allocator,
-    member: Member,
+    result: *T,
+    fields_found: *[s.fields.len]bool,
+    obj: []const Member,
     opts: UnmarshalOptions,
     path: []const u8,
-) InlineMatchResult {
-    const s = @typeInfo(T).@"struct";
+    comptime is_inline: bool,
+) ?UnmarshalErrorInfo {
+    // SONNY-2417: about 9 backward branches per field here; see
+    // unmarshalStruct.
+    @setEvalBranchQuota(1_000 + 64 * s.fields.len);
+    const unknown_field_idx = comptime findUnknownFieldIndex(T, s);
 
-    inline for (s.fields) |field| {
-        const json_name = comptime getJsonFieldName(T, field.name);
-        const field_cfg = comptime getFieldConfig(T, field.name);
-
-        if (comptime field_cfg.skip) {
-            continue;
-        } else if (comptime field_cfg.@"inline") {
-            const nested_result = tryUnmarshalInlineFieldWithPath(field.type, &@field(result_ptr.*, field.name), allocator, member, opts, path);
-            switch (nested_result) {
-                .matched => return .matched,
-                .not_matched => {},
-                .err => |e| return .{ .err = e },
+    for (obj) |member| {
+        if (!is_inline and unknown_field_idx == null and !opts.ignore_unknown_fields) {
+            if (!structHasKey(T, member.k, opts.match_case_insensitive)) {
+                return makeFoundError(allocator, path, .unknown_field, "Unknown field", null, member.k);
             }
-        } else if (matchFieldName(member.k, json_name, opts.match_case_insensitive)) {
-            const field_path = pointer.append(path, json_name, allocator) catch {
-                return .{ .err = makePathError(allocator, path, .out_of_memory, "Out of memory building path", null, null) };
-            };
-            defer allocator.free(field_path);
+        }
+        inline for (s.fields, 0..) |field, i| {
+            const field_cfg = comptime getFieldConfig(T, field.name);
+            const json_name = comptime getJsonFieldName(T, field.name);
+            if (comptime !field_cfg.skip and !field_cfg.unknown and InlineStruct(T, field) == null) {
+                if (matchFieldName(member.k, json_name, opts.match_case_insensitive)) {
+                    const field_path = pointer.append(path, json_name, allocator) catch {
+                        return makePathError(allocator, path, .out_of_memory, "Out of memory building path", null, null);
+                    };
+                    defer allocator.free(field_path);
 
-            const field_result = fromValueInternalWithPath(field.type, allocator, member.v, opts, field_path);
-            switch (field_result) {
-                .ok => |v| {
-                    @field(result_ptr.*, field.name) = v;
-                    return .matched;
-                },
-                .err => |e| return .{ .err = e },
+                    switch (fromValueInternalWithPath(field.type, allocator, member.v, opts, field_path)) {
+                        .ok => |value| {
+                            // The last member with the name counts.
+                            if (fields_found[i]) freeInternal(field.type, allocator, &@field(result, field.name));
+                            @field(result, field.name) = value;
+                            fields_found[i] = true;
+                        },
+                        .err => |e| return e,
+                    }
+                }
             }
         }
     }
 
-    return .not_matched;
+    // Fill the inline fields, check required fields and set defaults.
+    inline for (s.fields, 0..) |field, i| {
+        const field_cfg = comptime getFieldConfig(T, field.name);
+        const Inline = comptime InlineStruct(T, field);
+        if (comptime field_cfg.unknown) {
+            // Assigned below
+        } else if (Inline != null and fillsInline(field, Inline.?, obj, opts)) {
+            switch (unmarshalStructWithPath(Inline.?, @typeInfo(Inline.?).@"struct", allocator, obj, opts, path, true)) {
+                .ok => |value| @field(result, field.name) = value,
+                .err => |e| return e,
+            }
+            fields_found[i] = true;
+        } else if (!fields_found[i]) {
+            if (!setDefault(field, field_cfg, &@field(result, field.name))) {
+                return makePathError(allocator, path, .missing_field, "Missing required field", field.name, null);
+            }
+        }
+    }
+
+    if (unknown_field_idx) |idx| {
+        const field = s.fields[idx];
+        @field(result, field.name) = collectUnknown(T, field.type, allocator, if (is_inline) &.{} else obj, opts) catch |err| {
+            if (err == error.OutOfMemory) return makePathError(allocator, path, .out_of_memory, "Out of memory", null, null);
+            return makePathError(allocator, path, .json_parse, "Nesting too deep", null, null);
+        };
+    }
+    return null;
 }
 
 /// Tagged union unmarshaling with path tracking
@@ -1247,7 +985,7 @@ fn unmarshalTaggedUnionWithPath(
         }
     }
 
-    return .{ .err = makePathError(allocator, path, .invalid_format, "Unknown union variant", @typeName(T), member.k) };
+    return .{ .err = makeFoundError(allocator, path, .invalid_format, "Unknown union variant", @typeName(T), member.k) };
 }
 
 /// Get JSON field name from json_config or use field name
@@ -1268,19 +1006,35 @@ fn getFieldConfig(comptime T: type, comptime field_name: []const u8) FieldConfig
     return .{};
 }
 
+/// The integer a number stands for, whatever its notation (1.0, 1e2)
 fn numberToInt(comptime T: type, num: Number) !T {
-    // Check if number is an integer
-    if (!num.isInteger()) {
-        return error.InvalidFormat;
+    // Wide enough for a value in the range of T with one more digit
+    const Wide = std.meta.Int(.signed, @bitSizeOf(T) + 8);
+    // The parser does not normalize the number +1 of JSON5.
+    if (num.digits.len == 0) return std.fmt.parseInt(T, num.lexeme, 10) catch error.InvalidFormat;
+    var result: Wide = 0;
+    for (num.digits) |c| {
+        if (!std.ascii.isDigit(c)) return error.InvalidFormat;
+        result = try appendDigit(T, Wide, result, @intCast(c - '0'));
     }
+    if (result == 0) return 0;
+    if (num.exp10 < 0) return error.InvalidFormat;
+    for (0..@intCast(num.exp10)) |_| result = try appendDigit(T, Wide, result, 0);
+    return std.math.cast(T, if (num.sign < 0) -result else result) orelse error.IntegerOverflow;
+}
 
-    // Parse from lexeme
-    const result = std.fmt.parseInt(T, num.lexeme, 10) catch return error.IntegerOverflow;
-    return result;
+/// Fails once the magnitude exceeds that of every T, which is before Wide
+/// overflows, and which ends the loops above early.
+fn appendDigit(comptime T: type, comptime Wide: type, value: Wide, digit: u4) !Wide {
+    const result = value * 10 + digit;
+    return if (result > @as(Wide, 1) << @bitSizeOf(T)) error.IntegerOverflow else result;
 }
 
 fn numberToFloat(comptime T: type, num: Number) !T {
-    return std.fmt.parseFloat(T, num.lexeme) catch return error.InvalidFormat;
+    const result = std.fmt.parseFloat(T, num.lexeme) catch return error.InvalidFormat;
+    // The infinity of JSON5 has no digits.
+    if (std.math.isInf(result) and num.digits.len > 0 and std.ascii.isDigit(num.digits[0])) return error.InvalidFormat;
+    return result;
 }
 
 /// Parse NaN/Infinity string to float
@@ -1425,6 +1179,10 @@ fn usesOnlyDefaultStorage(comptime T: type, current: T, default: T) bool {
 
 fn freeInternal(comptime T: type, allocator: std.mem.Allocator, value: *T) void {
     const info = @typeInfo(T);
+
+    if (T == Value) return value_mod.free(allocator, value.*);
+    if (T == Number) return value_mod.free(allocator, .{ .num = value.* });
+    if (comptime isStringHashMapValue(T)) return freeStringHashMap(allocator, value);
 
     switch (info) {
         .pointer => |ptr| {
@@ -1686,7 +1444,7 @@ test "unmarshalWithInfo returns detailed error for type mismatch" {
     switch (result) {
         .ok => try std.testing.expect(false), // Should be error
         .err => |err| {
-            defer if (err.path.len > 0) std.testing.allocator.free(err.path);
+            defer err.deinit(std.testing.allocator);
             try std.testing.expectEqualStrings("/value", err.path);
             try std.testing.expect(err.kind == .type_mismatch);
             try std.testing.expect(err.expected != null);
@@ -1703,7 +1461,7 @@ test "unmarshalWithInfo returns path for nested error" {
     switch (result) {
         .ok => try std.testing.expect(false),
         .err => |err| {
-            defer if (err.path.len > 0) std.testing.allocator.free(err.path);
+            defer err.deinit(std.testing.allocator);
             try std.testing.expectEqualStrings("/inner/count", err.path);
             try std.testing.expect(err.kind == .type_mismatch);
         },
@@ -1716,7 +1474,7 @@ test "unmarshalWithInfo returns path for array element error" {
     switch (result) {
         .ok => try std.testing.expect(false),
         .err => |err| {
-            defer if (err.path.len > 0) std.testing.allocator.free(err.path);
+            defer err.deinit(std.testing.allocator);
             try std.testing.expectEqualStrings("/2", err.path);
             try std.testing.expect(err.kind == .type_mismatch);
         },
@@ -1731,7 +1489,7 @@ test "unmarshalWithInfo returns error for missing required field" {
     switch (result) {
         .ok => try std.testing.expect(false),
         .err => |err| {
-            defer if (err.path.len > 0) std.testing.allocator.free(err.path);
+            defer err.deinit(std.testing.allocator);
             try std.testing.expect(err.kind == .missing_field);
             // Path should point to the struct (empty path is not allocated)
             try std.testing.expectEqualStrings("", err.path);
@@ -1765,7 +1523,7 @@ test "NASR-004: WithInfo single-pointer pointee failure does not leak" {
     switch (result) {
         .ok => try std.testing.expect(false), // Should be error
         .err => |info| {
-            defer if (info.path.len > 0) std.testing.allocator.free(info.path);
+            defer info.deinit(std.testing.allocator);
             try std.testing.expect(info.kind == .type_mismatch);
         },
     }
@@ -1936,7 +1694,7 @@ test "unmarshal with unknown member capture" {
         // Free the cloned Member contents
         for (result.extra) |m| {
             std.testing.allocator.free(m.k);
-            freeClonedValue(std.testing.allocator, m.v);
+            value_mod.free(std.testing.allocator, m.v);
         }
         std.testing.allocator.free(result.extra);
     }
@@ -1983,7 +1741,7 @@ test "unmarshal with optional unknown member capture" {
         if (result1.extra) |e| {
             for (e) |m| {
                 std.testing.allocator.free(m.k);
-                freeClonedValue(std.testing.allocator, m.v);
+                value_mod.free(std.testing.allocator, m.v);
             }
             std.testing.allocator.free(e);
         }
@@ -2026,7 +1784,7 @@ test "unknown member capture round-trip" {
         std.testing.allocator.free(decoded.name);
         for (decoded.extra) |m| {
             std.testing.allocator.free(m.k);
-            freeClonedValue(std.testing.allocator, m.v);
+            value_mod.free(std.testing.allocator, m.v);
         }
         std.testing.allocator.free(decoded.extra);
     }
@@ -2183,7 +1941,7 @@ test "unmarshal with StringHashMap unknown capture" {
         var it = result.extra.iterator();
         while (it.next()) |entry| {
             std.testing.allocator.free(entry.key_ptr.*);
-            freeClonedValue(std.testing.allocator, entry.value_ptr.*);
+            value_mod.free(std.testing.allocator, entry.value_ptr.*);
         }
         var extra_copy = result.extra;
         extra_copy.deinit();
@@ -2299,7 +2057,7 @@ test "ASR-011 WithPath struct: later field error frees earlier owned string fiel
     switch (result) {
         .ok => try std.testing.expect(false),
         .err => |err| {
-            defer if (err.path.len > 0) std.testing.allocator.free(err.path);
+            defer err.deinit(std.testing.allocator);
             try std.testing.expect(err.kind == .type_mismatch);
             try std.testing.expectEqualStrings("/age", err.path);
         },
@@ -2319,7 +2077,7 @@ test "ASR-011 WithPath slice of structs: element error frees built structs and s
     switch (result) {
         .ok => try std.testing.expect(false),
         .err => |err| {
-            defer if (err.path.len > 0) std.testing.allocator.free(err.path);
+            defer err.deinit(std.testing.allocator);
             try std.testing.expect(err.kind == .type_mismatch);
             try std.testing.expectEqualStrings("/2/age", err.path);
         },
@@ -2399,7 +2157,7 @@ test "NEW-002: out-of-range number for exhaustive enum returns .err via WithInfo
     switch (result) {
         .ok => try std.testing.expect(false), // Should be error, not abort
         .err => |err| {
-            defer if (err.path.len > 0) std.testing.allocator.free(err.path);
+            defer err.deinit(std.testing.allocator);
             try std.testing.expect(err.kind == .invalid_format);
         },
     }
@@ -2499,7 +2257,7 @@ test "SONNY-2443: failures free the []const and *const fields already built (ASR
         switch (unmarshalWithInfo(ConstPolicy, a, case.input)) {
             .ok => return error.TestUnexpectedResult,
             .err => |err| {
-                defer if (err.path.len > 0) a.free(err.path);
+                defer err.deinit(a);
                 try std.testing.expect(err.kind == .type_mismatch);
                 try std.testing.expectEqualStrings(case.path, err.path);
             },
@@ -2576,4 +2334,190 @@ test "SONNY-2449: numeric decoding preserves every parser allocation failure" {
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{false});
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{true});
+}
+
+test "a field of type Value takes any JSON value" {
+    const allocator = std.testing.allocator;
+    const Holder = struct { v: Value };
+    for ([_][]const u8{
+        "{\"v\":\"hello\"}",                                                            "{\"v\":null}", "{\"v\":[1,{\"a\":-1.50}]}",
+        "{\"v\":{\"num\":{\"lexeme\":\"1\",\"sign\":1,\"digits\":\"1\",\"exp10\":0}}}",
+    }) |input| {
+        errdefer std.debug.print("{s}\n", .{input});
+        var holder = try unmarshal(Holder, allocator, input);
+        defer free(Holder, allocator, &holder);
+        const text = try json.stringify(allocator, holder.v);
+        defer allocator.free(text);
+        try std.testing.expectEqualStrings(input["{\"v\":".len .. input.len - 1], text);
+
+        var result = unmarshalWithInfo(Holder, allocator, input);
+        try std.testing.expect(result == .ok);
+        defer free(Holder, allocator, &result.ok);
+        try std.testing.expect(result.ok.v.eql(holder.v));
+    }
+}
+
+test "a field of type Number takes a number" {
+    const allocator = std.testing.allocator;
+    const Holder = struct { n: Number };
+    var holder = try unmarshal(Holder, allocator, "{\"n\":12.50}");
+    defer free(Holder, allocator, &holder);
+    try std.testing.expectEqualStrings("12.50", holder.n.lexeme);
+    try std.testing.expectError(error.TypeMismatch, unmarshal(Holder, allocator,
+        \\{"n":{"lexeme":"1","sign":1,"digits":"1","exp10":0}}
+    ));
+}
+
+test "found stays valid after the document is freed" {
+    const allocator = std.testing.allocator;
+    const cases = .{
+        .{ union(enum) { a: u8, b: u8 }, "{\"no such variant\":1}", "no such variant" },
+        .{ u8, "123456", "123456" },
+        .{ enum { a, b }, "\"no such name\"", "no such name" },
+        .{ struct { a: u8 = 0 }, "{\"no such field\":1}", "no such field" },
+    };
+    inline for (cases) |case| {
+        const result = result: {
+            var parse_error = json.ParseError.init();
+            var doc = try json.parse(allocator, case[1], .{}, &parse_error);
+            defer doc.deinit();
+            break :result fromValueWithInfo(case[0], allocator, doc.root, .{ .ignore_unknown_fields = false });
+        };
+        const err = result.err;
+        defer err.deinit(allocator);
+        try std.testing.expectEqualStrings(case[2], err.found.?);
+    }
+}
+
+/// The same through both ways of unmarshaling
+fn expectUnmarshal(comptime T: type, expected: UnmarshalError!T, input: []const u8, opts: UnmarshalOptions) !void {
+    const allocator = std.testing.allocator;
+    var err = json.ParseError.init();
+    var doc = try json.parse(allocator, input, .{}, &err);
+    defer doc.deinit();
+    var plain = fromValueWithOptions(T, allocator, doc.root, opts);
+    defer if (plain) |*v| free(T, allocator, v) else |_| {};
+    try std.testing.expectEqualDeep(expected, plain);
+
+    var info = fromValueWithInfo(T, allocator, doc.root, opts);
+    defer switch (info) {
+        .ok => |*v| free(T, allocator, v),
+        .err => |e| e.deinit(allocator),
+    };
+    if (expected) |v| {
+        try std.testing.expect(info == .ok);
+        try std.testing.expectEqualDeep(v, info.ok);
+    } else |_| {
+        try std.testing.expect(info == .err);
+    }
+}
+
+test "inline fields have defaults and required members" {
+    const Inner = struct { q: []const u8, k: u8 = 7 };
+    const Outer = struct {
+        const json_config = .{ .in = FieldConfig{ .@"inline" = true } };
+        id: u8,
+        in: Inner,
+    };
+    try expectUnmarshal(Outer, .{ .id = 1, .in = .{ .q = "x" } }, "{\"id\":1,\"q\":\"x\"}", .{});
+    try expectUnmarshal(Outer, .{ .id = 1, .in = .{ .q = "x", .k = 9 } }, "{\"k\":9,\"id\":1,\"q\":\"x\"}", .{ .ignore_unknown_fields = false });
+    try expectUnmarshal(Outer, error.MissingField, "{\"id\":1}", .{});
+    try expectUnmarshal(Outer, error.MissingField, "{\"q\":\"x\"}", .{});
+    try expectUnmarshal(Outer, error.UnknownField, "{\"id\":1,\"q\":\"x\",\"in\":1}", .{ .ignore_unknown_fields = false });
+
+    const Optional = struct {
+        const json_config = .{ .in = FieldConfig{ .@"inline" = true } };
+        in: ?Inner,
+    };
+    try expectUnmarshal(Optional, .{ .in = null }, "{\"other\":1}", .{});
+    try expectUnmarshal(Optional, .{ .in = .{ .q = "x" } }, "{\"q\":\"x\"}", .{});
+    try expectUnmarshal(Optional, error.MissingField, "{\"k\":1}", .{});
+}
+
+test "the last of several matching members counts" {
+    const Named = struct { name: []const u8 };
+    try expectUnmarshal(Named, .{ .name = "c" }, "{\"name\":\"a\",\"NAME\":\"b\",\"Name\":\"c\"}", .{ .match_case_insensitive = true });
+}
+
+fn unmarshalUnknown(allocator: std.mem.Allocator, input: []const u8) !void {
+    const List = struct {
+        const json_config = .{ .extra = FieldConfig{ .unknown = true } };
+        id: u8,
+        extra: []Member,
+    };
+    var list = try unmarshal(List, allocator, input);
+    for (list.extra) |m| value_mod.freeMember(allocator, m);
+    allocator.free(list.extra);
+    _ = &list;
+}
+
+test "collecting unknown members frees everything when memory runs out" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, unmarshalUnknown, .{"{\"a\":[1,\"b\"],\"id\":1,\"c\":{\"d\":null},\"e\":2}"});
+}
+
+fn unmarshalUnknownMap(allocator: std.mem.Allocator, input: []const u8) !void {
+    const Map = struct {
+        const json_config = .{ .extra = FieldConfig{ .unknown = true } };
+        id: u8,
+        extra: std.StringHashMap(Value),
+    };
+    var map = try unmarshal(Map, allocator, input);
+    defer free(Map, allocator, &map);
+    try std.testing.expectEqual(3, map.extra.count());
+    try std.testing.expectEqualStrings("2", map.extra.get("e").?.num.lexeme);
+}
+
+test "unknown members in a map" {
+    const allocator = std.testing.allocator;
+    const input = "{\"a\":[1,\"b\"],\"id\":1,\"c\":{\"d\":null},\"e\":2}";
+    try std.testing.checkAllAllocationFailures(allocator, unmarshalUnknownMap, .{input});
+
+    const Both = struct {
+        const json_config = .{ .extra = FieldConfig{ .unknown = true }, .more = FieldConfig{ .@"inline" = true } };
+        const More = struct {
+            const json_config = .{ .rest = FieldConfig{ .unknown = true } };
+            a: []Value,
+            level: enum { low, high } = .high,
+            rest: ?[]Member,
+        };
+        id: u8,
+        more: More,
+        extra: ?std.StringHashMap(Value),
+    };
+    var both = unmarshalWithInfo(Both, allocator, input);
+    try std.testing.expect(both == .ok);
+    defer free(Both, allocator, &both.ok);
+    try std.testing.expectEqual(2, both.ok.extra.?.count());
+    try std.testing.expectEqual(2, both.ok.more.a.len);
+    try std.testing.expectEqual(.high, both.ok.more.level);
+    try std.testing.expectEqual(null, both.ok.more.rest);
+}
+
+test "errors free their texts" {
+    const result = unmarshalWithInfo(enum { a }, std.testing.allocator, "\"b\"");
+    defer result.err.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("b", result.err.found.?);
+}
+
+test "integers in any notation" {
+    const allocator = std.testing.allocator;
+    const good = .{
+        .{ u8, "1.0", 1 },                                      .{ u8, "2.55e2", 255 },                                                      .{ u8, "0e999999999", 0 }, .{ u8, "-0", 0 },
+        .{ i8, "-128", -128 },                                  .{ i8, "-1.28e2", -128 },                                                    .{ u3, "7", 7 },           .{ i64, "-9223372036854775808", std.math.minInt(i64) },
+        .{ u64, "18446744073709551615", std.math.maxInt(u64) }, .{ u128, "340282366920938463463374607431768211455", std.math.maxInt(u128) },
+    };
+    inline for (good) |case| try std.testing.expectEqual(@as(case[0], case[2]), try unmarshal(case[0], allocator, case[1]));
+    const bad = .{
+        .{ u8, "256" }, .{ u8, "2.56e2" }, .{ u8, "-1" },          .{ i8, "128" },                   .{ i8, "-129" }, .{ u3, "8" },
+        .{ u8, "1.5" }, .{ u8, "1e-1" },   .{ u8, "1e999999999" }, .{ u64, "18446744073709551616" },
+    };
+    inline for (bad) |case| try std.testing.expectError(error.IntegerOverflow, unmarshal(case[0], allocator, case[1]));
+}
+
+test "numbers that are too large for a float" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.InvalidFormat, unmarshal(f64, allocator, "1e999"));
+    try std.testing.expectError(error.InvalidFormat, unmarshal(f64, allocator, "-1e999"));
+    try std.testing.expectError(error.InvalidFormat, unmarshal(f32, allocator, "1e39"));
+    try std.testing.expectEqual(std.math.floatMax(f64), try unmarshal(f64, allocator, "1.7976931348623157e308"));
 }

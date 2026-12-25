@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const json = @import("json.zig");
+const value_mod = @import("value.zig");
 
 const Value = json.Value;
 const Member = json.Member;
@@ -32,10 +33,16 @@ pub const GenOptions = struct {
     use_defs: bool = true,
 };
 
-/// Generate JSON Schema for a Zig type
+/// Generate JSON Schema for a Zig type. Free the result with `freeSchema`.
 pub fn generate(comptime T: type, allocator: std.mem.Allocator, options: GenOptions) !Value {
+    // The parts live here until the schema is complete.
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    return value_mod.clone(allocator, try generateRoot(T, arena.allocator(), options));
+}
+
+fn generateRoot(comptime T: type, allocator: std.mem.Allocator, options: GenOptions) !Value {
     var members: std.ArrayList(Member) = .empty;
-    errdefer members.deinit(allocator);
 
     // Add meta properties for root schema
     if (options.include_meta) {
@@ -59,8 +66,6 @@ pub fn generate(comptime T: type, allocator: std.mem.Allocator, options: GenOpti
         for (type_schema.obj) |m| {
             try members.append(allocator, m);
         }
-        // Free the original slice (not its contents - we moved those)
-        allocator.free(type_schema.obj);
     }
 
     return .{ .obj = try members.toOwnedSlice(allocator) };
@@ -69,8 +74,12 @@ pub fn generate(comptime T: type, allocator: std.mem.Allocator, options: GenOpti
 /// Generate schema for a specific type (internal)
 fn generateType(comptime T: type, allocator: std.mem.Allocator) !Value {
     const info = @typeInfo(T);
+    // Any value
+    if (T == Value) return .{ .obj = &.{} };
+    if (T == json.Number) return makeSchema(allocator, "number", null);
 
     return switch (info) {
+        .void => try makeSchema(allocator, "null", null),
         .bool => try makeSchema(allocator, "boolean", null),
         .int, .comptime_int => try makeIntSchema(allocator, T),
         .float, .comptime_float => try makeSchema(allocator, "number", null),
@@ -101,7 +110,6 @@ fn generatePointerSchema(comptime ptr: std.builtin.Type.Pointer, allocator: std.
 /// Generate schema for array types
 fn generateArraySchema(comptime Child: type, allocator: std.mem.Allocator, comptime length: ?usize) !Value {
     var members: std.ArrayList(Member) = .empty;
-    errdefer members.deinit(allocator);
 
     try members.append(allocator, .{
         .k = try allocator.dupe(u8, "type"),
@@ -131,11 +139,9 @@ fn generateArraySchema(comptime Child: type, allocator: std.mem.Allocator, compt
 /// Generate schema for optional types
 fn generateOptionalSchema(comptime Child: type, allocator: std.mem.Allocator) !Value {
     var members: std.ArrayList(Member) = .empty;
-    errdefer members.deinit(allocator);
 
     // anyOf with null and the child type
     var options: std.ArrayList(Value) = .empty;
-    errdefer options.deinit(allocator);
 
     try options.append(allocator, try generateType(Child, allocator));
     try options.append(allocator, try makeSchema(allocator, "null", null));
@@ -152,7 +158,6 @@ fn generateOptionalSchema(comptime Child: type, allocator: std.mem.Allocator) !V
 fn generateStructSchema(comptime T: type, allocator: std.mem.Allocator) !Value {
     const info = @typeInfo(T).@"struct";
     var members: std.ArrayList(Member) = .empty;
-    errdefer members.deinit(allocator);
 
     try members.append(allocator, .{
         .k = try allocator.dupe(u8, "type"),
@@ -161,10 +166,8 @@ fn generateStructSchema(comptime T: type, allocator: std.mem.Allocator) !Value {
 
     // Build properties
     var props: std.ArrayList(Member) = .empty;
-    errdefer props.deinit(allocator);
 
     var required: std.ArrayList(Value) = .empty;
-    errdefer required.deinit(allocator);
 
     inline for (info.fields) |field| {
         const cfg = comptime getFieldConfig(T, field.name);
@@ -203,8 +206,6 @@ fn generateStructSchema(comptime T: type, allocator: std.mem.Allocator) !Value {
             .k = try allocator.dupe(u8, "required"),
             .v = .{ .arr = try required.toOwnedSlice(allocator) },
         });
-    } else {
-        required.deinit(allocator);
     }
 
     return .{ .obj = try members.toOwnedSlice(allocator) };
@@ -214,7 +215,6 @@ fn generateStructSchema(comptime T: type, allocator: std.mem.Allocator) !Value {
 fn generateEnumSchema(comptime T: type, allocator: std.mem.Allocator) !Value {
     const info = @typeInfo(T).@"enum";
     var members: std.ArrayList(Member) = .empty;
-    errdefer members.deinit(allocator);
 
     try members.append(allocator, .{
         .k = try allocator.dupe(u8, "type"),
@@ -222,7 +222,6 @@ fn generateEnumSchema(comptime T: type, allocator: std.mem.Allocator) !Value {
     });
 
     var enum_values: std.ArrayList(Value) = .empty;
-    errdefer enum_values.deinit(allocator);
 
     inline for (info.fields) |field| {
         try enum_values.append(allocator, .{
@@ -242,13 +241,19 @@ fn generateEnumSchema(comptime T: type, allocator: std.mem.Allocator) !Value {
 fn generateUnionSchema(comptime T: type, allocator: std.mem.Allocator) !Value {
     const info = @typeInfo(T).@"union";
     var members: std.ArrayList(Member) = .empty;
-    errdefer members.deinit(allocator);
 
     var options: std.ArrayList(Value) = .empty;
-    errdefer options.deinit(allocator);
 
+    // Like encode and unmarshal: an object whose only member names the variant
     inline for (info.fields) |field| {
-        try options.append(allocator, try generateType(field.type, allocator));
+        const properties = try allocator.dupe(Member, &.{.{ .k = field.name, .v = try generateType(field.type, allocator) }});
+        const required = try allocator.dupe(Value, &.{.{ .str = field.name }});
+        try options.append(allocator, .{ .obj = try allocator.dupe(Member, &.{
+            .{ .k = "type", .v = .{ .str = "object" } },
+            .{ .k = "properties", .v = .{ .obj = properties } },
+            .{ .k = "required", .v = .{ .arr = required } },
+            .{ .k = "additionalProperties", .v = .{ .bool = false } },
+        }) });
     }
 
     try members.append(allocator, .{
@@ -262,7 +267,6 @@ fn generateUnionSchema(comptime T: type, allocator: std.mem.Allocator) !Value {
 /// Make a simple schema with just a type
 fn makeSchema(allocator: std.mem.Allocator, type_name: []const u8, format: ?[]const u8) !Value {
     var members: std.ArrayList(Member) = .empty;
-    errdefer members.deinit(allocator);
 
     try members.append(allocator, .{
         .k = try allocator.dupe(u8, "type"),
@@ -282,7 +286,6 @@ fn makeSchema(allocator: std.mem.Allocator, type_name: []const u8, format: ?[]co
 /// Make integer schema with min/max based on bit width
 fn makeIntSchema(allocator: std.mem.Allocator, comptime T: type) !Value {
     var members: std.ArrayList(Member) = .empty;
-    errdefer members.deinit(allocator);
 
     try members.append(allocator, .{
         .k = try allocator.dupe(u8, "type"),
@@ -296,11 +299,11 @@ fn makeIntSchema(allocator: std.mem.Allocator, comptime T: type) !Value {
         const max = std.math.maxInt(T);
         try members.append(allocator, .{
             .k = try allocator.dupe(u8, "minimum"),
-            .v = try makeSignedNumber(allocator, min),
+            .v = try makeNumber(allocator, min),
         });
         try members.append(allocator, .{
             .k = try allocator.dupe(u8, "maximum"),
-            .v = try makeSignedNumber(allocator, max),
+            .v = try makeNumber(allocator, max),
         });
     } else {
         const max = std.math.maxInt(T);
@@ -317,32 +320,9 @@ fn makeIntSchema(allocator: std.mem.Allocator, comptime T: type) !Value {
     return .{ .obj = try members.toOwnedSlice(allocator) };
 }
 
-/// Create a number value from a usize
-fn makeNumber(allocator: std.mem.Allocator, n: usize) !Value {
-    var buf: [32]u8 = undefined;
-    const str = std.fmt.bufPrint(&buf, "{d}", .{n}) catch unreachable;
-    const lexeme = try allocator.dupe(u8, str);
-    return .{ .num = .{
-        .lexeme = lexeme,
-        .sign = 1,
-        .digits = lexeme,
-        .exp10 = 0,
-    } };
-}
-
-/// Create a number value from an i128
-fn makeSignedNumber(allocator: std.mem.Allocator, n: i128) !Value {
-    var buf: [64]u8 = undefined;
-    const str = std.fmt.bufPrint(&buf, "{d}", .{n}) catch unreachable;
-    const lexeme = try allocator.dupe(u8, str);
-    const sign: i8 = if (n < 0) -1 else 1;
-    const digits = if (n < 0) lexeme[1..] else lexeme;
-    return .{ .num = .{
-        .lexeme = lexeme,
-        .sign = sign,
-        .digits = digits,
-        .exp10 = 0,
-    } };
+/// Create a number value from an integer of any size
+fn makeNumber(allocator: std.mem.Allocator, comptime n: comptime_int) !Value {
+    return value_mod.number(allocator, std.fmt.comptimePrint("{d}", .{n}));
 }
 
 /// Get field config for a struct field
@@ -358,7 +338,7 @@ fn getFieldConfig(comptime T: type, comptime field_name: []const u8) FieldConfig
 
 /// Free a generated schema value
 pub fn freeSchema(allocator: std.mem.Allocator, value: Value) void {
-    json.patch_mod.freeValue(allocator, value);
+    value_mod.free(allocator, value);
 }
 
 // ============================================================================
@@ -448,4 +428,47 @@ test "generate schema with json_config" {
             try std.testing.expect(!found_api_key);
         }
     }
+}
+
+/// Whether the generated schema accepts what encode writes for `value`
+fn expectAccepted(value: anytype) !void {
+    const allocator = std.testing.allocator;
+    const generated = try generate(@TypeOf(value), allocator, .{});
+    defer freeSchema(allocator, generated);
+    const instance = try json.toValue(allocator, value, .{});
+    defer freeSchema(allocator, instance);
+
+    const text = try json.stringify(allocator, generated);
+    defer allocator.free(text);
+    errdefer std.debug.print("{s}\n", .{text});
+    var err = json.ParseError.init();
+    var doc = try json.parse(allocator, text, .{}, &err);
+    defer doc.deinit();
+    var compiled = try json.compileSchema(allocator, &doc, .{}, null, &err);
+    defer compiled.deinit();
+    var report = try json.validate(allocator, &compiled, instance, .{});
+    defer report.deinit(allocator);
+    try std.testing.expect(report.ok);
+}
+
+test "generated schemas accept what encode writes" {
+    const Shape = union(enum) { circle: struct { r: i8 }, line: []const u8, none };
+    try expectAccepted(Shape{ .circle = .{ .r = -128 } });
+    try expectAccepted(Shape{ .line = "x" });
+    try expectAccepted(Shape.none);
+    try expectAccepted(@as(union(enum) { line: []const u8, on: bool }, .{ .on = true }));
+    try expectAccepted(.{ .a = @as(u32, 100), .b = @as(i64, std.math.minInt(i64)), .c = @as(u64, std.math.maxInt(u64)) });
+}
+
+fn generateUnderTest(allocator: std.mem.Allocator) !void {
+    const T = struct { a: ?u8, b: [2]enum { x, y }, c: struct { d: i32 = -1 }, e: bool };
+    freeSchema(allocator, try generate(T, allocator, .{ .id = "x" }));
+}
+
+test "generate frees everything when memory runs out" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, generateUnderTest, .{});
+}
+
+test "generated schemas for wide integers and values" {
+    try expectAccepted(.{ .a = @as(u128, std.math.maxInt(u128)), .b = json.Value{ .str = "x" } });
 }
