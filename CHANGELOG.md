@@ -81,6 +81,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ldExpand` and the functions based on it drop members whose names are neither
   terms nor IRIs. A JSON-LD context with a value of the wrong type fails with
   `ExpansionUnsupported` (SONNY-8483).
+- `AsyncParser.tryRecover` limits the errors in one document: to 64 in one of
+  256 KiB or more, and to more in a smaller one (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
