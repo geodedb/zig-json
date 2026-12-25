@@ -104,6 +104,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Line and column numbers stop at the largest `u32` (SONNY-8483).
 - `ReaderTokenizer` returns the tokens of all input that its reader has
   buffered before it reads more (SONNY-8483).
+- `compileSchema` fails with the new `ErrorCode.ResolverFailed` if the resolver
+  returns an error other than `error.NotFound`. A schema that an external schema
+  contains is used only for references of that schema and of those that refer to
+  it (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

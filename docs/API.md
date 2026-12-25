@@ -455,8 +455,11 @@ Unknown keywords are ignored.
 
 The resolver is asked once for every URI that a reference needs and that `doc`
 does not define itself, even if another external schema contains a schema with
-that URI. Schemas with the same URI must be equal. Only if the resolver fails is
-one that an external schema contains used in its place.
+that URI. Schemas with the same URI must be equal. If the resolver returns
+`error.NotFound`, a schema with that URI that an external schema contains is used
+instead, but only for the references of that external schema, and of schemas that
+refer to it, directly or not. Every other error ends `compileSchema` with
+`ErrorCode.ResolverFailed`.
 
 ```zig
 pub fn compileSchema(

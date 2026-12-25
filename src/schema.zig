@@ -68,6 +68,8 @@ pub const SchemaNode = struct {
     dynamic_ref_anchor: ?[]const u8 = null,
     /// The nearest ancestor with an $id, or else the root
     resource: ?*const SchemaNode = null,
+    /// The number of the document it is from, see `CompileLimits.documents`
+    document: u32 = 0,
     /// The nodes of a resource with a $dynamicAnchor, by name
     dynamic_anchors: string_map.MapUnmanaged(*const SchemaNode) = .empty,
 
@@ -134,6 +136,15 @@ const PatternProperty = struct {
 
 const CompileError = error{ JsonParse, OutOfMemory };
 
+/// The schema to compile, or an external one
+const SchemaDocument = struct {
+    root: *SchemaNode,
+    /// The documents that this one refers to
+    refs: std.AutoArrayHashMapUnmanaged(u32, void) = .empty,
+    /// The documents that `refs` lead to, this one included. Null until needed
+    reach: ?std.DynamicBitSetUnmanaged = null,
+};
+
 /// What one `compile` may still use, for all of its schemas together.
 const CompileLimits = struct {
     /// For memory that is not part of the compiled schema
@@ -144,9 +155,42 @@ const CompileLimits = struct {
     work: u64,
     /// What is left of `max_external_schemas`
     external: u32,
-    /// External schemas whose own references are still to be resolved. A chain
-    /// of schemas must not become a chain of calls.
-    pending: std.ArrayList(*SchemaNode) = .empty,
+    /// The schema to compile, and the external schemas in the order in which
+    /// they were fetched
+    documents: std.ArrayList(SchemaDocument) = .empty,
+    /// The documents that contain a schema with a URI but were not fetched from
+    /// it
+    embedded: string_map.MapUnmanaged(std.ArrayList(u32)) = .empty,
+
+    /// Whether a reference in document `from` may lead to a schema that others
+    /// only contain: `from` is one of them, or refers to one of them, directly
+    /// or not. Otherwise, one external schema could speak for another.
+    fn mayUse(self: *CompileLimits, a: std.mem.Allocator, from: u32, uri: []const u8, err: *ParseError) CompileError!bool {
+        const owners = self.embedded.get(uri) orelse return false;
+        const count = self.documents.items.len;
+        const document = &self.documents.items[from];
+        if (document.reach == null) {
+            var reach: std.DynamicBitSetUnmanaged = try .initEmpty(a, count);
+            var found: std.ArrayList(u32) = .empty;
+            try self.spend(count, err);
+            try found.append(a, from);
+            reach.set(from);
+            var next: usize = 0;
+            while (next < found.items.len) : (next += 1) {
+                const refs = self.documents.items[found.items[next]].refs.keys();
+                try self.spend(refs.len, err);
+                for (refs) |ref| if (!reach.isSet(ref)) {
+                    reach.set(ref);
+                    try found.append(a, ref);
+                };
+            }
+            document.reach = reach;
+        }
+        try self.spend(owners.items.len, err);
+        return for (owners.items) |owner| {
+            if (document.reach.?.isSet(owner)) break true;
+        } else false;
+    }
 
     /// Account for `n` units of work before doing it.
     fn spend(self: *CompileLimits, n: u64, err: *ParseError) error{JsonParse}!void {
@@ -217,26 +261,26 @@ pub fn compile(a: std.mem.Allocator, doc: *const Document, opts: SchemaOptions, 
     try id_registry.put("", root);
 
     // Collect anchors and $id values with base URI context
+    try limits.documents.append(alloc, .{ .root = root });
     try collectIdentifiers(root, alloc, "", root, &limits, err, &anchors, &dynamic_anchors, &id_registry);
 
     // Fetch external schemas if there is a resolver. The schema itself answers
     // for its own URIs. One that an external schema contains is fetched all the
     // same, so that it cannot take the place of the real one.
-    var fetched = string_map.Map(void).init(alloc);
+    var fetched = string_map.Map(?u32).init(alloc);
+    var own = id_registry.keyIterator();
+    while (own.next()) |uri| try fetched.put(uri.*, 0);
     if (resolver) |r| {
-        var own = id_registry.keyIterator();
-        while (own.next()) |uri| try fetched.put(uri.*, {});
-        try resolveExternalRefs(root, alloc, r, &limits, err, &anchors, &dynamic_anchors, &id_registry, &fetched);
+        // A chain of schemas must not become a chain of calls.
         var next: usize = 0;
-        while (next < limits.pending.items.len) : (next += 1) {
-            try resolveExternalRefs(limits.pending.items[next], alloc, r, &limits, err, &anchors, &dynamic_anchors, &id_registry, &fetched);
+        while (next < limits.documents.items.len) : (next += 1) {
+            try resolveExternalRefs(limits.documents.items[next].root, alloc, r, &limits, err, &anchors, &dynamic_anchors, &id_registry, &fetched);
         }
     }
 
     // Every identifier is known now, so a reference that does not resolve never will.
-    try resolveExternalRefs(root, alloc, null, &limits, err, &anchors, &dynamic_anchors, &id_registry, &fetched);
-    for (limits.pending.items) |ext_root| {
-        try resolveExternalRefs(ext_root, alloc, null, &limits, err, &anchors, &dynamic_anchors, &id_registry, &fetched);
+    for (limits.documents.items) |document| {
+        try resolveExternalRefs(document.root, alloc, null, &limits, err, &anchors, &dynamic_anchors, &id_registry, &fetched);
     }
 
     return .{
@@ -255,24 +299,26 @@ pub fn compile(a: std.mem.Allocator, doc: *const Document, opts: SchemaOptions, 
 fn resolveExternalRef(
     alloc: std.mem.Allocator,
     ref: []const u8,
-    base_uri: []const u8,
+    node: *const SchemaNode,
     resolver: Resolver,
     limits: *CompileLimits,
     err: *ParseError,
     anchors: *string_map.Map(*SchemaNode),
     dynamic_anchors: *string_map.Map(*SchemaNode),
     id_registry: *string_map.Map(*SchemaNode),
-    fetched: *string_map.Map(void),
+    fetched: *string_map.Map(?u32),
 ) CompileError!void {
-    try limits.spend(ref.len + base_uri.len, err);
-    const resolved_ref = try resolveRefUri(alloc, ref, base_uri) orelse return;
+    try limits.spend(ref.len + node.base_uri.len, err);
+    const resolved_ref = try resolveRefUri(alloc, ref, node.base_uri) orelse return;
     defer alloc.free(resolved_ref);
 
     // Extract base URI (without fragment)
     const uri = if (std.mem.indexOf(u8, resolved_ref, "#")) |pos| resolved_ref[0..pos] else resolved_ref;
 
     // Skip if already fetched
-    if (uri.len == 0 or fetched.contains(uri)) {
+    if (uri.len == 0) return;
+    if (fetched.get(uri)) |known| {
+        if (known) |document| try limits.documents.items[node.document].refs.put(alloc, document, {});
         return;
     }
 
@@ -282,10 +328,18 @@ fn resolveExternalRef(
     // Mark as fetched to prevent infinite loops. The nodes keep this URI as
     // their base.
     const uri_base = try alloc.dupe(u8, uri);
-    try fetched.put(uri_base, {});
+    try fetched.put(uri_base, null);
 
-    // Try to resolve using the resolver
-    const schema_json = resolver.resolve(resolver.ctx, uri_base, alloc) catch |e| return propagateOom(e);
+    // Try to resolve using the resolver. Only a schema that does not exist can
+    // be one that another schema contains.
+    const schema_json = resolver.resolve(resolver.ctx, uri_base, alloc) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NotFound => return,
+        else => {
+            err.* = .{ .code = .ResolverFailed, .line = 1, .col = 1, .offset = 0 };
+            return error.JsonParse;
+        },
+    };
 
     // Parse the fetched JSON
     try limits.spendBytes(schema_json.len, err);
@@ -299,13 +353,17 @@ fn resolveExternalRef(
     // compilation.
     const ext_root = try compileNode(alloc, ext_doc.root, "", limits, err, 0);
 
+    // External refs in the fetched schema come later
+    const number: u32 = @intCast(limits.documents.items.len);
+    try limits.documents.append(alloc, .{ .root = ext_root });
+    try limits.documents.items[node.document].refs.put(alloc, number, {});
+    try fetched.put(uri_base, number);
+
     // Collect identifiers from the external schema. It answers to the URI it
     // was fetched from, whatever its own $id says.
+    ext_root.document = number;
     try register(id_registry, uri_base, ext_root, limits, err);
     try collectIdentifiers(ext_root, alloc, uri_base, ext_root, limits, err, anchors, dynamic_anchors, id_registry);
-
-    // External refs in the fetched schema come later
-    try limits.pending.append(alloc, ext_root);
 }
 
 /// Resolve external $refs by fetching and compiling external schemas. Without a
@@ -319,14 +377,14 @@ fn resolveExternalRefs(
     anchors: *string_map.Map(*SchemaNode),
     dynamic_anchors: *string_map.Map(*SchemaNode),
     id_registry: *string_map.Map(*SchemaNode),
-    fetched: *string_map.Map(void),
+    fetched: *string_map.Map(?u32),
 ) CompileError!void {
     if (resolver) |r| {
         for ([_]?[]const u8{ node.ref, node.dynamic_ref }) |maybe_ref| {
             const ref = maybe_ref orelse continue;
             // Skip fragment-only refs
             if (ref.len > 0 and ref[0] != '#') {
-                try resolveExternalRef(alloc, ref, node.base_uri, r, limits, err, anchors, dynamic_anchors, id_registry, fetched);
+                try resolveExternalRef(alloc, ref, node, r, limits, err, anchors, dynamic_anchors, id_registry, fetched);
             }
         }
     } else {
@@ -339,10 +397,10 @@ fn resolveExternalRefs(
             .id_registry = id_registry.*,
         };
         if (node.ref) |ref| {
-            node.ref_node = try resolveRef(alloc, &known, ref, node.base_uri, limits, err) orelse return unresolvedRef(err);
+            node.ref_node = try resolveRef(alloc, &known, fetched, ref, node, limits, err) orelse return unresolvedRef(err);
         }
         if (node.dynamic_ref) |ref| {
-            const target = try resolveRef(alloc, &known, ref, node.base_uri, limits, err) orelse return unresolvedRef(err);
+            const target = try resolveRef(alloc, &known, fetched, ref, node, limits, err) orelse return unresolvedRef(err);
             node.dynamic_ref_node = target;
             if (target.dynamic_anchor) |name| {
                 const frag_pos = std.mem.indexOfScalar(u8, ref, '#') orelse ref.len;
@@ -383,6 +441,8 @@ fn collectIdentifiers(
     dynamic_anchors: *string_map.Map(*SchemaNode),
     id_registry: *string_map.Map(*SchemaNode),
 ) CompileError!void {
+    node.document = resource.document;
+
     // Determine the new base URI for this node
     var current_base = base_uri;
     var current_resource = resource;
@@ -394,6 +454,9 @@ fn collectIdentifiers(
         current_base = resolved_id;
         current_resource = node;
         try register(id_registry, resolved_id, node, limits, err);
+        const owners = try limits.embedded.getOrPut(alloc, resolved_id);
+        if (!owners.found_existing) owners.value_ptr.* = .empty;
+        if (owners.value_ptr.getLastOrNull() != node.document) try owners.value_ptr.append(alloc, node.document);
     }
 
     // Store the base URI in the node for $ref resolution
@@ -1034,7 +1097,8 @@ fn resolveRefUri(alloc: std.mem.Allocator, ref: []const u8, base_uri: []const u8
 
 /// Resolve a $ref to a SchemaNode. Null if it leads nowhere; `compile` makes
 /// that an error.
-fn resolveRef(alloc: std.mem.Allocator, schema: *const CompiledSchema, ref: []const u8, current_base: []const u8, limits: *CompileLimits, err: *ParseError) CompileError!?*const SchemaNode {
+fn resolveRef(alloc: std.mem.Allocator, schema: *const CompiledSchema, fetched: *const string_map.Map(?u32), ref: []const u8, node: *const SchemaNode, limits: *CompileLimits, err: *ParseError) CompileError!?*const SchemaNode {
+    const current_base = node.base_uri;
     try limits.spend(ref.len + current_base.len, err);
     // A reference without a path is to the current resource, whose base may be
     // a URI that others cannot be resolved against, such as a URN.
@@ -1046,6 +1110,7 @@ fn resolveRef(alloc: std.mem.Allocator, schema: *const CompiledSchema, ref: []co
 
     const frag_pos = std.mem.indexOfScalar(u8, uri, '#') orelse uri.len;
     const base_uri = uri[0..frag_pos];
+    if ((fetched.get(base_uri) orelse null) == null and !try limits.mayUse(alloc, node.document, base_uri, err)) return null;
     const frag = if (frag_pos < uri.len) uri[frag_pos + 1 ..] else "";
 
     if (frag.len == 0 or frag[0] == '/') {
@@ -3311,4 +3376,47 @@ test "SONNY-8483: two schemas for one URI must be equal" {
     const twice = "{\"$defs\":{\"a\":" ++ long ++ ",\"b\":" ++ long ++ "}}";
     try std.testing.expectEqual(null, try compileCode(a, twice, .{}, null));
     try std.testing.expectEqual(.SchemaLimit, try compileCode(a, twice, .{ .max_schema_work = 2_000 }, null));
+}
+
+test "SONNY-8483: only a schema that does not exist can be replaced" {
+    const a = std.testing.allocator;
+    const Serve = struct {
+        fail: anyerror,
+
+        fn resolve(ctx: *anyopaque, uri: []const u8, alloc: std.mem.Allocator) anyerror![]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const schemas = [_][2][]const u8{
+                .{ "http://a/", "{\"$defs\":{\"x\":{\"$id\":\"http://b/\",\"$anchor\":\"n\"}}}" },
+                // Leads to http://a/, directly and over another schema
+                .{ "http://c/", "{\"allOf\":[{\"$ref\":\"http://a/\"},{\"$ref\":\"http://b/#n\"}]}" },
+                .{ "http://d/", "{\"allOf\":[{\"$ref\":\"http://b/\"},{\"$ref\":\"http://c/\"}]}" },
+                // Does not
+                .{ "http://e/", "{\"$ref\":\"http://b/\"}" },
+                .{ "http://e/n", "{\"$ref\":\"http://b/#n\"}" },
+                .{ "http://loop/", "{\"$ref\":\"http://loop/2\"}" },
+                .{ "http://loop/2", "{\"allOf\":[{\"$ref\":\"http://loop/\"},{\"$ref\":\"http://b/\"}]}" },
+            };
+            for (schemas) |schema| if (std.mem.eql(u8, uri, schema[0])) return alloc.dupe(u8, schema[1]);
+            return self.fail;
+        }
+    };
+    var serve: Serve = .{ .fail = error.NotFound };
+    const resolver: Resolver = .{ .ctx = &serve, .resolve = Serve.resolve };
+    for ([_]struct { []const u8, ?json.ErrorCode }{
+        .{ "{\"allOf\":[{\"$ref\":\"http://a/\"},{\"$ref\":\"http://b/\"}]}", null },
+        .{ "{\"allOf\":[{\"$ref\":\"http://b/\"},{\"$ref\":\"http://a/\"}]}", null },
+        .{ "{\"$ref\":\"http://c/\"}", null },
+        .{ "{\"$ref\":\"http://d/\"}", null },
+        .{ "{\"allOf\":[{\"$ref\":\"http://e/\"},{\"$ref\":\"http://a/\"}]}", .RefUnresolved },
+        .{ "{\"allOf\":[{\"$ref\":\"http://a/\"},{\"$ref\":\"http://e/n\"}]}", .RefUnresolved },
+        .{ "{\"allOf\":[{\"$ref\":\"http://a/\"},{\"$ref\":\"http://loop/\"}]}", .RefUnresolved },
+        .{ "{\"$ref\":\"http://nowhere/\"}", .RefUnresolved },
+    }) |case| {
+        const schema_json, const want = case;
+        errdefer std.debug.print("schema: {s}\n", .{schema_json});
+        serve.fail = error.NotFound;
+        try std.testing.expectEqual(want, try compileCode(a, schema_json, .{}, resolver));
+        serve.fail = error.Timeout;
+        try std.testing.expectEqual(.ResolverFailed, try compileCode(a, schema_json, .{}, resolver));
+    }
 }
