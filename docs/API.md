@@ -243,6 +243,10 @@ pub const FieldConfig = struct {
 };
 ```
 
+A field with `unknown` is a `[]Member` or a `std.StringHashMap(Value)`. The hash
+of the latter is the same in every process, so prefer `[]Member` for input from
+others.
+
 ### Binary Formats
 
 ```zig

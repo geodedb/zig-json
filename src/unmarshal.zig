@@ -1010,7 +1010,7 @@ fn getFieldConfig(comptime T: type, comptime field_name: []const u8) FieldConfig
 fn numberToInt(comptime T: type, num: Number) !T {
     // Wide enough for a value in the range of T with one more digit
     const Wide = std.meta.Int(.signed, @bitSizeOf(T) + 8);
-    // The parser does not normalize the number +1 of JSON5.
+    // NaN and Infinity of JSON5, or a number built by the caller
     if (num.digits.len == 0) return std.fmt.parseInt(T, num.lexeme, 10) catch error.InvalidFormat;
     var result: Wide = 0;
     for (num.digits) |c| {
