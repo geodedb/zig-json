@@ -173,11 +173,13 @@ pub const Options = struct {
     /// in force, and remote contexts can refer to each other exponentially
     /// often. More work fails with `error.ProcessingLimitExceeded`.
     ///
-    /// Roughly, a value, a copied term and a new term cost 1 each, copied text 1
-    /// per 32 bytes, and loading a remote context 1000. The default allows a
-    /// document of a million values, or about a thousand nested contexts on top
-    /// of a vocabulary with several thousand terms.
-    max_operations: u64 = 10_000_000,
+    /// Roughly, each pass over a value costs 1 to 2, a copied term 2, copied
+    /// text 1 per 32 bytes, and loading a remote context 1000. `expand` takes
+    /// about 1 for each value of a document and `flatten`, the most expensive
+    /// operation, 4 to 12. The default allows a document of several hundred
+    /// thousand values, or a few hundred nested contexts on top of a vocabulary
+    /// with several thousand terms, and takes a few seconds at most to use up.
+    max_operations: u64 = 5_000_000,
     /// Processing mode (1.0 or 1.1)
     processing_mode: ProcessingMode = .@"1.1",
     /// Produce generalized RDF
@@ -828,6 +830,36 @@ const MergedNode = struct {
     }
 };
 
+/// A context by its IRIs, for compacting. Borrows from the context.
+const InverseContext = struct {
+    /// The first term with each IRI
+    terms: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// The terms that are prefixes
+    prefixes: std.ArrayList(Prefix) = .empty,
+
+    const Prefix = struct { term: []const u8, iri: []const u8 };
+
+    fn init(a: std.mem.Allocator, context: *const Context) std.mem.Allocator.Error!InverseContext {
+        var self: InverseContext = .{};
+        errdefer self.deinit(a);
+        try self.terms.ensureTotalCapacity(a, context.terms.count());
+        var iter = context.terms.iterator();
+        while (iter.next()) |entry| {
+            const term = entry.key_ptr.*;
+            const iri = entry.value_ptr.iri orelse continue;
+            const slot = self.terms.getOrPutAssumeCapacity(iri);
+            if (!slot.found_existing) slot.value_ptr.* = term;
+            if (entry.value_ptr.prefix) try self.prefixes.append(a, .{ .term = term, .iri = iri });
+        }
+        return self;
+    }
+
+    fn deinit(self: *InverseContext, a: std.mem.Allocator) void {
+        self.terms.deinit(a);
+        self.prefixes.deinit(a);
+    }
+};
+
 /// JSON-LD Processor
 pub const Processor = struct {
     allocator: std.mem.Allocator,
@@ -1115,8 +1147,9 @@ pub const Processor = struct {
         if (depth > self.options.max_depth) return Error.MaxDepthExceeded;
 
         // Charged before the copy, first by number and then by size, because
-        // finding the size reads every term.
-        try self.spend(1 + active_context.terms.count(), 0);
+        // finding the size reads every term. Copying a term allocates several
+        // times.
+        try self.spend(1 + 2 * @as(usize, active_context.terms.count()), 0);
         try self.spend(0, active_context.textLen());
         const result = try active_context.clone();
         // NEW-004: `result` is a disposable clone of `active_context` that this
@@ -1586,10 +1619,13 @@ pub const Processor = struct {
         }
 
         // Compact the expanded document
-        return self.compactInternal(expanded, compact_context, 0);
+        try self.spend(compact_context.terms.count(), 0);
+        var inverse = try InverseContext.init(self.allocator, compact_context);
+        defer inverse.deinit(self.allocator);
+        return self.compactInternal(expanded, &inverse, 0);
     }
 
-    fn compactInternal(self: *Self, element: json.Value, context: *Context, depth: u32) (Error || std.mem.Allocator.Error)!json.Value {
+    fn compactInternal(self: *Self, element: json.Value, context: *const InverseContext, depth: u32) (Error || std.mem.Allocator.Error)!json.Value {
         if (depth > self.options.max_depth) return Error.MaxDepthExceeded;
 
         switch (element) {
@@ -1664,36 +1700,18 @@ pub const Processor = struct {
         }
     }
 
-    fn compactIri(self: *Self, context: *Context, iri: []const u8) ![]const u8 {
-        // Compares with every term, which is far cheaper than copying them.
-        try self.spend(1 + context.terms.count() / 64, iri.len);
+    fn compactIri(self: *Self, context: *const InverseContext, iri: []const u8) ![]const u8 {
+        // Skipping a prefix costs far less than copying a value.
+        try self.spend(1 + context.prefixes.items.len / 32, iri.len);
 
         // Check if IRI matches a term definition
-        var iter = context.terms.iterator();
-        while (iter.next()) |entry| {
-            if (entry.value_ptr.iri) |term_iri| {
-                if (std.mem.eql(u8, term_iri, iri)) {
-                    return try self.allocator.dupe(u8, entry.key_ptr.*);
-                }
-            }
-        }
+        if (context.terms.get(iri)) |term| return try self.allocator.dupe(u8, term);
 
         // Try to create compact IRI with prefix
         if (self.options.compact_iris) {
-            iter = context.terms.iterator();
-            while (iter.next()) |entry| {
-                if (entry.value_ptr.prefix) {
-                    if (entry.value_ptr.iri) |prefix_iri| {
-                        if (std.mem.startsWith(u8, iri, prefix_iri)) {
-                            const suffix = iri[prefix_iri.len..];
-                            const result = try self.allocator.alloc(u8, entry.key_ptr.len + 1 + suffix.len);
-                            @memcpy(result[0..entry.key_ptr.len], entry.key_ptr.*);
-                            result[entry.key_ptr.len] = ':';
-                            @memcpy(result[entry.key_ptr.len + 1 ..], suffix);
-                            return result;
-                        }
-                    }
-                }
+            for (context.prefixes.items) |prefix| {
+                if (!std.mem.startsWith(u8, iri, prefix.iri)) continue;
+                return try std.mem.concat(self.allocator, u8, &.{ prefix.term, ":", iri[prefix.iri.len..] });
             }
         }
 
@@ -3870,7 +3888,7 @@ test "SONNY-8483: nested contexts share one processing budget" {
     defer processor.deinit();
     for (0..5) |_| freeValue(allocator, try processor.expand(document));
 
-    try std.testing.expectEqual(@as(u64, 10_000_000), (Options{}).max_operations);
+    try std.testing.expectEqual(@as(u64, 5_000_000), (Options{}).max_operations);
 }
 
 var doubling_loads: usize = 0;
@@ -4293,4 +4311,24 @@ test "SONNY-8483: what N-Quads output does not support is an error" {
         errdefer std.debug.print("document: {s}\n", .{case.document});
         try std.testing.expectError(case.want, expectNQuads(case.document, null));
     }
+}
+
+test "SONNY-8483: the default budget is enough for 100,000 values and 4,000 terms" {
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const terms = (try nestedContextDocument(a, 4000, 1)).obj[0].v;
+    // 10,000 nodes with an @id and 9 properties
+    const nodes = try a.alloc(json.Value, 10_000);
+    for (nodes, 0..) |*node, i| {
+        const members = try a.alloc(json.Member, 10);
+        members[0] = .{ .k = "@id", .v = .{ .str = try std.fmt.allocPrint(a, "http://a.example/{d}", .{i}) } };
+        for (members[1..], 0..) |*member, j| member.* = .{
+            .k = try std.fmt.allocPrint(a, "t{d}", .{j * 400}),
+            .v = .{ .str = "an ordinary value" },
+        };
+        node.* = .{ .obj = members };
+    }
+    var members = [_]json.Member{ .{ .k = "@context", .v = terms }, .{ .k = "@graph", .v = .{ .arr = nodes } } };
+    try runEveryOperation(std.heap.smp_allocator, .{ .obj = &members }, terms);
 }
