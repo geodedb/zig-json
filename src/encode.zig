@@ -16,7 +16,7 @@
 
 const std = @import("std");
 const json = @import("json.zig");
-const unicode = @import("unicode.zig");
+const output = @import("output.zig");
 const number_mod = @import("number.zig");
 
 const Value = json.Value;
@@ -433,110 +433,16 @@ fn encodeBinary(writer: anytype, data: []const u8, format: BinaryFormat, options
 
 /// Encode string contents (without surrounding quotes)
 fn encodeStringContents(writer: anytype, s: []const u8, options: EncodeOptions) !void {
-    var i: usize = 0;
-    while (i < s.len) {
-        const c = s[i];
-
-        if (c < 0x20) {
-            // Control characters
-            switch (c) {
-                '\n' => try writer.writeAll("\\n"),
-                '\r' => try writer.writeAll("\\r"),
-                '\t' => try writer.writeAll("\\t"),
-                0x08 => try writer.writeAll("\\b"), // backspace
-                0x0C => try writer.writeAll("\\f"), // form feed
-                else => try writer.print("\\u{X:0>4}", .{c}),
-            }
-            i += 1;
-        } else if (c == '"') {
-            try writer.writeAll("\\\"");
-            i += 1;
-        } else if (c == '\\') {
-            try writer.writeAll("\\\\");
-            i += 1;
-        } else if (c == '/' and options.escape_slash) {
-            try writer.writeAll("\\/");
-            i += 1;
-        } else if (c >= 0x80 and options.escape_non_ascii) {
-            // UTF-8 multi-byte: decode and emit \uXXXX
-            const len = std.unicode.utf8ByteSequenceLength(c) catch {
-                // Invalid UTF-8, emit replacement char
-                try writer.writeAll("\\uFFFD");
-                i += 1;
-                continue;
-            };
-            if (i + len > s.len) {
-                try writer.writeAll("\\uFFFD");
-                i += 1;
-                continue;
-            }
-            const cp = std.unicode.utf8Decode(s[i..][0..len]) catch {
-                try writer.writeAll("\\uFFFD");
-                i += 1;
-                continue;
-            };
-
-            if (cp <= 0xFFFF) {
-                try writer.print("\\u{X:0>4}", .{cp});
-            } else {
-                // Surrogate pair for characters > U+FFFF
-                const adj = cp - 0x10000;
-                const high: u16 = @intCast(0xD800 + (adj >> 10));
-                const low: u16 = @intCast(0xDC00 + (adj & 0x3FF));
-                try writer.print("\\u{X:0>4}\\u{X:0>4}", .{ high, low });
-            }
-            i += len;
-        } else {
-            // Regular character, output as-is
-            try writer.writeByte(c);
-            i += 1;
-        }
-    }
+    try output.writeStringContents(writer, s, .{ .escape_slash = options.escape_slash, .escape_non_ascii = options.escape_non_ascii });
 }
 
 /// Encode a value using its std.fmt.Formatter (format method) as a JSON string
 fn encodeFmtFormatter(writer: anytype, value: anytype, options: EncodeOptions) !void {
-    // Write opening quote
-    try writer.writeByte('"');
-
     // Use a buffer to capture format output, then escape it
     var buf: [4096]u8 = undefined;
     var fmt_writer: std.Io.Writer = .fixed(&buf);
     value.format(&fmt_writer) catch {};
-    const formatted = fmt_writer.buffered();
-
-    // Escape and write the formatted output
-    for (formatted) |c| {
-        switch (c) {
-            '"' => try writer.writeAll("\\\""),
-            '\\' => try writer.writeAll("\\\\"),
-            '\n' => try writer.writeAll("\\n"),
-            '\r' => try writer.writeAll("\\r"),
-            '\t' => try writer.writeAll("\\t"),
-            0x08 => try writer.writeAll("\\b"),
-            0x0C => try writer.writeAll("\\f"),
-            '/' => {
-                if (options.escape_slash) {
-                    try writer.writeAll("\\/");
-                } else {
-                    try writer.writeByte(c);
-                }
-            },
-            else => {
-                if (c < 0x20) {
-                    try writer.writeAll("\\u00");
-                    const hex = "0123456789ABCDEF";
-                    try writer.writeByte(hex[(c >> 4) & 0xF]);
-                    try writer.writeByte(hex[c & 0xF]);
-                } else {
-                    try writer.writeByte(c);
-                }
-            },
-        }
-    }
-
-    // Write closing quote
-    try writer.writeByte('"');
+    try encodeString(writer, fmt_writer.buffered(), options);
 }
 
 fn encodeInt(writer: anytype, value: anytype, stringify: bool) !void {
@@ -629,89 +535,14 @@ fn encodeFloat(writer: anytype, value: anytype, stringify: bool, allow_nan_infin
 
 fn encodeString(writer: anytype, s: []const u8, options: EncodeOptions) !void {
     try writer.writeByte('"');
-
-    var i: usize = 0;
-    while (i < s.len) {
-        const c = s[i];
-
-        if (c == '"') {
-            try writer.writeAll("\\\"");
-            i += 1;
-        } else if (c == '\\') {
-            try writer.writeAll("\\\\");
-            i += 1;
-        } else if (c == '\n') {
-            try writer.writeAll("\\n");
-            i += 1;
-        } else if (c == '\r') {
-            try writer.writeAll("\\r");
-            i += 1;
-        } else if (c == '\t') {
-            try writer.writeAll("\\t");
-            i += 1;
-        } else if (c == 0x08) {
-            try writer.writeAll("\\b");
-            i += 1;
-        } else if (c == 0x0C) {
-            try writer.writeAll("\\f");
-            i += 1;
-        } else if (c == '/' and options.escape_slash) {
-            try writer.writeAll("\\/");
-            i += 1;
-        } else if (c < 0x20) {
-            // Control characters
-            try writer.writeAll("\\u00");
-            const hex = "0123456789ABCDEF";
-            try writer.writeByte(hex[(c >> 4) & 0xF]);
-            try writer.writeByte(hex[c & 0xF]);
-            i += 1;
-        } else if (c >= 0x80 and options.escape_non_ascii) {
-            // Non-ASCII: escape as \uXXXX
-            const seq_len = unicode.utf8SeqLen(c) catch {
-                try writer.writeByte(c);
-                i += 1;
-                continue;
-            };
-
-            if (i + seq_len > s.len) {
-                try writer.writeByte(c);
-                i += 1;
-                continue;
-            }
-
-            const seq = s[i..][0..seq_len];
-            const cp = unicode.decodeUtf8(seq) catch {
-                try writer.writeByte(c);
-                i += 1;
-                continue;
-            };
-
-            if (cp <= 0xFFFF) {
-                try emitUnicodeEscape(writer, @intCast(cp));
-            } else {
-                // Surrogate pair for characters > U+FFFF
-                const hi: u16 = @intCast(((cp - 0x10000) >> 10) + 0xD800);
-                const lo: u16 = @intCast(((cp - 0x10000) & 0x3FF) + 0xDC00);
-                try emitUnicodeEscape(writer, hi);
-                try emitUnicodeEscape(writer, lo);
-            }
-            i += seq_len;
-        } else {
-            try writer.writeByte(c);
-            i += 1;
-        }
-    }
-
+    try encodeStringContents(writer, s, options);
     try writer.writeByte('"');
 }
 
-fn emitUnicodeEscape(writer: anytype, cp: u16) !void {
-    const hex = "0123456789ABCDEF";
-    try writer.writeAll("\\u");
-    try writer.writeByte(hex[(cp >> 12) & 0xF]);
-    try writer.writeByte(hex[(cp >> 8) & 0xF]);
-    try writer.writeByte(hex[(cp >> 4) & 0xF]);
-    try writer.writeByte(hex[cp & 0xF]);
+fn encodeNumber(writer: anytype, number: Number, stringify: bool) !void {
+    if (stringify) try writer.writeByte('"');
+    try output.writeNumber(writer, number);
+    if (stringify) try writer.writeByte('"');
 }
 
 fn encodeEnum(writer: anytype, value: anytype) !void {
@@ -823,13 +654,7 @@ fn encodeStruct(writer: anytype, value: anytype, options: EncodeOptions, depth: 
 
     // Special case: if the struct is json.Number, encode the lexeme
     if (T == Number) {
-        if (options.stringify_numbers) {
-            try writer.writeByte('"');
-            try writer.writeAll(value.lexeme);
-            try writer.writeByte('"');
-        } else {
-            try writer.writeAll(value.lexeme);
-        }
+        try encodeNumber(writer, value, options.stringify_numbers);
         return;
     }
 
@@ -1110,15 +935,7 @@ fn encodeJsonValue(writer: anytype, v: Value, options: EncodeOptions, depth: usi
     switch (v) {
         .null => try writer.writeAll("null"),
         .bool => |b| try writer.writeAll(if (b) "true" else "false"),
-        .num => |n| {
-            if (options.stringify_numbers) {
-                try writer.writeByte('"');
-                try writer.writeAll(n.lexeme);
-                try writer.writeByte('"');
-            } else {
-                try writer.writeAll(n.lexeme);
-            }
-        },
+        .num => |n| try encodeNumber(writer, n, options.stringify_numbers),
         .str => |s| try encodeString(writer, s, options),
         .arr => |arr| {
             try writer.writeByte('[');
