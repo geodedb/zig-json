@@ -283,7 +283,7 @@ fn resolveExternalRef(
 
     // Collect identifiers from the external schema. It answers to the URI it
     // was fetched from, whatever its own $id says.
-    try id_registry.put(uri_base, ext_root);
+    try register(id_registry, uri_base, ext_root, err);
     try collectIdentifiers(ext_root, alloc, uri_base, limits, err, anchors, dynamic_anchors, id_registry);
 
     // External refs in the fetched schema come later
@@ -368,7 +368,7 @@ fn collectIdentifiers(
         try limits.spend(base_uri.len + id.len, err);
         const resolved_id = try resolveIdUri(alloc, base_uri, if (std.mem.endsWith(u8, id, "#")) id[0 .. id.len - 1] else id);
         current_base = resolved_id;
-        try id_registry.put(resolved_id, node);
+        try register(id_registry, resolved_id, node, err);
     }
 
     // Store the base URI in the node for $ref resolution
@@ -380,7 +380,8 @@ fn collectIdentifiers(
         // Only the full URI form identifies an anchor: another resource may use
         // the same name. The base URI can be empty.
         const full_anchor = try std.fmt.allocPrint(alloc, "{s}#{s}", .{ current_base, anch });
-        try anchors.put(full_anchor, node);
+        if (dynamic_anchors.get(full_anchor)) |other| if (other != node) return invalidSchema(err);
+        try register(anchors, full_anchor, node, err);
     }
     if (node.dynamic_anchor) |danch| {
         try limits.spend((current_base.len + danch.len) / 4, err);
@@ -390,11 +391,21 @@ fn collectIdentifiers(
         }
         // Always register with full URI (uniquely identifies this specific anchor)
         const full_anchor = try std.fmt.allocPrint(alloc, "{s}#{s}", .{ current_base, danch });
-        try dynamic_anchors.put(full_anchor, node);
+        try register(dynamic_anchors, full_anchor, node, err);
+        // Both kinds of anchor share their names.
+        if (anchors.get(full_anchor)) |other| if (other != node) return invalidSchema(err);
     }
 
     // Recurse into child schemas with updated base URI
     try visitChildren(node, collectIdentifiers, .{ alloc, current_base, limits, err, anchors, dynamic_anchors, id_registry });
+}
+
+/// Make `uri` lead to `node`. A schema in which it leads to another one is
+/// invalid: neither may take the place of the other.
+fn register(registry: *std.StringHashMap(*SchemaNode), uri: []const u8, node: *SchemaNode, err: *ParseError) CompileError!void {
+    const entry = try registry.getOrPut(uri);
+    if (entry.found_existing and entry.value_ptr.* != node) return invalidSchema(err);
+    entry.value_ptr.* = node;
 }
 
 /// Resolve a $id URI against a base URI
@@ -2990,4 +3001,56 @@ test "SONNY-8483: compile resolves each reference once and pays for it" {
     // 4,000,000 patterns to look at
     try std.testing.expectEqual(null, try compileCode(a, text.written(), .{}, null));
     try std.testing.expectEqual(.SchemaLimit, try compileCode(a, text.written(), .{ .max_schema_work = 4_000_000 }, null));
+}
+
+/// Serves schemas with the identifiers that the URI names.
+fn resolveIdTest(_: *anyopaque, uri: []const u8, alloc: std.mem.Allocator) anyerror![]const u8 {
+    const schemas = [_][2][]const u8{
+        .{ "http://other/id", "{\"$defs\":{\"z\":{\"$id\":\"http://main/p\"}}}" },
+        .{ "http://other/anchor", "{\"$defs\":{\"z\":{\"$id\":\"http://main/\",\"$anchor\":\"n\"}}}" },
+        .{ "http://other/root", "{\"$id\":\"http://main/p\"}" },
+        .{ "http://other/own", "{\"$id\":\"http://other/own\",\"$anchor\":\"n\",\"type\":\"string\"}" },
+        .{ "http://other/moved", "{\"$id\":\"http://other/new\",\"type\":\"string\"}" },
+    };
+    for (schemas) |schema| if (std.mem.eql(u8, uri, schema[0])) return alloc.dupe(u8, schema[1]);
+    return error.NotFound;
+}
+
+test "SONNY-8483: an identifier names one schema" {
+    const a = std.testing.allocator;
+    const resolver: Resolver = .{ .ctx = @ptrCast(@constCast(&{})), .resolve = resolveIdTest };
+    const bad = [_][]const u8{
+        \\{"$id":"http://main/","$ref":"http://other/id","properties":{"a":{"$ref":"p"}},"$defs":{"p":{"$id":"p","type":"string"}}}
+        ,
+        \\{"$id":"http://main/","$ref":"http://other/anchor","$defs":{"p":{"$anchor":"n","type":"string"}}}
+        ,
+        \\{"$id":"http://main/","$ref":"http://other/root","$defs":{"p":{"$id":"p","type":"string"}}}
+        ,
+        \\{"$defs":{"a":{"$id":"http://e/a"},"b":{"$id":"http://e/a"}}}
+        ,
+        \\{"$id":"http://e/a","$defs":{"b":{"$id":"a"}}}
+        ,
+        \\{"$defs":{"a":{"$anchor":"n"},"b":{"$anchor":"n"}}}
+        ,
+        \\{"$defs":{"a":{"$dynamicAnchor":"n"},"b":{"$dynamicAnchor":"n"}}}
+        ,
+        \\{"$defs":{"a":{"$anchor":"n"},"b":{"$dynamicAnchor":"n"}}}
+        ,
+        \\{"$dynamicAnchor":"n","$defs":{"a":{"$anchor":"n"}}}
+    };
+    for (bad) |schema_json| {
+        errdefer std.debug.print("schema: {s}\n", .{schema_json});
+        try std.testing.expectEqual(.SchemaInvalid, try compileCode(a, schema_json, .{}, resolver));
+    }
+    const good = [_][]const u8{
+        \\{"$id":"http://main/","$ref":"http://other/own#n","not":{"$ref":"http://other/own"}}
+        ,
+        \\{"allOf":[{"$ref":"http://other/moved"},{"$ref":"http://other/moved"}]}
+        ,
+        \\{"$anchor":"n","$dynamicAnchor":"n","$defs":{"a":{"$id":"http://e/a","$anchor":"n"},"b":{"$id":"http://e/b","$anchor":"n"}}}
+    };
+    for (good) |schema_json| {
+        errdefer std.debug.print("schema: {s}\n", .{schema_json});
+        try std.testing.expectEqual(null, try compileCode(a, schema_json, .{}, resolver));
+    }
 }
