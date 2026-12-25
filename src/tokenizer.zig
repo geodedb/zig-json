@@ -1409,18 +1409,29 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
             while (self.buf_pos >= self.buf_len) {
                 if (self.failed) return error.IoError;
                 if (self.eof_reached) return null;
-                var data = [_][]u8{self.read_buffer};
-                // Zero bytes are not the end.
-                self.buf_len = self.reader.readVec(&data) catch |err| switch (err) {
-                    error.EndOfStream => {
-                        self.eof_reached = true;
-                        return null;
-                    },
-                    error.ReadFailed => {
-                        self.failed = true;
-                        return error.IoError;
-                    },
-                };
+                // `readVec` would copy these and then read more, which can block
+                // or fail.
+                const ready = self.reader.buffered();
+                const n = @min(ready.len, self.read_buffer.len);
+                if (n > 0) {
+                    @memcpy(self.read_buffer[0..n], ready[0..n]);
+                    self.reader.toss(n);
+                    self.buf_len = n;
+                } else {
+                    var data = [_][]u8{self.read_buffer};
+                    // Zero bytes are not the end. They can be in the buffer of the
+                    // reader now.
+                    self.buf_len = self.reader.readVec(&data) catch |err| switch (err) {
+                        error.EndOfStream => {
+                            self.eof_reached = true;
+                            return null;
+                        },
+                        error.ReadFailed => {
+                            self.failed = true;
+                            return error.IoError;
+                        },
+                    };
+                }
                 self.buf_pos = 0;
             }
             return self.read_buffer[self.buf_pos];
@@ -2363,4 +2374,86 @@ test "SONNY-8483: line and column numbers stop at the largest one" {
         _ = from_reader.next() catch {};
         try std.testing.expectEqual(max, from_reader.line);
     }
+}
+
+test "SONNY-8483: what a reader has buffered comes before the next read" {
+    const a = std.testing.allocator;
+    var buffer: [64]u8 = undefined;
+    const text = "[1, 2, 3]\n";
+    @memcpy(buffer[0..text.len], text);
+    // The next read fails, as it would block with a connection.
+    for ([_]usize{ 1, 4, 4096 }) |buffer_size| {
+        var reader: ChunkReader = .{ .chunks = &.{null} };
+        reader.interface.buffer = &buffer;
+        reader.interface.end = text.len;
+        var tokenizer = try ReaderTokenizer(*std.Io.Reader).init(a, &reader.interface, .{ .buffer_size = buffer_size });
+        defer tokenizer.deinit();
+        const value = try readValueFromReader(&tokenizer);
+        defer freeValue(a, value);
+        try std.testing.expectEqual(3, value.arr.len);
+        try std.testing.expectError(error.IoError, tokenizer.next());
+    }
+}
+
+/// Reads one chunk at a time into its own buffer and returns 0, whatever the
+/// destination is, like `std.crypto.tls.Client`. Fails after the last one.
+const IndirectReader = struct {
+    interface: std.Io.Reader,
+    chunks: []const []const u8,
+
+    fn init(buffer: []u8, chunks: []const []const u8) IndirectReader {
+        return .{
+            .interface = .{ .vtable = &.{ .stream = stream, .readVec = readVec }, .buffer = buffer, .seek = 0, .end = 0 },
+            .chunks = chunks,
+        };
+    }
+
+    fn stream(r: *std.Io.Reader, _: *std.Io.Writer, _: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        return read(r);
+    }
+
+    fn readVec(r: *std.Io.Reader, _: [][]u8) std.Io.Reader.Error!usize {
+        return read(r);
+    }
+
+    fn read(r: *std.Io.Reader) error{ReadFailed}!usize {
+        const self: *IndirectReader = @fieldParentPtr("interface", r);
+        if (self.chunks.len == 0) return error.ReadFailed;
+        const chunk = self.chunks[0];
+        self.chunks = self.chunks[1..];
+        if (r.seek == r.end) {
+            r.seek = 0;
+            r.end = 0;
+        }
+        @memcpy(r.buffer[r.end..][0..chunk.len], chunk);
+        r.end += chunk.len;
+        return 0;
+    }
+};
+
+test "SONNY-8483: a reader that only fills its own buffer" {
+    const a = std.testing.allocator;
+    var buffer: [64]u8 = undefined;
+    for ([_]usize{ 1, 4, 4096 }) |buffer_size| {
+        var reader: IndirectReader = .init(&buffer, &.{ "[1", "", ", 2] " });
+        var tokenizer = try ReaderTokenizer(*std.Io.Reader).init(a, &reader.interface, .{ .buffer_size = buffer_size });
+        defer tokenizer.deinit();
+        const value = try readValueFromReader(&tokenizer);
+        defer freeValue(a, value);
+        try std.testing.expectEqual(2, value.arr.len);
+        try std.testing.expectError(error.IoError, tokenizer.next());
+    }
+}
+
+test "SONNY-8483: a reader whose buffer is larger than that of the tokenizer" {
+    const a = std.testing.allocator;
+    var buffer: [64]u8 = undefined;
+    var reader: ChunkReader = .{ .chunks = &.{ "[1, 2, ", "3, 4]\n", null } };
+    reader.interface.buffer = &buffer;
+    var tokenizer = try ReaderTokenizer(*std.Io.Reader).init(a, &reader.interface, .{ .buffer_size = 4 });
+    defer tokenizer.deinit();
+    const value = try readValueFromReader(&tokenizer);
+    defer freeValue(a, value);
+    try std.testing.expectEqual(4, value.arr.len);
+    try std.testing.expectError(error.IoError, tokenizer.next());
 }

@@ -102,6 +102,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `max_operations` accounts for the prefixes that compaction tries
   (SONNY-8483).
 - Line and column numbers stop at the largest `u32` (SONNY-8483).
+- `ReaderTokenizer` returns the tokens of all input that its reader has
+  buffered before it reads more (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
