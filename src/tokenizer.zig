@@ -90,6 +90,8 @@ pub const Tokenizer = struct {
     peeked: ?Token,
     /// For the objects that `readValue` reads
     keys: KeySet = .{},
+    /// The first error. What follows it could be the rest of a string.
+    failure: ?TokenizerError = null,
 
     /// Initialize a new tokenizer
     pub fn init(allocator: std.mem.Allocator, input: []const u8, opts: TokenizerOptions) Tokenizer {
@@ -110,14 +112,25 @@ pub const Tokenizer = struct {
         self.string_buffer.deinit(self.allocator);
     }
 
-    /// Get the next token
+    /// Get the next token. After an error, of this or of another function, every
+    /// call returns the same error until `reset`.
     pub fn next(self: *Tokenizer) TokenizerError!Token {
+        if (self.failure) |e| return e;
         // Return peeked token if available
         if (self.peeked) |token| {
             self.peeked = null;
             return token;
         }
+        return self.scanToken() catch |e| return self.keep(e);
+    }
 
+    fn keep(self: *Tokenizer, e: TokenizerError) TokenizerError {
+        self.peeked = null;
+        self.failure = e;
+        return e;
+    }
+
+    fn scanToken(self: *Tokenizer) TokenizerError!Token {
         self.skipWhitespace();
 
         if (self.pos >= self.input.len) {
@@ -181,6 +194,10 @@ pub const Tokenizer = struct {
     /// Skip the current value (object, array, or primitive)
     /// Useful for efficiently skipping over values you don't need
     pub fn skipValue(self: *Tokenizer) TokenizerError!void {
+        self.skipTokens() catch |e| return self.keep(e);
+    }
+
+    fn skipTokens(self: *Tokenizer) TokenizerError!void {
         const token = try self.next();
 
         switch (token.type) {
@@ -220,6 +237,7 @@ pub const Tokenizer = struct {
         self.line = 1;
         self.col = 1;
         self.peeked = null;
+        self.failure = null;
         self.string_buffer.clearRetainingCapacity();
     }
 
@@ -492,7 +510,7 @@ pub const Tokenizer = struct {
 /// More memory-efficient for extracting specific values from large documents
 /// Caller should call freeValue() when done with the returned value
 pub fn readValue(tokenizer: *Tokenizer) TokenizerError!json.Value {
-    return readValueDepth(tokenizer, 0);
+    return readValueDepth(tokenizer, 0) catch |e| return tokenizer.keep(e);
 }
 
 /// Internal: read a value while tracking the current nesting depth so that
@@ -1226,7 +1244,7 @@ pub const ReaderTokenizerError = error{
     /// String length exceeded options.max_string_len
     StringTooLong,
     OutOfMemory,
-    /// The reader failed. The tokenizer returns this from then on.
+    /// The reader failed
     IoError,
     BufferOverflow,
 };
@@ -1266,9 +1284,9 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
         keys: KeySet = .{},
         /// End of stream reached
         eof_reached: bool,
-        /// The reader failed. What it had read by then can be lost, so that
-        /// nothing after that is part of the same input.
-        failed: bool = false,
+        /// The first error. What follows it could be the rest of a string, and
+        /// what a failing reader had read by then can be lost.
+        failure: ?ReaderTokenizerError = null,
 
         /// Initialize a new reader tokenizer
         pub fn init(allocator: std.mem.Allocator, reader: ReaderType, opts: ReaderTokenizerOptions) !Self {
@@ -1297,14 +1315,25 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
             self.number_buffer.deinit(self.allocator);
         }
 
-        /// Get the next token
+        /// Get the next token. After an error, of this or of another function,
+        /// every call returns the same error.
         pub fn next(self: *Self) ReaderTokenizerError!Token {
+            if (self.failure) |e| return e;
             // Return peeked token if available
             if (self.peeked) |token| {
                 self.peeked = null;
                 return token;
             }
+            return self.scanToken() catch |e| return self.keep(e);
+        }
 
+        fn keep(self: *Self, e: ReaderTokenizerError) ReaderTokenizerError {
+            self.peeked = null;
+            self.failure = e;
+            return e;
+        }
+
+        fn scanToken(self: *Self) ReaderTokenizerError!Token {
             try self.skipWhitespace();
 
             const c = try self.peekByte() orelse {
@@ -1366,6 +1395,10 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
 
         /// Skip the current value
         pub fn skipValue(self: *Self) ReaderTokenizerError!void {
+            self.skipTokens() catch |e| return self.keep(e);
+        }
+
+        fn skipTokens(self: *Self) ReaderTokenizerError!void {
             const token = try self.next();
 
             switch (token.type) {
@@ -1407,7 +1440,6 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
         /// piece.
         fn peekByte(self: *Self) error{IoError}!?u8 {
             while (self.buf_pos >= self.buf_len) {
-                if (self.failed) return error.IoError;
                 if (self.eof_reached) return null;
                 // `readVec` would copy these and then read more, which can block
                 // or fail.
@@ -1426,10 +1458,7 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
                             self.eof_reached = true;
                             return null;
                         },
-                        error.ReadFailed => {
-                            self.failed = true;
-                            return error.IoError;
-                        },
+                        error.ReadFailed => return error.IoError,
                     };
                 }
                 self.buf_pos = 0;
@@ -1673,7 +1702,7 @@ pub fn readerTokenizer(allocator: std.mem.Allocator, reader: anytype, opts: Read
 
 /// Read the next JSON value from a reader tokenizer
 pub fn readValueFromReader(tokenizer: anytype) ReaderTokenizerError!json.Value {
-    return readValueFromReaderDepth(tokenizer, 0);
+    return readValueFromReaderDepth(tokenizer, 0) catch |e| return tokenizer.keep(e);
 }
 
 /// Internal: read a value while tracking nesting depth so that recursion is
@@ -2456,4 +2485,54 @@ test "SONNY-8483: a reader whose buffer is larger than that of the tokenizer" {
     defer freeValue(a, value);
     try std.testing.expectEqual(4, value.arr.len);
     try std.testing.expectError(error.IoError, tokenizer.next());
+}
+
+test "SONNY-8483: the tokenizers keep every error" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "\"\\x\",1]", "\"" ++ "a" ** 20 ++ "[1,2]\"", "\"\x01[1]\"", "\"\\ud800[1]\"", "\"\xff[1]\"", "@[1]", "-[1]", "1.[1]", "nulx[1]", "}", "[1}[2]", "[[[[1]]]] 2" }) |text| {
+        errdefer std.debug.print("input: {s}\n", .{text});
+        for (0..3) |how| {
+            var tokenizer: Tokenizer = .init(a, text, .{ .max_string_len = 8, .max_depth = 2 });
+            defer tokenizer.deinit();
+            var reader: std.Io.Reader = .fixed(text);
+            var streaming = try ReaderTokenizer(*std.Io.Reader).init(a, &reader, .{ .max_string_len = 8, .max_depth = 2 });
+            defer streaming.deinit();
+            const err = readOrSkip(&tokenizer, how);
+            try std.testing.expectEqual(err, readOrSkip(&streaming, how));
+            const e = err orelse {
+                // Only the tokens by themselves are fine.
+                try std.testing.expectEqual(0, how);
+                continue;
+            };
+            for (0..3) |_| {
+                try std.testing.expectError(e, tokenizer.peek());
+                try std.testing.expectError(e, tokenizer.next());
+                try std.testing.expectError(e, tokenizer.skipValue());
+                try std.testing.expectError(e, readValue(&tokenizer));
+                try std.testing.expectError(e, streaming.peek());
+                try std.testing.expectError(e, streaming.next());
+                try std.testing.expectError(e, streaming.skipValue());
+                try std.testing.expectError(e, readValueFromReader(&streaming));
+            }
+            tokenizer.reset();
+            try std.testing.expectEqual(err, readOrSkip(&tokenizer, how));
+        }
+    }
+}
+
+/// The first error on the way through the input: token by token, or with one of
+/// the functions for whole values.
+fn readOrSkip(tokenizer: anytype, how: usize) ?ReaderTokenizerError {
+    switch (how) {
+        0 => while (true) {
+            const token = tokenizer.next() catch |e| return e;
+            if (token.type == .eof) return null;
+        },
+        1 => tokenizer.skipValue() catch |e| return e,
+        else => {
+            const value = (if (@TypeOf(tokenizer) == *Tokenizer) readValue(tokenizer) else readValueFromReader(tokenizer)) catch |e| return e;
+            freeValue(tokenizer.allocator, value);
+        },
+    }
+    return null;
 }
