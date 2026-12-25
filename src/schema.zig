@@ -58,6 +58,8 @@ pub const SchemaNode = struct {
     dynamic_anchor: ?[]const u8 = null,
     ref: ?[]const u8 = null,
     dynamic_ref: ?[]const u8 = null,
+    /// What the node was compiled from. Only valid during `compile`
+    source: Value = .null,
     /// The schemas that `ref` and `dynamic_ref` lead to, set by `compile`
     ref_node: ?*const SchemaNode = null,
     dynamic_ref_node: ?*const SchemaNode = null,
@@ -217,9 +219,13 @@ pub fn compile(a: std.mem.Allocator, doc: *const Document, opts: SchemaOptions, 
     // Collect anchors and $id values with base URI context
     try collectIdentifiers(root, alloc, "", root, &limits, err, &anchors, &dynamic_anchors, &id_registry);
 
-    // Fetch external schemas if there is a resolver
+    // Fetch external schemas if there is a resolver. The schema itself answers
+    // for its own URIs. One that an external schema contains is fetched all the
+    // same, so that it cannot take the place of the real one.
     var fetched = string_map.Map(void).init(alloc);
     if (resolver) |r| {
+        var own = id_registry.keyIterator();
+        while (own.next()) |uri| try fetched.put(uri.*, {});
         try resolveExternalRefs(root, alloc, r, &limits, err, &anchors, &dynamic_anchors, &id_registry, &fetched);
         var next: usize = 0;
         while (next < limits.pending.items.len) : (next += 1) {
@@ -265,8 +271,8 @@ fn resolveExternalRef(
     // Extract base URI (without fragment)
     const uri = if (std.mem.indexOf(u8, resolved_ref, "#")) |pos| resolved_ref[0..pos] else resolved_ref;
 
-    // Skip if already fetched or registered
-    if (uri.len == 0 or fetched.contains(uri) or id_registry.contains(uri)) {
+    // Skip if already fetched
+    if (uri.len == 0 or fetched.contains(uri)) {
         return;
     }
 
@@ -284,7 +290,10 @@ fn resolveExternalRef(
     // Parse the fetched JSON
     try limits.spendBytes(schema_json.len, err);
     var parse_err = json.ParseError.init();
-    const ext_doc = json.parse(alloc, schema_json, .{}, &parse_err) catch |e| return propagateOom(e);
+    const ext_doc = json.parse(alloc, schema_json, .{}, &parse_err) catch |e| {
+        try propagateOom(e);
+        return unresolvedRef(err);
+    };
 
     // Compile the external schema. One that does not compile fails the whole
     // compilation.
@@ -292,7 +301,7 @@ fn resolveExternalRef(
 
     // Collect identifiers from the external schema. It answers to the URI it
     // was fetched from, whatever its own $id says.
-    try register(id_registry, uri_base, ext_root, err);
+    try register(id_registry, uri_base, ext_root, limits, err);
     try collectIdentifiers(ext_root, alloc, uri_base, ext_root, limits, err, anchors, dynamic_anchors, id_registry);
 
     // External refs in the fetched schema come later
@@ -384,7 +393,7 @@ fn collectIdentifiers(
         const resolved_id = try resolveIdUri(alloc, base_uri, if (std.mem.endsWith(u8, id, "#")) id[0 .. id.len - 1] else id);
         current_base = resolved_id;
         current_resource = node;
-        try register(id_registry, resolved_id, node, err);
+        try register(id_registry, resolved_id, node, limits, err);
     }
 
     // Store the base URI in the node for $ref resolution
@@ -397,15 +406,15 @@ fn collectIdentifiers(
         // Only the full URI form identifies an anchor: another resource may use
         // the same name. The base URI can be empty.
         const full_anchor = try std.fmt.allocPrint(alloc, "{s}#{s}", .{ current_base, anch });
-        if (dynamic_anchors.get(full_anchor)) |other| if (other != node) return invalidSchema(err);
-        try register(anchors, full_anchor, node, err);
+        if (dynamic_anchors.get(full_anchor)) |other| try expectSame(other, node, limits, err);
+        try register(anchors, full_anchor, node, limits, err);
     }
     if (node.dynamic_anchor) |danch| {
         try limits.spend((current_base.len + danch.len) / 4, err);
         const full_anchor = try std.fmt.allocPrint(alloc, "{s}#{s}", .{ current_base, danch });
-        try register(dynamic_anchors, full_anchor, node, err);
+        try register(dynamic_anchors, full_anchor, node, limits, err);
         // Both kinds of anchor share their names.
-        if (anchors.get(full_anchor)) |other| if (other != node) return invalidSchema(err);
+        if (anchors.get(full_anchor)) |other| try expectSame(other, node, limits, err);
         try current_resource.dynamic_anchors.put(alloc, danch, node);
     }
 
@@ -413,12 +422,29 @@ fn collectIdentifiers(
     try visitChildren(node, collectIdentifiers, .{ alloc, current_base, current_resource, limits, err, anchors, dynamic_anchors, id_registry });
 }
 
-/// Make `uri` lead to `node`. A schema in which it leads to another one is
-/// invalid: neither may take the place of the other.
-fn register(registry: *string_map.Map(*SchemaNode), uri: []const u8, node: *SchemaNode, err: *ParseError) CompileError!void {
+/// Make `uri` lead to `node`, or to an equal schema that has it already. A
+/// schema in which it leads to another one is invalid: neither may take the
+/// place of the other.
+fn register(registry: *string_map.Map(*SchemaNode), uri: []const u8, node: *SchemaNode, limits: *CompileLimits, err: *ParseError) CompileError!void {
     const entry = try registry.getOrPut(uri);
-    if (entry.found_existing and entry.value_ptr.* != node) return invalidSchema(err);
+    if (entry.found_existing) return expectSame(entry.value_ptr.*, node, limits, err);
     entry.value_ptr.* = node;
+}
+
+/// Fail unless `a` and `b`, which have the same URI, are the same schema, as
+/// when two external schemas contain a third one.
+fn expectSame(a: *const SchemaNode, b: *const SchemaNode, limits: *CompileLimits, err: *ParseError) CompileError!void {
+    if (a == b) return;
+    const Budget = struct {
+        limits: *CompileLimits,
+        err: *ParseError,
+
+        pub fn step(self: *@This(), n: u64) error{JsonParse}!void {
+            return self.limits.spend(n *| 4, self.err);
+        }
+    };
+    var budget: Budget = .{ .limits = limits, .err = err };
+    if (!try value_compare.eql(&budget, a.source, b.source)) return invalidSchema(err);
 }
 
 /// Resolve a $id URI against a base URI
@@ -460,7 +486,7 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, limits: *Co
     try limits.spend((@sizeOf(SchemaNode) + 2 * location.len) / 4, err);
 
     const node = try a.create(SchemaNode);
-    node.* = .{ .location = try a.dupe(u8, location) };
+    node.* = .{ .location = try a.dupe(u8, location), .source = v };
 
     switch (v) {
         .bool => |b| {
@@ -2909,13 +2935,13 @@ test "SONNY-8483: an identifier names one schema" {
         ,
         \\{"$id":"http://main/","$ref":"http://other/root","$defs":{"p":{"$id":"p","type":"string"}}}
         ,
-        \\{"$defs":{"a":{"$id":"http://e/a"},"b":{"$id":"http://e/a"}}}
+        \\{"$defs":{"a":{"$id":"http://e/a"},"b":{"$id":"http://e/a","type":"null"}}}
         ,
         \\{"$id":"http://e/a","$defs":{"b":{"$id":"a"}}}
         ,
-        \\{"$defs":{"a":{"$anchor":"n"},"b":{"$anchor":"n"}}}
+        \\{"$defs":{"a":{"$anchor":"n"},"b":{"$anchor":"n","type":"null"}}}
         ,
-        \\{"$defs":{"a":{"$dynamicAnchor":"n"},"b":{"$dynamicAnchor":"n"}}}
+        \\{"$defs":{"a":{"$dynamicAnchor":"n"},"b":{"$dynamicAnchor":"n","type":"null"}}}
         ,
         \\{"$defs":{"a":{"$anchor":"n"},"b":{"$dynamicAnchor":"n"}}}
         ,
@@ -3221,4 +3247,68 @@ test "SONNY-8483: external schemas are fetched in the order of the references" {
     try w.writeAll("}}");
     try std.testing.expectEqual(null, try compileCode(a, schema_json.written(), .{}, resolver));
     try std.testing.expectEqual(120, Serve.next);
+}
+
+test "SONNY-8483: two schemas for one URI must be equal" {
+    const a = std.testing.allocator;
+    const Serve = struct {
+        fn resolve(_: *anyopaque, uri: []const u8, alloc: std.mem.Allocator) anyerror![]const u8 {
+            const common = "{\"$id\":\"http://e/common\",\"$anchor\":\"n\",\"$dynamicAnchor\":\"n\",\"$defs\":{\"x\":{\"$id\":\"x\",\"type\":\"string\"}}}";
+            const schemas = [_][2][]const u8{
+                // Embeds another schema for http://b/
+                .{ "http://a/", "{\"$defs\":{\"x\":{\"$id\":\"http://b/\"}}}" },
+                .{ "http://b/", "{\"type\":\"string\"}" },
+                // and one that nobody serves
+                .{ "http://c/", "{\"$ref\":\"http://d/\",\"$defs\":{\"x\":{\"$id\":\"http://d/\",\"type\":\"string\"}}}" },
+                .{ "http://broken/", "{" },
+                .{ "http://embeds-broken/", "{\"$defs\":{\"x\":{\"$id\":\"http://broken/\"}}}" },
+                // One document at two places
+                .{ "http://x/s", "{\"$id\":\"http://x/s\",\"$anchor\":\"n\",\"type\":\"string\"}" },
+                .{ "http://x/s.json", "{\"type\":\"string\",\"$anchor\":\"n\",\"$id\":\"http://x/s\"}" },
+                .{ "http://x/other.json", "{\"$id\":\"http://x/s\",\"type\":\"null\"}" },
+                // Two that embed the same one
+                .{ "http://e/1", "{\"properties\":{\"p\":{\"$ref\":\"common\"}},\"$defs\":{\"c\":" ++ common ++ "}}" },
+                .{ "http://e/2", "{\"$ref\":\"common#n\",\"$defs\":{\"c\":" ++ common ++ "}}" },
+                .{ "http://e/3", "{\"$defs\":{\"c\":{\"$id\":\"http://e/common\"}}}" },
+            };
+            for (schemas) |schema| if (std.mem.eql(u8, uri, schema[0])) return alloc.dupe(u8, schema[1]);
+            return error.NotFound;
+        }
+    };
+    const resolver: Resolver = .{ .ctx = @ptrCast(@constCast(&{})), .resolve = Serve.resolve };
+    for ([_]struct { [2][]const u8, ?json.ErrorCode }{
+        .{ .{ "http://a/", "http://b/" }, .SchemaInvalid },
+        .{ .{ "http://a/#/$defs/x", "http://b/" }, .SchemaInvalid },
+        .{ .{ "http://c/", "http://d/" }, null },
+        .{ .{ "http://embeds-broken/", "http://broken/" }, .RefUnresolved },
+        .{ .{ "http://x/s", "http://x/s.json" }, null },
+        .{ .{ "http://x/s.json", "http://x/s#n" }, null },
+        .{ .{ "http://x/s", "http://x/other.json" }, .SchemaInvalid },
+        .{ .{ "http://e/1", "http://e/2" }, null },
+        .{ .{ "http://e/1", "http://e/3" }, .SchemaInvalid },
+    }) |case| {
+        const refs, const want = case;
+        // In both orders, in an array and in objects
+        for ([_][2]usize{ .{ 0, 1 }, .{ 1, 0 } }) |order| {
+            inline for ([_][]const u8{
+                "{{\"allOf\":[{{\"$ref\":\"{s}\"}},{{\"$ref\":\"{s}\"}}]}}",
+                "{{\"$defs\":{{\"p\":{{\"$ref\":\"{s}\"}},\"q\":{{\"$ref\":\"{s}\"}}}}}}",
+            }) |format| {
+                const schema_json = try std.fmt.allocPrint(a, format, .{ refs[order[0]], refs[order[1]] });
+                defer a.free(schema_json);
+                errdefer std.debug.print("schema: {s}\n", .{schema_json});
+                try std.testing.expectEqual(want, try compileCode(a, schema_json, .{}, resolver));
+            }
+        }
+    }
+
+    // The schema to compile answers for its own URIs, without a request.
+    const bundle = "{\"$ref\":\"http://b/\",\"$defs\":{\"x\":{\"$id\":\"http://b/\",\"type\":\"null\"}}}";
+    try std.testing.expectEqual(null, try compileCode(a, bundle, .{ .max_external_schemas = 0 }, resolver));
+
+    // Comparing takes work as well.
+    const long = "{\"$id\":\"http://e/a\",\"const\":\"" ++ "x" ** 40_000 ++ "\"}";
+    const twice = "{\"$defs\":{\"a\":" ++ long ++ ",\"b\":" ++ long ++ "}}";
+    try std.testing.expectEqual(null, try compileCode(a, twice, .{}, null));
+    try std.testing.expectEqual(.SchemaLimit, try compileCode(a, twice, .{ .max_schema_work = 2_000 }, null));
 }
