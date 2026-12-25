@@ -74,6 +74,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   have 256 segments. All selectors work after `..` and in lists, slices can
   have negative steps, a backslash escapes quotes in names, and filters compare
   numbers exactly (SONNY-8483).
+- Fractions of a second in timestamps are written in the right place, also
+  before 1970 (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
