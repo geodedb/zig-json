@@ -1226,6 +1226,7 @@ pub const ReaderTokenizerError = error{
     /// String length exceeded options.max_string_len
     StringTooLong,
     OutOfMemory,
+    /// The reader failed. The tokenizer returns this from then on.
     IoError,
     BufferOverflow,
 };
@@ -1265,10 +1266,13 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
         keys: KeySet = .{},
         /// End of stream reached
         eof_reached: bool,
+        /// The reader failed. What it had read by then can be lost, so that
+        /// nothing after that is part of the same input.
+        failed: bool = false,
 
         /// Initialize a new reader tokenizer
         pub fn init(allocator: std.mem.Allocator, reader: ReaderType, opts: ReaderTokenizerOptions) !Self {
-            const buf = try allocator.alloc(u8, opts.buffer_size);
+            const buf = try allocator.alloc(u8, @max(1, opts.buffer_size));
             return .{
                 .read_buffer = buf,
                 .buf_pos = 0,
@@ -1398,17 +1402,26 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
         // ========================================================================
 
         /// Peek at the current byte without consuming it. Null at the end of
-        /// the input, which a failing reader has not reached.
+        /// the input, which a failing reader has not reached. Reads only when
+        /// everything that has arrived is used up, and then no more than one
+        /// piece.
         fn peekByte(self: *Self) error{IoError}!?u8 {
-            if (self.buf_pos >= self.buf_len) {
+            while (self.buf_pos >= self.buf_len) {
+                if (self.failed) return error.IoError;
                 if (self.eof_reached) return null;
-                const n = self.reader.readSliceShort(self.read_buffer) catch return error.IoError;
-                if (n == 0) {
-                    self.eof_reached = true;
-                    return null;
-                }
+                var data = [_][]u8{self.read_buffer};
+                // Zero bytes are not the end.
+                self.buf_len = self.reader.readVec(&data) catch |err| switch (err) {
+                    error.EndOfStream => {
+                        self.eof_reached = true;
+                        return null;
+                    },
+                    error.ReadFailed => {
+                        self.failed = true;
+                        return error.IoError;
+                    },
+                };
                 self.buf_pos = 0;
-                self.buf_len = n;
             }
             return self.read_buffer[self.buf_pos];
         }
@@ -2278,5 +2291,55 @@ test "SONNY-8483: skipValue matches brackets" {
             try std.testing.expectError(error.UnexpectedToken, tokenizer.skipValue());
             try std.testing.expectError(error.UnexpectedToken, from_reader.skipValue());
         }
+    }
+}
+
+/// Hands out one chunk at a time. Null is a failure.
+const ChunkReader = struct {
+    interface: std.Io.Reader = .{ .vtable = &.{ .stream = stream }, .buffer = &.{}, .seek = 0, .end = 0 },
+    chunks: []const ?[]const u8,
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, _: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *ChunkReader = @fieldParentPtr("interface", r);
+        if (self.chunks.len == 0) return error.EndOfStream;
+        const chunk = self.chunks[0] orelse {
+            self.chunks = self.chunks[1..];
+            return error.ReadFailed;
+        };
+        self.chunks = self.chunks[1..];
+        try w.writeAll(chunk);
+        return chunk.len;
+    }
+};
+
+test "SONNY-8483: a failed reader stays failed" {
+    var reader: ChunkReader = .{ .chunks = &.{ "[12", null, "34]" } };
+    var tokenizer = try ReaderTokenizer(*std.Io.Reader).init(std.testing.allocator, &reader.interface, .{ .buffer_size = 3 });
+    defer tokenizer.deinit();
+    try std.testing.expectEqual(TokenType.array_start, (try tokenizer.next()).type);
+    for (0..3) |_| try std.testing.expectError(error.IoError, tokenizer.next());
+    try std.testing.expectError(error.IoError, tokenizer.peek());
+}
+
+test "SONNY-8483: the reader tokenizer uses what has arrived" {
+    const a = std.testing.allocator;
+    // Reading further than the end of a value would fail here, or block.
+    var reader: ChunkReader = .{ .chunks = &.{ "[1", "", "2]", "\"a\"", null } };
+    for ([_]usize{ 0, 1, 4096 }) |buffer_size| {
+        reader.chunks = &.{ "[1", "", "2]", "\"a\"", null };
+        reader.interface.seek = 0;
+        reader.interface.end = 0;
+        // The smallest buffers need a reader with one of its own.
+        var buffer: [16]u8 = undefined;
+        reader.interface.buffer = &buffer;
+        var tokenizer = try ReaderTokenizer(*std.Io.Reader).init(a, &reader.interface, .{ .buffer_size = buffer_size });
+        defer tokenizer.deinit();
+        const array = try readValueFromReader(&tokenizer);
+        defer freeValue(a, array);
+        try std.testing.expectEqualStrings("12", array.arr[0].num.lexeme);
+        const string = try readValueFromReader(&tokenizer);
+        defer freeValue(a, string);
+        try std.testing.expectEqualStrings("a", string.str);
+        try std.testing.expectError(error.IoError, tokenizer.next());
     }
 }
