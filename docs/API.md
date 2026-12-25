@@ -867,9 +867,18 @@ while (iter.next()) |value| {
 
 ## JSON-LD
 
+`LdOptions.max_operations` limits the work for one call, including the contexts
+it loads. More fails with `ProcessingLimitExceeded`. An optimized build used up
+the default of 5,000,000 in about 3 seconds on a busy machine, and expanded a
+document of a million values with 1,100,000 in about half a second.
+
 ### `ldExpand`
 
-Expand JSON-LD document:
+Expand JSON-LD document. Names become IRIs, but a single value stays outside of
+an array, and a value without a type or a language outside of a value object. A
+member whose name is neither a term nor an IRI is kept as it is. What is not
+supported, such as `@nest`, reverse terms, and containers other than `@list` and
+`@set`, fails with `ExpansionUnsupported`:
 
 ```zig
 pub fn ldExpand(
