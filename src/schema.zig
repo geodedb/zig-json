@@ -500,7 +500,10 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, limits: *Co
                 } else if (std.mem.eql(u8, m.k, "exclusiveMaximum")) {
                     if (m.v == .num) node.exclusive_maximum = try parseNumberKeyword(m.v.num, err);
                 } else if (std.mem.eql(u8, m.k, "multipleOf")) {
-                    if (m.v == .num) node.multiple_of = try parseNumberKeyword(m.v.num, err);
+                    if (m.v == .num) {
+                        node.multiple_of = try parseNumberKeyword(m.v.num, err);
+                        if (!number_mod.isDivisor(m.v.num)) return schemaLimit(err);
+                    }
                 } else if (std.mem.eql(u8, m.k, "minLength")) {
                     if (m.v == .num) node.min_length = try parseIntKeyword(m.v.num, err);
                 } else if (std.mem.eql(u8, m.k, "maxLength")) {
@@ -704,7 +707,7 @@ fn parseNumberKeyword(n: Number, err: *ParseError) error{JsonParse}!Number {
 ///
 /// The value is a normalized `Number` (sign * digits * 10^exp10), so the
 /// magnitude implied by `exp10` MUST be honored: `1e2` is 100, not 1. A value
-/// that is negative, fractional, or larger than a u64 can hold is not a valid
+/// that is negative or fractional is not a valid
 /// non-negative integer for these keywords; rather than silently coercing it to
 /// a wrong bound (the old behavior returned 0, turning the constraint into a
 /// no-op or an incorrect limit), we return `null` so the caller leaves the
@@ -715,16 +718,17 @@ fn parseIntKeyword(n: Number, err: *ParseError) error{JsonParse}!?u64 {
     // Negative values and fractional ones (e.g. 1.5) are not valid bounds.
     if (parts.sign < 0 or parts.exp < 0) return null;
 
-    // Build the integer magnitude with overflow checks.
+    // Build the integer magnitude. No string or array is as long as
+    // the largest u64, so that it stands for everything above it.
     var value: u64 = 0;
     for ([_][]const u8{ parts.int, parts.frac }) |digits| for (digits) |c| {
-        value = std.math.mul(u64, value, 10) catch return null;
-        value = std.math.add(u64, value, c -% '0') catch return null;
+        value = std.math.mul(u64, value, 10) catch return std.math.maxInt(u64);
+        value = std.math.add(u64, value, c -% '0') catch return std.math.maxInt(u64);
     };
     if (value == 0) return 0;
     var exp = parts.exp;
     while (exp > 0) : (exp -= 1) {
-        value = std.math.mul(u64, value, 10) catch return null;
+        value = std.math.mul(u64, value, 10) catch return std.math.maxInt(u64);
     }
 
     return value;
@@ -3060,4 +3064,16 @@ test "SONNY-8483: an exceeded depth limit is an error, not a verdict" {
     ;
     try std.testing.expectError(error.DepthLimit, verdict(schema_json, list, .{}));
     try std.testing.expect(try verdict(schema_json, list, .{ .max_ref_depth = 100 }));
+}
+
+test "SONNY-8483: bounds above the largest integer apply" {
+    try std.testing.expect(!try verdict("{\"minLength\":1e30}", .{ .str = "x" }, .{}));
+    try std.testing.expect(!try verdict("{\"minItems\":99999999999999999999}", .{ .arr = &.{} }, .{}));
+    try std.testing.expect(try verdict("{\"maxLength\":1e30}", .{ .str = "x" }, .{}));
+}
+
+test "SONNY-8483: a divisor above 64 bits is a limit" {
+    const a = std.testing.allocator;
+    try std.testing.expectEqual(.SchemaLimit, try compileCode(a, "{\"multipleOf\":123456789012345678901234567890}", .{}, null));
+    try std.testing.expectEqual(null, try compileCode(a, "{\"multipleOf\":1e30}", .{}, null));
 }

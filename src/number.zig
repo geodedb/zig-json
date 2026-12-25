@@ -236,7 +236,13 @@ fn rank(parts: Parts) i32 {
     };
 }
 
-/// Check if n is a multiple of div (n mod div == 0)
+/// Whether `isMultipleOf` can divide by `n`: its digits must fit in a u64.
+pub fn isDivisor(n: Number) bool {
+    return stringToU64(split(n)) != null;
+}
+
+/// Check if n is a multiple of div (n mod div == 0). False for a `div` that is
+/// not a divisor (see `isDivisor`).
 pub fn isMultipleOf(n: Number, div: Number) bool {
     const pn = split(n);
     const pd = split(div);

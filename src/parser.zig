@@ -41,7 +41,7 @@ const Parser = struct {
     opts: ParseOptions,
     arena: std.heap.ArenaAllocator,
     node_count: u32,
-    depth: u16,
+    depth: u32,
     keys: KeySet,
     err: *ParseError,
 
@@ -69,7 +69,7 @@ const Parser = struct {
             .code = code,
             .line = self.line,
             .col = self.col,
-            .offset = @intCast(self.pos),
+            .offset = std.math.lossyCast(u32, self.pos),
         };
     }
 
@@ -81,10 +81,10 @@ const Parser = struct {
     fn advance(self: *Parser) void {
         if (self.pos < self.input.len) {
             if (self.input[self.pos] == '\n') {
-                self.line += 1;
+                self.line +|= 1;
                 self.col = 1;
             } else {
-                self.col += 1;
+                self.col +|= 1;
             }
             self.pos += 1;
         }
@@ -103,10 +103,10 @@ const Parser = struct {
         var i = start;
         while (i < end) : (i += 1) {
             if (self.input[i] == '\n') {
-                self.line += 1;
+                self.line +|= 1;
                 self.col = 1;
             } else {
-                self.col += 1;
+                self.col +|= 1;
             }
         }
         self.pos = end;
@@ -140,16 +140,16 @@ const Parser = struct {
                         }
                     } else if (next == '*') {
                         // Multi-line comment
+                        const start = self.pos;
                         self.advance(); // skip /
                         self.advance(); // skip *
-                        while (self.pos + 1 < self.input.len) {
-                            if (self.input[self.pos] == '*' and self.input[self.pos + 1] == '/') {
-                                self.advance(); // skip *
-                                self.advance(); // skip /
-                                break;
-                            }
-                            self.advance();
-                        }
+                        const end = std.mem.indexOfPos(u8, self.input, self.pos, "*/") orelse {
+                            // Not whitespace: leave it to the caller, which
+                            // does not expect a slash.
+                            self.pos = start;
+                            return;
+                        };
+                        while (self.pos < end + 2) self.advance();
                     } else {
                         break;
                     }
@@ -231,7 +231,7 @@ const Parser = struct {
             std.mem.eql(u8, self.input[self.pos..][0..8], "Infinity"))
         {
             self.pos += 8;
-            self.col += 8;
+            self.col +|= 8;
             // Return as a number with Infinity lexeme
             const lexeme = try self.alloc().dupe(u8, "Infinity");
             return .{ .num = .{ .lexeme = lexeme, .sign = 1, .digits = "Infinity", .exp10 = 0 } };
@@ -240,7 +240,7 @@ const Parser = struct {
             std.mem.eql(u8, self.input[self.pos..][0..3], "NaN"))
         {
             self.pos += 3;
-            self.col += 3;
+            self.col +|= 3;
             const lexeme = try self.alloc().dupe(u8, "NaN");
             return .{ .num = .{ .lexeme = lexeme, .sign = 1, .digits = "NaN", .exp10 = 0 } };
         }
@@ -363,7 +363,7 @@ const Parser = struct {
             return error.JsonParse;
         };
         self.pos += 2;
-        self.col += 2;
+        self.col +|= 2;
 
         return self.encodeEscapedScalar(byte, buf);
     }
@@ -373,7 +373,7 @@ const Parser = struct {
             std.mem.eql(u8, self.input[self.pos..][0..4], "null"))
         {
             self.pos += 4;
-            self.col += 4;
+            self.col +|= 4;
             return .null;
         }
         self.setError(.UnexpectedToken);
@@ -385,14 +385,14 @@ const Parser = struct {
             std.mem.eql(u8, self.input[self.pos..][0..4], "true"))
         {
             self.pos += 4;
-            self.col += 4;
+            self.col +|= 4;
             return .{ .bool = true };
         }
         if (self.pos + 5 <= self.input.len and
             std.mem.eql(u8, self.input[self.pos..][0..5], "false"))
         {
             self.pos += 5;
-            self.col += 5;
+            self.col +|= 5;
             return .{ .bool = false };
         }
         self.setError(.UnexpectedToken);
@@ -425,7 +425,7 @@ const Parser = struct {
             // through to full UTF-8 validation (mirrors the tokenizer's c>=0x80
             // gate). Same accept/reject set, same col, same error positions.
             if (c < 0x80) {
-                self.col += 1;
+                self.col +|= 1;
                 self.pos += 1;
                 continue;
             }
@@ -444,7 +444,7 @@ const Parser = struct {
             }
             // No newlines possible inside a JSON string span (control chars are
             // rejected above, and \n < 0x20), so col advances by the codepoint.
-            self.col += 1;
+            self.col +|= 1;
             self.pos += seq_len;
         }
     }
@@ -569,7 +569,7 @@ const Parser = struct {
             return error.JsonParse;
         };
         self.pos += 4;
-        self.col += 4;
+        self.col +|= 4;
 
         var codepoint: u21 = cp1;
 
@@ -584,7 +584,7 @@ const Parser = struct {
                 return error.JsonParse;
             }
             self.pos += 2;
-            self.col += 2;
+            self.col +|= 2;
 
             const hex2 = self.input[self.pos..][0..4];
             const cp2 = unicode.parseHex4(hex2) orelse {
@@ -598,7 +598,7 @@ const Parser = struct {
             }
 
             self.pos += 4;
-            self.col += 4;
+            self.col +|= 4;
 
             codepoint = 0x10000 + (@as(u21, cp1 - 0xD800) << 10) + @as(u21, cp2 - 0xDC00);
         } else if (cp1 >= 0xDC00 and cp1 <= 0xDFFF) {
@@ -642,7 +642,7 @@ const Parser = struct {
             std.mem.eql(u8, self.input[self.pos..][0..8], "Infinity"))
         {
             self.pos += 8;
-            self.col += 8;
+            self.col +|= 8;
             // Canonical signed-infinity Number: sign reflects the leading sign,
             // digits is the "Infinity" sentinel mantissa (mirrors cbor.zig
             // floatToNormalizedValue and the unsigned `Infinity` literal).
@@ -1740,4 +1740,40 @@ test "SONNY-8483: a string ends at the first quote that is not escaped" {
         try std.testing.expectError(error.JsonParse, parse(a, input, .{ .json5 = true }, &err));
         try std.testing.expectEqual(.UnexpectedEof, err.code);
     }
+}
+
+test "SONNY-8483: a comment that does not end is an error" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "1 /*", "1 /* x", "1 /* x *", "/*/ 1" }) |input| {
+        errdefer std.debug.print("input: {s}\n", .{input});
+        var err = json.ParseError.init();
+        if (parse(a, input, .{ .json5 = true }, &err)) |doc_const| {
+            var doc = doc_const;
+            doc.deinit();
+            return error.TestUnexpectedResult;
+        } else |e| try std.testing.expectEqual(error.JsonParse, e);
+    }
+    var err = json.ParseError.init();
+    var doc = try parse(a, "/**/ 1 /* x **/ // y", .{ .json5 = true }, &err);
+    defer doc.deinit();
+}
+
+test "SONNY-8483: the largest depth limit can be reached" {
+    const a = std.testing.allocator;
+    var err = json.ParseError.init();
+    var parser = Parser.init(a, "[1]", .{ .max_depth = std.math.maxInt(u16) }, &err);
+    defer parser.arena.deinit();
+    parser.depth = std.math.maxInt(u16);
+    try std.testing.expectError(error.JsonLimit, parser.parseValue());
+    try std.testing.expectEqual(.DepthLimit, err.code);
+}
+
+test "SONNY-8483: the position of an error saturates" {
+    const a = std.testing.allocator;
+    var err = json.ParseError.init();
+    var parser = Parser.init(a, "", .{}, &err);
+    defer parser.arena.deinit();
+    parser.pos = std.math.maxInt(u32) + 1;
+    parser.setError(.UnexpectedToken);
+    try std.testing.expectEqual(std.math.maxInt(u32), err.offset);
 }
