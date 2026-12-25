@@ -201,22 +201,22 @@ pub fn compile(a: std.mem.Allocator, doc: *const Document, opts: SchemaOptions, 
     try id_registry.put("", root);
 
     // Collect anchors and $id values with base URI context
-    try collectIdentifiers(alloc, root, "", &limits, err, &anchors, &dynamic_anchors, &id_registry);
+    try collectIdentifiers(root, alloc, "", &limits, err, &anchors, &dynamic_anchors, &id_registry);
 
     // Fetch external schemas if there is a resolver
     var fetched = std.StringHashMap(void).init(alloc);
     if (resolver) |r| {
-        try resolveExternalRefs(alloc, root, r, &limits, err, &anchors, &dynamic_anchors, &id_registry, &fetched);
+        try resolveExternalRefs(root, alloc, r, &limits, err, &anchors, &dynamic_anchors, &id_registry, &fetched);
         var next: usize = 0;
         while (next < limits.pending.items.len) : (next += 1) {
-            try resolveExternalRefs(alloc, limits.pending.items[next], r, &limits, err, &anchors, &dynamic_anchors, &id_registry, &fetched);
+            try resolveExternalRefs(limits.pending.items[next], alloc, r, &limits, err, &anchors, &dynamic_anchors, &id_registry, &fetched);
         }
     }
 
     // Every identifier is known now, so a reference that does not resolve never will.
-    try resolveExternalRefs(alloc, root, null, &limits, err, &anchors, &dynamic_anchors, &id_registry, &fetched);
+    try resolveExternalRefs(root, alloc, null, &limits, err, &anchors, &dynamic_anchors, &id_registry, &fetched);
     for (limits.pending.items) |ext_root| {
-        try resolveExternalRefs(alloc, ext_root, null, &limits, err, &anchors, &dynamic_anchors, &id_registry, &fetched);
+        try resolveExternalRefs(ext_root, alloc, null, &limits, err, &anchors, &dynamic_anchors, &id_registry, &fetched);
     }
 
     return .{
@@ -279,7 +279,7 @@ fn resolveExternalRef(
     // Collect identifiers from the external schema. It answers to the URI it
     // was fetched from, whatever its own $id says.
     try id_registry.put(uri_base, ext_root);
-    try collectIdentifiers(alloc, ext_root, uri_base, limits, err, anchors, dynamic_anchors, id_registry);
+    try collectIdentifiers(ext_root, alloc, uri_base, limits, err, anchors, dynamic_anchors, id_registry);
 
     // External refs in the fetched schema come later
     try limits.pending.append(alloc, ext_root);
@@ -288,8 +288,8 @@ fn resolveExternalRef(
 /// Resolve external $refs by fetching and compiling external schemas. Without a
 /// resolver, check that every reference leads to a schema.
 fn resolveExternalRefs(
-    alloc: std.mem.Allocator,
     node: *SchemaNode,
+    alloc: std.mem.Allocator,
     resolver: ?Resolver,
     limits: *CompileLimits,
     err: *ParseError,
@@ -319,53 +319,38 @@ fn resolveExternalRefs(
         if (try resolveRef(alloc, &known, ref, node.base_uri) == null) return unresolvedRef(err);
     }
 
-    // Recurse into child schemas
-    for ([_]?std.StringHashMap(*SchemaNode){ node.defs, node.definitions }) |maybe_defs| {
-        const defs = maybe_defs orelse continue;
-        var it = defs.iterator();
-        while (it.next()) |entry| {
-            try resolveExternalRefs(alloc, entry.value_ptr.*, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
+    try visitChildren(node, resolveExternalRefs, .{ alloc, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched });
+}
+
+/// Call `visit` with every subschema of `node`, followed by `args`. The type of
+/// a field tells whether it holds subschemas, so that no keyword is left out.
+fn visitChildren(node: *const SchemaNode, comptime visit: anytype, args: anytype) CompileError!void {
+    inline for (@typeInfo(SchemaNode).@"struct".fields) |field| {
+        const value = @field(node, field.name);
+        switch (field.type) {
+            ?*SchemaNode => if (value) |child| try @call(.auto, visit, .{child} ++ args),
+            ?[]*SchemaNode => for (value orelse &.{}) |child| try @call(.auto, visit, .{child} ++ args),
+            ?[]PatternProperty => for (value orelse &.{}) |pp| try @call(.auto, visit, .{pp.schema} ++ args),
+            ?std.StringHashMap(*SchemaNode) => if (value) |children| {
+                var it = children.valueIterator();
+                while (it.next()) |child| try @call(.auto, visit, .{child.*} ++ args);
+            },
+            else => {},
         }
     }
-    if (node.properties) |props| {
-        var it = props.iterator();
-        while (it.next()) |entry| {
-            try resolveExternalRefs(alloc, entry.value_ptr.*, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
-        }
-    }
-    if (node.items) |items| try resolveExternalRefs(alloc, items, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
-    if (node.prefix_items) |items| for (items) |item| try resolveExternalRefs(alloc, item, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
-    if (node.additional_properties) |ap| try resolveExternalRefs(alloc, ap, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
-    if (node.contains) |c| try resolveExternalRefs(alloc, c, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
-    if (node.all_of) |arr| for (arr) |s| try resolveExternalRefs(alloc, s, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
-    if (node.any_of) |arr| for (arr) |s| try resolveExternalRefs(alloc, s, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
-    if (node.one_of) |arr| for (arr) |s| try resolveExternalRefs(alloc, s, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
-    if (node.not) |n| try resolveExternalRefs(alloc, n, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
-    if (node.if_schema) |i| try resolveExternalRefs(alloc, i, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
-    if (node.then_schema) |t| try resolveExternalRefs(alloc, t, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
-    if (node.else_schema) |e| try resolveExternalRefs(alloc, e, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
-    if (node.property_names) |pn| try resolveExternalRefs(alloc, pn, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
-    if (node.dependent_schemas) |ds| {
-        var it = ds.iterator();
-        while (it.next()) |entry| {
-            try resolveExternalRefs(alloc, entry.value_ptr.*, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
-        }
-    }
-    if (node.unevaluated_items) |ui| try resolveExternalRefs(alloc, ui, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
-    if (node.unevaluated_properties) |up| try resolveExternalRefs(alloc, up, resolver, limits, err, anchors, dynamic_anchors, id_registry, fetched);
 }
 
 /// Collect $id, $anchor, and $dynamicAnchor values with proper base URI resolution
 fn collectIdentifiers(
-    alloc: std.mem.Allocator,
     node: *SchemaNode,
+    alloc: std.mem.Allocator,
     base_uri: []const u8,
     limits: *CompileLimits,
     err: *ParseError,
     anchors: *std.StringHashMap(*SchemaNode),
     dynamic_anchors: *std.StringHashMap(*SchemaNode),
     id_registry: *std.StringHashMap(*SchemaNode),
-) !void {
+) CompileError!void {
     // Determine the new base URI for this node
     var current_base = base_uri;
     if (node.id) |id| {
@@ -400,39 +385,7 @@ fn collectIdentifiers(
     }
 
     // Recurse into child schemas with updated base URI
-    for ([_]?std.StringHashMap(*SchemaNode){ node.defs, node.definitions }) |maybe_defs| {
-        const defs = maybe_defs orelse continue;
-        var it = defs.iterator();
-        while (it.next()) |entry| {
-            try collectIdentifiers(alloc, entry.value_ptr.*, current_base, limits, err, anchors, dynamic_anchors, id_registry);
-        }
-    }
-    if (node.properties) |props| {
-        var it = props.iterator();
-        while (it.next()) |entry| {
-            try collectIdentifiers(alloc, entry.value_ptr.*, current_base, limits, err, anchors, dynamic_anchors, id_registry);
-        }
-    }
-    if (node.items) |items| try collectIdentifiers(alloc, items, current_base, limits, err, anchors, dynamic_anchors, id_registry);
-    if (node.prefix_items) |items| for (items) |item| try collectIdentifiers(alloc, item, current_base, limits, err, anchors, dynamic_anchors, id_registry);
-    if (node.additional_properties) |ap| try collectIdentifiers(alloc, ap, current_base, limits, err, anchors, dynamic_anchors, id_registry);
-    if (node.contains) |c| try collectIdentifiers(alloc, c, current_base, limits, err, anchors, dynamic_anchors, id_registry);
-    if (node.all_of) |arr| for (arr) |s| try collectIdentifiers(alloc, s, current_base, limits, err, anchors, dynamic_anchors, id_registry);
-    if (node.any_of) |arr| for (arr) |s| try collectIdentifiers(alloc, s, current_base, limits, err, anchors, dynamic_anchors, id_registry);
-    if (node.one_of) |arr| for (arr) |s| try collectIdentifiers(alloc, s, current_base, limits, err, anchors, dynamic_anchors, id_registry);
-    if (node.not) |n| try collectIdentifiers(alloc, n, current_base, limits, err, anchors, dynamic_anchors, id_registry);
-    if (node.if_schema) |i| try collectIdentifiers(alloc, i, current_base, limits, err, anchors, dynamic_anchors, id_registry);
-    if (node.then_schema) |t| try collectIdentifiers(alloc, t, current_base, limits, err, anchors, dynamic_anchors, id_registry);
-    if (node.else_schema) |e| try collectIdentifiers(alloc, e, current_base, limits, err, anchors, dynamic_anchors, id_registry);
-    if (node.property_names) |pn| try collectIdentifiers(alloc, pn, current_base, limits, err, anchors, dynamic_anchors, id_registry);
-    if (node.dependent_schemas) |ds| {
-        var it = ds.iterator();
-        while (it.next()) |entry| {
-            try collectIdentifiers(alloc, entry.value_ptr.*, current_base, limits, err, anchors, dynamic_anchors, id_registry);
-        }
-    }
-    if (node.unevaluated_items) |ui| try collectIdentifiers(alloc, ui, current_base, limits, err, anchors, dynamic_anchors, id_registry);
-    if (node.unevaluated_properties) |up| try collectIdentifiers(alloc, up, current_base, limits, err, anchors, dynamic_anchors, id_registry);
+    try visitChildren(node, collectIdentifiers, .{ alloc, current_base, limits, err, anchors, dynamic_anchors, id_registry });
 }
 
 /// Resolve a $id URI against a base URI
@@ -3017,4 +2970,47 @@ test "SONNY-8483: validation stops at a reference that leads to no schema" {
     defer report.deinit(a);
     try std.testing.expect(!report.ok);
     try std.testing.expect(std.mem.startsWith(u8, report.errors[0].message, "RefUnresolved"));
+}
+
+test "SONNY-8483: identifiers and references work under every keyword" {
+    const a = std.testing.allocator;
+    // `@` stands for a schema.
+    const keywords = [_][]const u8{
+        "\"$defs\":{\"k\":@}",             "\"definitions\":{\"k\":@}",      "\"properties\":{\"k\":@}",
+        "\"patternProperties\":{\"k\":@}", "\"dependentSchemas\":{\"k\":@}", "\"prefixItems\":[true,@]",
+        "\"allOf\":[true,@]",              "\"anyOf\":[true,@]",             "\"oneOf\":[true,@]",
+        "\"items\":@",                     "\"additionalProperties\":@",     "\"contains\":@",
+        "\"not\":@",                       "\"if\":@",                       "\"then\":@",
+        "\"else\":@",                      "\"propertyNames\":@",            "\"unevaluatedItems\":@",
+        "\"unevaluatedProperties\":@",
+    };
+    const cases = [_]struct { schema: []const u8, ref: []const u8, code: ?json.ErrorCode }{
+        .{ .schema = "{\"$id\":\"http://e/id\"}", .ref = "http://e/id", .code = null },
+        .{ .schema = "{\"$anchor\":\"n\"}", .ref = "#n", .code = null },
+        .{ .schema = "{\"$dynamicAnchor\":\"n\"}", .ref = "#n", .code = null },
+        .{ .schema = "{\"$id\":\"http://e/d/\",\"$ref\":\"t\",\"$defs\":{\"t\":{\"$id\":\"http://e/d/t\"}}}", .ref = "#", .code = null },
+        .{ .schema = "{\"$ref\":\"#/$defs/missing\"}", .ref = "#", .code = .RefUnresolved },
+        .{ .schema = "{\"$dynamicRef\":\"#missing\"}", .ref = "#", .code = .RefUnresolved },
+        .{ .schema = "{\"$ref\":\"https://a.example/plain.json\"}", .ref = "#", .code = null },
+        .{ .schema = "{\"$ref\":\"https://a.example/broken.json\"}", .ref = "#", .code = .RefUnresolved },
+    };
+    for (keywords) |keyword| for (cases) |case| {
+        const member = try std.mem.replaceOwned(u8, a, keyword, "@", case.schema);
+        defer a.free(member);
+        const schema_json = try std.fmt.allocPrint(a, "{{\"$ref\":\"{s}\",{s}}}", .{ case.ref, member });
+        defer a.free(schema_json);
+        errdefer std.debug.print("schema: {s}\n", .{schema_json});
+        try std.testing.expectEqual(case.code, try compileCode(a, schema_json, .{}, ref_test_resolver));
+    };
+}
+
+test "SONNY-8483: a reference under patternProperties stays in its resource" {
+    const schema_json =
+        \\{"$ref":"http://e/","$defs":{"s":true,"e":{"$id":"http://e/",
+        \\"$defs":{"s":{"type":"string"}},"patternProperties":{"^x":{"$ref":"#/$defs/s"}}}}}
+    ;
+    var number = [_]Member{.{ .k = "x", .v = .{ .bool = true } }};
+    try std.testing.expect(!try verdict(schema_json, .{ .obj = &number }, .{}));
+    number[0].v = .{ .str = "" };
+    try std.testing.expect(try verdict(schema_json, .{ .obj = &number }, .{}));
 }

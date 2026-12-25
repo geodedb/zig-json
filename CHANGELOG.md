@@ -43,6 +43,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it with the parser of `json.parse`, so that both accept the same documents.
   `AsyncParseOptions` has the new fields `max_bytes` and `max_nodes`, with the
   defaults of `ParseOptions` (SONNY-8483).
+- Identifiers and references under `patternProperties` are resolved like those
+  under other keywords (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
