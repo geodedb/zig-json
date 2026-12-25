@@ -51,6 +51,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (SONNY-8483).
 - `cborEncode` writes every integer that CBOR can represent as an integer
   (SONNY-8483).
+- Numbers from `cborDecode` are normalized like parsed ones, for floats of any
+  size. NaN and the infinities fail with `InvalidFloat`, or become null with the
+  new option `non_finite_as_null` (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
