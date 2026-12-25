@@ -109,6 +109,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   numbers that are too large for the float type (SONNY-8483).
 - Parallel functions that are called from a predicate of a parallel function work
   sequentially (SONNY-8483).
+- JSON Pointers can address members with the name `""`, and array indexes with a
+  sign or a leading zero are not found (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
