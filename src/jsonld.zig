@@ -2281,7 +2281,10 @@ const QuadWriter = struct {
 
     fn addLiteral(self: QuadWriter, place: Place, v: json.Value, datatype: ?[]const u8, language: ?[]const u8) WriteError!void {
         if (datatype) |iri| if (!hasScheme(iri)) return if (Keywords.isKeyword(iri)) Error.NQuadsUnsupported else Error.InvalidIri;
-        if (language) |tag| if (!isLanguageTag(tag)) return Error.NQuadsUnsupported;
+        if (language) |tag| {
+            try self.p.spend(0, tag.len);
+            if (!isLanguageTag(tag)) return Error.NQuadsUnsupported;
+        }
         try self.add(place, .{
             .literal = switch (v) {
                 .str => |s| .{ .value = s, .datatype = datatype, .language = language },
@@ -2356,6 +2359,7 @@ const QuadWriter = struct {
                 try p.escapeNQuadsString(self.output, literal.value);
                 try self.output.append(p.allocator, '"');
                 if (literal.language) |tag| {
+                    try p.spend(0, tag.len);
                     try self.output.append(p.allocator, '@');
                     try self.output.appendSlice(p.allocator, tag);
                 } else if (literal.datatype) |iri| {
@@ -4331,4 +4335,32 @@ test "SONNY-8483: the default budget is enough for 100,000 values and 4,000 term
     }
     var members = [_]json.Member{ .{ .k = "@context", .v = terms }, .{ .k = "@graph", .v = .{ .arr = nodes } } };
     try runEveryOperation(std.heap.smp_allocator, .{ .obj = &members }, terms);
+}
+
+test "SONNY-8483: N-Quads output accounts for language tags" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tag = try arena.allocator().alloc(u8, 70_000);
+    @memset(tag, 'a');
+    const strings = try arena.allocator().alloc(json.Value, 10_000);
+    @memset(strings, .{ .str = "" });
+    // From the context, and from each value
+    var context = [_]json.Member{.{ .k = "@language", .v = .{ .str = tag } }};
+    var members = [_]json.Member{ .{ .k = "@context", .v = .{ .obj = &context } }, .{ .k = "http://a/p", .v = .{ .arr = strings } } };
+    if (toNQuads(a, .{ .obj = &members }, .{ .max_operations = 100_000 })) |text| {
+        a.free(text);
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(Error.ProcessingLimitExceeded, err);
+    var literal = [_]json.Member{ .{ .k = "@value", .v = .{ .str = "" } }, .{ .k = "@language", .v = .{ .str = tag } } };
+    @memset(strings, .{ .obj = &literal });
+    if (toNQuads(a, .{ .obj = members[1..] }, .{ .max_operations = 100_000 })) |text| {
+        a.free(text);
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(Error.ProcessingLimitExceeded, err);
+
+    // An ordinary tag costs next to nothing.
+    context[0].v = .{ .str = "en" };
+    @memset(strings, .{ .str = "" });
+    a.free(try toNQuads(a, .{ .obj = &members }, .{ .max_operations = 100_000 }));
 }

@@ -38,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   document it cannot convert fails with `NQuadsUnsupported`, a context whose
   terms depend on themselves with `CyclicIriMapping` (SONNY-8483).
 - Decoding strings with escapes needs less memory (SONNY-8483).
+- The budget of `ldToNQuads` covers language tags (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
