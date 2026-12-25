@@ -122,6 +122,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `generateSchema` describes tagged unions as objects with the variant as their
   member, which is what `encode` writes, and supports integers of any size
   (SONNY-8483).
+- The unit tests build with `-Dthread-pool=false`; `json.parallel` is empty in
+  that build (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
