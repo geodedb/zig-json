@@ -812,7 +812,10 @@ pub const Decoder = struct {
                 freeValue(self.allocator, key);
                 return error.InvalidMajorType;
             }
+            errdefer self.allocator.free(key.str);
+
             const value = try self.decodeValue();
+            errdefer freeValue(self.allocator, value);
             try members.append(self.allocator, .{ .k = key.str, .v = value });
         }
 
@@ -2245,4 +2248,14 @@ fn streamUnderTest(allocator: std.mem.Allocator) !void {
 
 test "decoders free everything when memory runs out" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, streamUnderTest, .{});
+}
+
+test "a key without a value is freed" {
+    for ([_][]const u8{ "\xbf\x61a", "\xbf\x61a\xff", "\xbf\x7f\x61a\x61b\xff\xff", "\xa1\x61a\xff", "\xbf\x61a\x61b\x61c" }) |data| {
+        errdefer std.debug.print("{x}\n", .{data});
+        if (decode(std.testing.allocator, data, .{})) |value| {
+            free(std.testing.allocator, value);
+            return error.TestUnexpectedResult;
+        } else |_| {}
+    }
 }

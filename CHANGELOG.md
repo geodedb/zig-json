@@ -79,6 +79,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The CBOR `StreamingDecoder` buffers an item until it is complete and decodes
   it like `Decoder`. The new option `max_item_len` limits the buffered item; a
   longer one fails with `ItemTooLong` (SONNY-8483).
+- Decoding a CBOR map that ends after a key frees the key (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
