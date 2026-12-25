@@ -16,12 +16,9 @@ pub fn evaluate(root: Value, ptr: []const u8) ?Value {
     if (ptr[0] != '/') return null;
 
     var current = root;
-    var rest = ptr[1..];
-
-    while (rest.len > 0) {
-        const end = std.mem.indexOf(u8, rest, "/") orelse rest.len;
-        const raw = rest[0..end];
-
+    // An empty token is the name "", also at the end.
+    var tokens = std.mem.splitScalar(u8, ptr[1..], '/');
+    while (tokens.next()) |raw| {
         switch (current) {
             .obj => |obj| {
                 var found = false;
@@ -41,17 +38,11 @@ pub fn evaluate(root: Value, ptr: []const u8) ?Value {
                 // Array indices are bare digits in RFC 6901, so they never
                 // contain escapes -- parse the raw token directly.
                 if (std.mem.eql(u8, raw, "-")) return null; // "-" means append, not valid for read
-                const idx = std.fmt.parseInt(usize, raw, 10) catch return null;
+                const idx = parseIndex(raw) orelse return null;
                 if (idx >= arr.len) return null;
                 current = arr[idx];
             },
             else => return null,
-        }
-
-        if (end < rest.len) {
-            rest = rest[end + 1 ..];
-        } else {
-            break;
         }
     }
 
@@ -292,4 +283,28 @@ test "append index" {
     const result = try appendIndex("/arr", 42, std.testing.allocator);
     defer std.testing.allocator.free(result);
     try std.testing.expectEqualStrings("/arr/42", result);
+}
+
+test "evaluate pointer - empty tokens and array indexes" {
+    var err = json.ParseError.init();
+    var doc = try json.parse(std.testing.allocator,
+        \\{"":5,"b":0,"a":{"":6,"c":{"":{"":7}}},"d":[8,9]}
+    , .{}, &err);
+    defer doc.deinit();
+    const cases = [_]struct { []const u8, ?[]const u8 }{
+        .{ "/", "5" },      .{ "/a/", "6" },    .{ "/a/c//", "7" },                   .{ "/b", "0" },
+        .{ "/d/1", "9" },   .{ "/d/01", null }, .{ "/d/+1", null },                   .{ "/d/-", null },
+        .{ "/d/", null },   .{ "/d/2", null },  .{ "/b/", null },                     .{ "//", null },
+        .{ "/d/1_", null }, .{ "a", null },     .{ "/d/99999999999999999999", null },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const found = evaluate(doc.root, case[0]);
+        if (case[1]) |digits| {
+            try std.testing.expect(found != null and found.? == .num);
+            try std.testing.expectEqualStrings(digits, found.?.num.digits);
+        } else {
+            try std.testing.expect(found == null);
+        }
+    }
 }
