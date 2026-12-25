@@ -213,7 +213,8 @@ fn encodeValue(writer: anytype, value: anytype, options: EncodeOptions, depth: u
     // runtime slices, and *T pointer chains). Comptime-typed nesting is already
     // statically bounded, but a self-referential pointer graph is not. The cap
     // converts an otherwise-uncatchable stack overflow into a clean error.
-    if (depth >= options.max_depth) return error.DepthLimit;
+    // encodeJsonValue checks a json.Value itself.
+    if (T != Value and depth >= options.max_depth) return error.DepthLimit;
 
     // Check for custom marshaler first (before any other type handling)
     // Custom marshaler requires an allocator in EncodeOptions
@@ -906,7 +907,8 @@ fn encodeArray(writer: anytype, arr: anytype, options: EncodeOptions, depth: usi
 
 fn encodeJsonValue(writer: anytype, v: Value, options: EncodeOptions, depth: usize) anyerror!void {
     // ASR-016: bound recursion over runtime json.Value trees (deep or cyclic).
-    if (depth >= options.max_depth) return error.DepthLimit;
+    // Only containers nest, as for the parser.
+    if ((v == .arr or v == .obj) and depth >= options.max_depth) return error.DepthLimit;
     switch (v) {
         .null => try writer.writeAll("null"),
         .bool => |b| try writer.writeAll(if (b) "true" else "false"),

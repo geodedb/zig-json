@@ -219,6 +219,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compare (SONNY-8483).
 - `cborEncode` fails with `InvalidFloat` for a number that is too large for a
   float (SONNY-8483).
+- `encode` accepts values with the nesting that the parser accepts
+  (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
