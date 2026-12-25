@@ -602,6 +602,11 @@ fn compileNode(a: std.mem.Allocator, v: Value, location: []const u8, limits: *Co
                 } else if (std.mem.eql(u8, m.k, "$recursiveRef")) {
                     // Draft 2019-09. Ignoring it would accept what it rejects.
                     return unresolvedRef(err);
+                } else if (std.mem.eql(u8, m.k, "dependencies")) {
+                    // Draft 7 and before. The same applies.
+                    return invalidSchema(err);
+                } else if (std.mem.eql(u8, m.k, "$schema")) {
+                    if (isOtherDraft(m.v.str)) return invalidSchema(err);
                 } else if (std.mem.eql(u8, m.k, "type")) {
                     node.schema_type = try parseTypeKeyword(m.v, err);
                 } else if (std.mem.eql(u8, m.k, "const")) {
@@ -833,22 +838,17 @@ fn parseNumberKeyword(n: Number, err: *ParseError) error{JsonParse}!number_mod.P
 fn hasKeywordType(m: Member) bool {
     const Type = enum { string, number, boolean, array, object, strings, lists_of_strings };
     const types = std.StaticStringMap(Type).initComptime(.{
-        .{ "$id", .string },                         .{ "$anchor", .string },
-        .{ "$dynamicAnchor", .string },              .{ "$ref", .string },
-        .{ "$dynamicRef", .string },                 .{ "pattern", .string },
-        .{ "format", .string },                      .{ "minimum", .number },
-        .{ "maximum", .number },                     .{ "exclusiveMinimum", .number },
-        .{ "exclusiveMaximum", .number },            .{ "multipleOf", .number },
-        .{ "minLength", .number },                   .{ "maxLength", .number },
-        .{ "minItems", .number },                    .{ "maxItems", .number },
-        .{ "minContains", .number },                 .{ "maxContains", .number },
-        .{ "minProperties", .number },               .{ "maxProperties", .number },
-        .{ "uniqueItems", .boolean },                .{ "enum", .array },
-        .{ "prefixItems", .array },                  .{ "allOf", .array },
-        .{ "anyOf", .array },                        .{ "oneOf", .array },
-        .{ "properties", .object },                  .{ "patternProperties", .object },
-        .{ "dependentSchemas", .object },            .{ "$defs", .object },
-        .{ "definitions", .object },                 .{ "required", .strings },
+        .{ "$schema", .string },                     .{ "$id", .string },               .{ "$anchor", .string },
+        .{ "$dynamicAnchor", .string },              .{ "$ref", .string },              .{ "$dynamicRef", .string },
+        .{ "pattern", .string },                     .{ "format", .string },            .{ "minimum", .number },
+        .{ "maximum", .number },                     .{ "exclusiveMinimum", .number },  .{ "exclusiveMaximum", .number },
+        .{ "multipleOf", .number },                  .{ "minLength", .number },         .{ "maxLength", .number },
+        .{ "minItems", .number },                    .{ "maxItems", .number },          .{ "minContains", .number },
+        .{ "maxContains", .number },                 .{ "minProperties", .number },     .{ "maxProperties", .number },
+        .{ "uniqueItems", .boolean },                .{ "enum", .array },               .{ "prefixItems", .array },
+        .{ "allOf", .array },                        .{ "anyOf", .array },              .{ "oneOf", .array },
+        .{ "properties", .object },                  .{ "patternProperties", .object }, .{ "dependentSchemas", .object },
+        .{ "$defs", .object },                       .{ "definitions", .object },       .{ "required", .strings },
         .{ "dependentRequired", .lists_of_strings },
     });
     return switch (types.get(m.k) orelse return true) {
@@ -862,6 +862,14 @@ fn hasKeywordType(m: Member) bool {
             if (!isListOfStrings(dep.v)) break false;
         } else true,
     };
+}
+
+/// Whether `uri` is that of another draft of JSON Schema than 2020-12. A URI of
+/// someone else can be that of an extension of it.
+fn isOtherDraft(uri: []const u8) bool {
+    const start = (std.mem.indexOf(u8, uri, "://") orelse return false) + 3;
+    const name = std.mem.cutPrefix(u8, uri[start..], "json-schema.org/draft") orelse return false;
+    return !std.mem.startsWith(u8, name, "/2020-12/");
 }
 
 fn isListOfStrings(v: Value) bool {
@@ -3592,5 +3600,26 @@ test "SONNY-8483: exponents beyond the limit give no verdict" {
             defer a.free(schema_json);
             try std.testing.expectEqual(.SchemaLimit, try compileCode(a, schema_json, .{}, null));
         }
+    }
+}
+
+test "SONNY-8483: keywords of other drafts are refused" {
+    const a = std.testing.allocator;
+    for ([_]struct { []const u8, ?json.ErrorCode }{
+        .{ "{\"dependencies\":{\"card\":[\"cvv\"]}}", .SchemaInvalid },
+        .{ "{\"items\":{\"dependencies\":{}}}", .SchemaInvalid },
+        .{ "{\"$schema\":\"http://json-schema.org/draft-07/schema#\"}", .SchemaInvalid },
+        .{ "{\"$schema\":\"https://json-schema.org/draft/2019-09/schema\"}", .SchemaInvalid },
+        .{ "{\"$defs\":{\"a\":{\"$id\":\"http://a/\",\"$schema\":\"http://json-schema.org/draft-04/schema\"}}}", .SchemaInvalid },
+        .{ "{\"$schema\":1}", .SchemaInvalid },
+        .{ "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\"}", null },
+        .{ "{\"$schema\":\"http://json-schema.org/draft/2020-12/schema#\"}", null },
+        .{ "{\"$schema\":\"http://e/my-schema\"}", null },
+        // Names, not keywords
+        .{ "{\"properties\":{\"dependencies\":{},\"$schema\":{}},\"const\":{\"dependencies\":1}}", null },
+    }) |case| {
+        const schema_json, const want = case;
+        errdefer std.debug.print("schema: {s}\n", .{schema_json});
+        try std.testing.expectEqual(want, try compileCode(a, schema_json, .{}, null));
     }
 }
