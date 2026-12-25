@@ -704,36 +704,42 @@ pub fn patchToValue(allocator: std.mem.Allocator, ops: []const Operation) PatchE
 /// Returns a new modified document (does not modify original)
 pub fn mergePatch(allocator: std.mem.Allocator, target: Value, patch: Value) PatchError!Value {
     // If patch is not an object, it replaces the target entirely
-    if (patch != .obj) {
-        return try value_mod.clone(allocator, patch);
+    if (patch != .obj) return value_mod.clone(allocator, patch);
+
+    const old: []const Member = if (target == .obj) target.obj else &.{};
+    const old_index = try value_mod.KeyIndex.init(allocator, old);
+    defer old_index.deinit(allocator);
+    const patch_index = try value_mod.KeyIndex.init(allocator, patch.obj);
+    defer patch_index.deinit(allocator);
+
+    var members: std.ArrayList(Member) = .empty;
+    errdefer {
+        for (members.items) |m| value_mod.freeMember(allocator, m);
+        members.deinit(allocator);
     }
-
-    // Start with target (clone if object, otherwise start with empty object)
-    var result: Value = if (target == .obj)
-        try value_mod.clone(allocator, target)
-    else
-        .{ .obj = &.{} };
-    errdefer freeValue(allocator, result);
-
-    // Apply each patch member
-    for (patch.obj) |patch_member| {
-        if (patch_member.v == .null) {
-            // Remove the key
-            result = try removeKey(allocator, result, patch_member.k);
-        } else {
-            // Recursively merge
-            const existing = findMember(result.obj, patch_member.k);
-            const merged = if (existing) |e|
-                try mergePatch(allocator, e.v, patch_member.v)
-            else
-                try value_mod.clone(allocator, patch_member.v);
-            errdefer freeValue(allocator, merged);
-
-            result = try setKey(allocator, result, patch_member.k, merged);
-        }
+    for (old) |m| {
+        const change = if (patch_index.findLast(m.k)) |i| patch.obj[i].v else {
+            try members.ensureUnusedCapacity(allocator, 1);
+            members.appendAssumeCapacity(try value_mod.cloneMember(allocator, m.k, m.v));
+            continue;
+        };
+        if (change != .null) try appendMerged(allocator, &members, m.k, m.v, change);
     }
+    for (patch.obj, 0..) |m, i| {
+        if (m.v == .null or old_index.findLast(m.k) != null) continue;
+        // Of members with the same name the last one counts.
+        if (patch_index.findLast(m.k) != i) continue;
+        // Nested nulls must not get into the document.
+        try appendMerged(allocator, &members, m.k, .null, m.v);
+    }
+    return .{ .obj = try members.toOwnedSlice(allocator) };
+}
 
-    return result;
+fn appendMerged(allocator: std.mem.Allocator, members: *std.ArrayList(Member), key: []const u8, target: Value, patch: Value) PatchError!void {
+    try members.ensureUnusedCapacity(allocator, 1);
+    const k = try allocator.dupe(u8, key);
+    errdefer allocator.free(k);
+    members.appendAssumeCapacity(.{ .k = k, .v = try mergePatch(allocator, target, patch) });
 }
 
 /// Find a member by key
@@ -742,89 +748,6 @@ fn findMember(obj: []const Member, key: []const u8) ?*const Member {
         if (std.mem.eql(u8, m.k, key)) return m;
     }
     return null;
-}
-
-/// Remove a key from an object, returning a new object
-fn removeKey(allocator: std.mem.Allocator, obj: Value, key: []const u8) PatchError!Value {
-    if (obj != .obj) return try value_mod.clone(allocator, obj);
-
-    var members: std.ArrayList(Member) = .empty;
-    errdefer members.deinit(allocator);
-
-    for (obj.obj) |m| {
-        if (!std.mem.eql(u8, m.k, key)) {
-            try members.append(allocator, .{
-                .k = try allocator.dupe(u8, m.k),
-                .v = try value_mod.clone(allocator, m.v),
-            });
-        }
-    }
-
-    // Build the new backing slice FIRST. toOwnedSlice can fail with
-    // OutOfMemory; if it does, the errdefer above still owns `members` and
-    // `obj` is untouched, so the caller's errdefer can safely free `obj`
-    // (which still aliases the caller's `result`) without a double-free.
-    const new_obj = try members.toOwnedSlice(allocator);
-
-    // Only now that the new slice is owned do we free the old object. No
-    // fallible call remains after this point, so `obj` can never be left
-    // dangling while the caller still references it.
-    freeValue(allocator, obj);
-
-    return .{ .obj = new_obj };
-}
-
-/// Set a key in an object, returning a new object
-fn setKey(allocator: std.mem.Allocator, obj: Value, key: []const u8, value: Value) PatchError!Value {
-    if (obj != .obj) {
-        // Create new object with just this key
-        var members: std.ArrayList(Member) = .empty;
-        errdefer members.deinit(allocator);
-        try members.append(allocator, .{
-            .k = try allocator.dupe(u8, key),
-            .v = value, // Take ownership of value
-        });
-        return .{ .obj = try members.toOwnedSlice(allocator) };
-    }
-
-    var members: std.ArrayList(Member) = .empty;
-    errdefer members.deinit(allocator);
-
-    var found = false;
-    for (obj.obj) |m| {
-        if (std.mem.eql(u8, m.k, key)) {
-            found = true;
-            try members.append(allocator, .{
-                .k = try allocator.dupe(u8, m.k),
-                .v = value, // Take ownership of new value
-            });
-        } else {
-            try members.append(allocator, .{
-                .k = try allocator.dupe(u8, m.k),
-                .v = try value_mod.clone(allocator, m.v),
-            });
-        }
-    }
-
-    if (!found) {
-        try members.append(allocator, .{
-            .k = try allocator.dupe(u8, key),
-            .v = value, // Take ownership of value
-        });
-    }
-
-    // Build the new backing slice FIRST. toOwnedSlice can fail with
-    // OutOfMemory; if it does, the errdefer above still owns `members` and
-    // `obj` is untouched, so the caller's errdefer can safely free `obj`
-    // (which still aliases the caller's `result`) without a double-free.
-    const new_obj = try members.toOwnedSlice(allocator);
-
-    // Only now that the new slice is owned do we free the old object. No
-    // fallible call remains after this point, so `obj` can never be left
-    // dangling while the caller still references it.
-    freeValue(allocator, obj);
-
-    return .{ .obj = new_obj };
 }
 
 // ============================================================================
@@ -1263,8 +1186,7 @@ test "diff to JSON value" {
 
 /// Allocator wrapper that tracks every live allocation and turns a free of an
 /// unknown / already-freed pointer into a hard test failure (panic). This is
-/// exactly the symptom of ASR-017: the caller frees `obj` a second time after
-/// setKey/removeKey already freed it on the OOM path.
+/// exactly the symptom of ASR-017.
 const DoubleFreeGuard = struct {
     backing: std.mem.Allocator,
     live: std.AutoHashMapUnmanaged(usize, usize) = .empty, // ptr -> len
@@ -1315,9 +1237,7 @@ const DoubleFreeGuard = struct {
         self.backing.rawFree(mem, alignment, ra);
     }
 
-    /// Free any allocations still live (pre-existing intra-`members` leaks on
-    /// OOM paths are out of scope for ASR-017) so the underlying testing
-    /// allocator does not report them, and return how many were leaked.
+    /// Free any allocations still live and return how many were leaked.
     fn drainLeaks(self: *DoubleFreeGuard) usize {
         var leaked: usize = 0;
         var it = self.live.iterator();
@@ -1332,111 +1252,16 @@ const DoubleFreeGuard = struct {
     }
 };
 
-/// Build an object Value {"x": "1", "y": "2"} owned by `a`. The exact contents
-/// don't matter; we only need a heap-owned object whose backing slice will be
-/// the `obj` argument to setKey/removeKey.
-fn buildGuardObject(a: std.mem.Allocator) !Value {
-    var members: std.ArrayList(Member) = .empty;
-    errdefer members.deinit(a);
-    try members.append(a, .{ .k = try a.dupe(u8, "x"), .v = .{ .str = try a.dupe(u8, "1") } });
-    try members.append(a, .{ .k = try a.dupe(u8, "y"), .v = .{ .str = try a.dupe(u8, "2") } });
-    return .{ .obj = try members.toOwnedSlice(a) };
-}
-
-test "ASR-017 setKey: OOM at toOwnedSlice does not double-free obj" {
-    // Sweep the failing allocation index across the whole setKey call. At every
-    // forced-OOM point -- crucially including the final toOwnedSlice that builds
-    // the replacement backing slice -- setKey must return OutOfMemory while
-    // leaving `obj` (and the to-be-inserted `value`) untouched, so that the
-    // test, mimicking the caller's `errdefer freeValue(allocator, result)`,
-    // can free `obj` exactly once with no double-free.
-    var saw_oom = false;
-    var fail_index: usize = 0;
-    while (fail_index < 64) : (fail_index += 1) {
-        var guard = DoubleFreeGuard{ .backing = std.testing.allocator };
-        const ga = guard.allocator();
-
-        // obj and value are owned by the caller (the test) -- exactly the
-        // ownership setKey assumes on its error path.
-        const obj = try buildGuardObject(ga);
-        const value: Value = .{ .str = try ga.dupe(u8, "new") };
-
-        var failing = std.testing.FailingAllocator.init(ga, .{
-            .fail_index = fail_index,
-            .resize_fail_index = fail_index, // force toOwnedSlice's remap fast-path to fail too
-        });
-        const fa = failing.allocator();
-
-        const res = setKey(fa, obj, "x", value);
-
-        if (res) |new_val| {
-            // Succeeded before hitting the fail index: setKey took ownership of
-            // both obj and value, so we own only the returned value.
-            freeValue(ga, new_val);
-        } else |err| {
-            try std.testing.expectEqual(error.OutOfMemory, err);
-            saw_oom = true;
-            // setKey failed: per its contract, obj and value are still owned by
-            // us. Freeing obj here would PANIC via DoubleFreeGuard if setKey had
-            // already freed it (the ASR-017 bug).
-            freeValue(ga, obj);
-            freeValue(ga, value);
-        }
-
-        try std.testing.expect(!guard.double_free_detected);
-        _ = guard.drainLeaks();
-    }
-    // Ensure we actually exercised at least one OOM path (including the
-    // toOwnedSlice one); otherwise the test would prove nothing.
-    try std.testing.expect(saw_oom);
-}
-
-test "ASR-017 removeKey: OOM at toOwnedSlice does not double-free obj" {
-    var saw_oom = false;
-    var fail_index: usize = 0;
-    while (fail_index < 64) : (fail_index += 1) {
-        var guard = DoubleFreeGuard{ .backing = std.testing.allocator };
-        const ga = guard.allocator();
-
-        const obj = try buildGuardObject(ga);
-
-        var failing = std.testing.FailingAllocator.init(ga, .{
-            .fail_index = fail_index,
-            .resize_fail_index = fail_index,
-        });
-        const fa = failing.allocator();
-
-        const res = removeKey(fa, obj, "x");
-
-        if (res) |new_val| {
-            // removeKey took ownership of obj and returned a fresh object.
-            freeValue(ga, new_val);
-        } else |err| {
-            try std.testing.expectEqual(error.OutOfMemory, err);
-            saw_oom = true;
-            // obj still owned by us; freeing it must NOT double-free.
-            freeValue(ga, obj);
-        }
-
-        try std.testing.expect(!guard.double_free_detected);
-        _ = guard.drainLeaks();
-    }
-    try std.testing.expect(saw_oom);
-}
-
 test "ASR-017 mergePatch under OOM sweep does not double-free" {
-    // End-to-end: drive the real mergePatch (which calls setKey AND removeKey
-    // via its `errdefer freeValue(allocator, result)` ownership model) under a
-    // full OOM sweep. The DoubleFreeGuard panics on any double-free regardless
-    // of which internal toOwnedSlice fails. Pre-existing intra-`members` leaks
-    // on OOM paths are drained (they are out of scope for ASR-017).
+    // Drive mergePatch under a full OOM sweep. The DoubleFreeGuard panics on
+    // any double-free regardless of which allocation fails.
     var fail_index: usize = 0;
     while (fail_index < 96) : (fail_index += 1) {
         var guard = DoubleFreeGuard{ .backing = std.testing.allocator };
         const ga = guard.allocator();
 
         // target {"a": "1", "keep": "k"}; patch replaces "a", removes "keep"
-        // via null, and adds "b" -- exercising setKey and removeKey.
+        // via null, and adds "b".
         var target_members = [_]Member{
             .{ .k = "a", .v = .{ .str = "1" } },
             .{ .k = "keep", .v = .{ .str = "k" } },
@@ -1463,7 +1288,7 @@ test "ASR-017 mergePatch under OOM sweep does not double-free" {
         }
 
         try std.testing.expect(!guard.double_free_detected);
-        _ = guard.drainLeaks();
+        try std.testing.expectEqual(@as(usize, 0), guard.drainLeaks());
     }
 }
 
@@ -1605,4 +1430,46 @@ test "names that occur twice are treated as one" {
     defer freeValue(allocator, removed);
     try std.testing.expectEqual(@as(usize, 1), removed.obj.len);
     try std.testing.expectEqualStrings("b", removed.obj[0].k);
+}
+
+fn expectMerged(expected: []const u8, target: []const u8, patch: []const u8) !void {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const result = try mergePatch(allocator, try parseTestValue(&arena, target), try parseTestValue(&arena, patch));
+    defer freeValue(allocator, result);
+    const written = try json.stringify(allocator, result);
+    defer allocator.free(written);
+    try std.testing.expectEqualStrings(expected, written);
+}
+
+test "merge patches never add null" {
+    try expectMerged("{\"a\":{\"bb\":{}}}", "{}", "{\"a\":{\"bb\":{\"ccc\":null}}}");
+    try expectMerged("{\"a\":{\"b\":1}}", "[1]", "{\"a\":{\"b\":1,\"c\":null}}");
+    try expectMerged("{\"a\":{\"b\":1}}", "{\"a\":7}", "{\"a\":{\"b\":1,\"c\":null}}");
+    try expectMerged("{\"n\":null,\"a\":[null]}", "{\"n\":null,\"x\":1}", "{\"x\":null,\"a\":[null]}");
+}
+
+fn mergeUnderTest(allocator: std.mem.Allocator, doc: Value, patch: Value) !void {
+    freeValue(allocator, try mergePatch(allocator, doc, patch));
+}
+
+test "merging frees everything when memory runs out" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const doc = try parseTestValue(&arena, "{\"a\":[1,{\"b\":\"text\"}],\"c\":2,\"d\":{\"e\":1}}");
+    const patch = try parseTestValue(&arena, "{\"a\":{\"x\":1},\"c\":null,\"d\":{\"e\":\"f\"},\"n\":{\"m\":[2]}}");
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, mergeUnderTest, .{ doc, patch });
+}
+
+test "merging many members takes linear memory" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const members = try arena.allocator().alloc(Member, 2000);
+    for (members, 0..) |*m, i| m.* = .{ .k = try std.fmt.allocPrint(arena.allocator(), "{d}", .{i}), .v = .{ .bool = true } };
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const merged = try mergePatch(counting.allocator(), .{ .obj = &.{} }, .{ .obj = members });
+    defer freeValue(counting.allocator(), merged);
+    try std.testing.expectEqual(members.len, merged.obj.len);
+    try std.testing.expect(counting.allocated_bytes < 1 << 20);
 }

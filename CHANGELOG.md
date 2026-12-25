@@ -66,6 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   their work; a patch above a limit fails with `LimitExceeded`. `add`, `copy`
   and `move` replace a member of the root object, `replace` works with the path
   `""`, and array indexes are digits without leading zeros (SONNY-8483).
+- JSON Merge Patch does not add nested `null` values, and its time grows with
+  the size of the patch and the document (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
