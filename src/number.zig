@@ -11,26 +11,16 @@ const json = @import("json.zig");
 
 const Number = json.Number;
 
-/// Saturation bound for the decimal exponent.
-///
-/// JSON numbers whose magnitude exceeds ~10^308 are not representable as an
-/// f64 anyway, so there is no information lost by clamping the accumulated
-/// exponent to this sentinel. Clamping (rather than overflowing an `i32`)
-/// guarantees `parseNumber` never panics on adversarial input such as
-/// `"1e99999999999"`. The original text is preserved verbatim in
-/// `Number.lexeme`, so float conversion and re-serialization are unaffected.
-///
-/// The value is kept far below `std.math.maxInt(i32)` so downstream code that
-/// adds the exponent to a digit count (e.g. `compare`) cannot overflow.
-const EXP_SATURATE: i32 = 1_000_000_000;
+/// The largest decimal exponent of a normalized number, and with a minus sign
+/// the smallest. It also stands for every one beyond it, so that `parseNumber`
+/// accepts input such as `"1e99999999999"`. `Number.lexeme` still has the
+/// original text.
+const EXP_SATURATE: i32 = std.math.maxInt(i32);
 
-/// Saturating helper: append a decimal digit to `acc`, clamping at
-/// `EXP_SATURATE` so the running exponent can never overflow `i32`.
-fn accumExp(acc: i32, digit: u8) i32 {
-    if (acc >= EXP_SATURATE) return EXP_SATURATE;
-    const scaled = acc *| 10;
-    const next = scaled +| @as(i32, digit - '0');
-    return if (next >= EXP_SATURATE) EXP_SATURATE else next;
+/// Append a decimal digit to `acc`. The bound is so far above the length of any
+/// text that adding one cannot bring an exponent back below `EXP_SATURATE`.
+fn accumExp(acc: i64, digit: u8) i64 {
+    return @min(acc *| 10 +| (digit - '0'), std.math.maxInt(i64) / 2);
 }
 
 /// Parse a number lexeme into normalized form
@@ -64,10 +54,10 @@ pub fn parseNumber(lexeme: []const u8, a: std.mem.Allocator) !Number {
     }
 
     // Parse exponent
-    var exp10: i32 = 0;
+    var exp10: i64 = 0;
     if (pos < lexeme.len and (lexeme[pos] == 'e' or lexeme[pos] == 'E')) {
         pos += 1;
-        var exp_sign: i32 = 1;
+        var exp_sign: i64 = 1;
         if (pos < lexeme.len and lexeme[pos] == '+') {
             pos += 1;
         } else if (pos < lexeme.len and lexeme[pos] == '-') {
@@ -75,21 +65,16 @@ pub fn parseNumber(lexeme: []const u8, a: std.mem.Allocator) !Number {
             pos += 1;
         }
 
-        var exp_val: i32 = 0;
+        var exp_val: i64 = 0;
         while (pos < lexeme.len and lexeme[pos] >= '0' and lexeme[pos] <= '9') {
-            // Saturating accumulation: an overly long exponent (e.g.
-            // "1e99999999999") clamps at EXP_SATURATE instead of overflowing
-            // i32 and panicking. The number is far outside f64 range either
-            // way, and the verbatim lexeme is retained for serialization.
             exp_val = accumExp(exp_val, lexeme[pos]);
             pos += 1;
         }
         exp10 = exp_sign * exp_val;
     }
 
-    // Adjust exponent for fractional digits (saturating: a pathologically long
-    // fractional part cannot drive exp10 below i32's range).
-    exp10 -|= std.math.lossyCast(i32, frac_digits);
+    // Adjust exponent for fractional digits
+    exp10 -= @intCast(frac_digits);
 
     // Build digit string (integer + fractional parts)
     var digits_buf: std.ArrayList(u8) = .empty;
@@ -138,7 +123,7 @@ pub fn parseNumber(lexeme: []const u8, a: std.mem.Allocator) !Number {
         .lexeme = lexeme,
         .sign = sign,
         .digits = try digits_buf.toOwnedSlice(a),
-        .exp10 = exp10,
+        .exp10 = @intCast(std.math.clamp(exp10, -EXP_SATURATE, EXP_SATURATE)),
     };
 }
 
@@ -152,6 +137,11 @@ pub const Parts = struct {
     int: []const u8,
     frac: []const u8,
     exp: i64,
+
+    /// Whether the exponent is beyond the limit, so that nobody knows it
+    pub fn saturated(self: Parts) bool {
+        return @abs(self.exp) >= EXP_SATURATE;
+    }
 
     pub fn len(self: Parts) usize {
         return self.int.len + self.frac.len;
@@ -188,9 +178,9 @@ pub fn split(n: Number) Parts {
             var exp_text = text[e_pos + 1 ..];
             const negative = exp_text.len > 0 and exp_text[0] == '-';
             if (negative or (exp_text.len > 0 and exp_text[0] == '+')) exp_text = exp_text[1..];
-            var value: i32 = 0;
+            var value: i64 = 0;
             for (exp_text) |c| value = accumExp(value, '0' + (c -% '0') % 10);
-            exp += if (negative) -@as(i64, value) else value;
+            exp += if (negative) -value else value;
         }
         exp -= @intCast(frac.len);
     }
@@ -202,7 +192,7 @@ pub fn split(n: Number) Parts {
     int = std.mem.trimStart(u8, int, "0");
     if (int.len == 0) frac = std.mem.trimStart(u8, frac, "0");
     if (int.len + frac.len == 0) return .{ .kind = .finite, .sign = 0, .int = "", .frac = "", .exp = 0 };
-    return .{ .kind = .finite, .sign = sign, .int = int, .frac = frac, .exp = exp };
+    return .{ .kind = .finite, .sign = sign, .int = int, .frac = frac, .exp = std.math.clamp(exp, -EXP_SATURATE, EXP_SATURATE) };
 }
 
 /// Check if a number represents an integer (no fractional part)
@@ -213,7 +203,8 @@ pub fn isInteger(n: Number) bool {
 /// Compare two numbers: returns -1 if a < b, 0 if a == b, 1 if a > b
 ///
 /// Infinity is above and -Infinity below every other number. NaN is equal to
-/// itself and above Infinity, so that there is an order at all.
+/// itself and above Infinity, so that there is an order at all. All exponents
+/// beyond the limit count as the same one, see `Parts.saturated`.
 pub fn compare(a: Number, b: Number) i32 {
     return compareParts(split(a), split(b));
 }
@@ -477,9 +468,8 @@ test "parse number - 400-digit exponent does not overflow (ASR-001)" {
     const n2 = try parseNumber(&buf2, std.testing.allocator);
     defer std.testing.allocator.free(n2.digits);
     try std.testing.expectEqualStrings("15", n2.digits);
-    // exp from the huge exponent saturates, then the single frac digit nudges it
-    // down by one (still effectively saturated, never overflowing).
-    try std.testing.expectEqual(EXP_SATURATE - 1, n2.exp10);
+    // The digit after the point does not bring it back below the limit.
+    try std.testing.expectEqual(EXP_SATURATE, n2.exp10);
 }
 
 // ASR-001 end-to-end: the public `json.parse` entry point must not crash on a
@@ -676,4 +666,33 @@ test "SONNY-8483: a leading plus sign does not change a number" {
     const six = try parseNumber("+6", a);
     defer a.free(six.digits);
     try std.testing.expectEqual(-1, compare(five, six));
+}
+
+test "SONNY-8483: exponents are exact up to a limit" {
+    const a = std.testing.allocator;
+    for ([_]struct { []const u8, i32 }{
+        .{ "1e1000000001", 1_000_000_001 },
+        .{ "1.5e2147483647", 2_147_483_646 },
+        .{ "10e2147483645", 2_147_483_646 },
+        .{ "0.00001e2147483650", 2_147_483_645 },
+        .{ "1e2147483647", EXP_SATURATE },
+        .{ "10e2147483646", EXP_SATURATE },
+        .{ "1.5e99999999999999999999999", EXP_SATURATE },
+        .{ "0.1e-2147483646", -EXP_SATURATE },
+        .{ "1.5e-2147483645", -2_147_483_646 },
+        .{ "1e-2147483648", -EXP_SATURATE },
+        .{ "10e-99999999999999999999999", -EXP_SATURATE },
+        .{ "0e99999999999", 0 },
+    }) |case| {
+        const text, const want = case;
+        errdefer std.debug.print("{s}\n", .{text});
+        const n = try parseNumber(text, a);
+        defer a.free(n.digits);
+        try std.testing.expectEqual(want, n.exp10);
+        // The same as when the digits are the text itself
+        for ([_]Parts{ split(n), split(testNumber(text, 1, 0)) }) |parts| {
+            try std.testing.expectEqual(want, parts.exp);
+            try std.testing.expectEqual(@abs(want) == EXP_SATURATE, parts.saturated());
+        }
+    }
 }
