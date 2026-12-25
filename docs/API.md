@@ -451,7 +451,8 @@ const s = try ts.format(allocator);
 
 A keyword with a value it cannot have, such as `"maxLength": -1` or
 `"required": "name"`, makes the schema invalid (`ErrorCode.SchemaInvalid`).
-Unknown keywords are ignored.
+Unknown keywords are ignored. Schemas are of draft 2020-12: `dependencies`,
+`$recursiveRef` and a `$schema` of another draft are refused.
 
 `format` is checked unless `format_assertion` is false. The formats are
 `date-time`, `date`, `time`, `email`, `hostname`, `ipv4`, `ipv6`, `uri`,

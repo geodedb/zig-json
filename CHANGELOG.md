@@ -124,6 +124,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Exponents of numbers are exact up to 2147483646 instead of 1000000000. For
   numbers beyond that, `compileSchema` and `validate` report a limit where they
   could only guess the result (SONNY-8483).
+- `compileSchema` refuses the keyword `dependencies` and a `$schema` of another
+  draft of JSON Schema than 2020-12 (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
