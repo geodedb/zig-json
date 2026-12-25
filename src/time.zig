@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const json = @import("json.zig");
+const value_mod = @import("value.zig");
 
 const Value = json.Value;
 
@@ -169,13 +170,7 @@ pub const UnixTimestamp = struct {
     pub fn jsonMarshal(self: UnixTimestamp, allocator: std.mem.Allocator) !Value {
         var buf: [32]u8 = undefined;
         const lexeme = std.fmt.bufPrint(&buf, "{d}", .{self.seconds}) catch unreachable;
-        const lexeme_copy = try allocator.dupe(u8, lexeme);
-        return .{ .num = .{
-            .lexeme = lexeme_copy,
-            .sign = if (self.seconds < 0) -1 else 1,
-            .digits = lexeme_copy,
-            .exp10 = 0,
-        } };
+        return value_mod.number(allocator, lexeme);
     }
 
     /// Custom JSON unmarshaler - parses number
@@ -206,13 +201,7 @@ pub const UnixTimestampMs = struct {
     pub fn jsonMarshal(self: UnixTimestampMs, allocator: std.mem.Allocator) !Value {
         var buf: [32]u8 = undefined;
         const lexeme = std.fmt.bufPrint(&buf, "{d}", .{self.milliseconds}) catch unreachable;
-        const lexeme_copy = try allocator.dupe(u8, lexeme);
-        return .{ .num = .{
-            .lexeme = lexeme_copy,
-            .sign = if (self.milliseconds < 0) -1 else 1,
-            .digits = lexeme_copy,
-            .exp10 = 0,
-        } };
+        return value_mod.number(allocator, lexeme);
     }
 
     /// Custom JSON unmarshaler - parses number
@@ -766,7 +755,7 @@ test "Duration ISO 8601 valid inputs unchanged" {
 test "UnixTimestamp marshal" {
     const ts = UnixTimestamp{ .seconds = 1705318200 };
     const v = try ts.jsonMarshal(std.testing.allocator);
-    defer std.testing.allocator.free(v.num.lexeme);
+    defer value_mod.free(std.testing.allocator, v);
     try std.testing.expectEqualStrings("1705318200", v.num.lexeme);
 }
 
@@ -1362,5 +1351,17 @@ test "durations of any size can be written and read" {
         try std.testing.expectEqual(nanos < 0, text[0] == '-');
         if (nanos < -1_000_000_000_000) continue;
         try std.testing.expectEqual(nanos, (try Duration.fromIso8601(text)).nanos);
+    }
+}
+
+test "timestamps as numbers are normalized" {
+    const allocator = std.testing.allocator;
+    inline for (.{ UnixTimestamp{ .seconds = -1_700_000_000 }, UnixTimestampMs{ .milliseconds = -1_700_000_000 } }) |ts| {
+        const value = try ts.jsonMarshal(allocator);
+        defer value_mod.free(allocator, value);
+        try std.testing.expectEqualStrings("-1700000000", value.num.lexeme);
+        try std.testing.expectEqualStrings("17", value.num.digits);
+        try std.testing.expectEqual(@as(i32, 8), value.num.exp10);
+        try std.testing.expectEqual(@as(i8, -1), value.num.sign);
     }
 }
