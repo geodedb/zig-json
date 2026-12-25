@@ -50,7 +50,8 @@ pub const PathError = error{
 /// (e.g. C(30,10) = 30,045,015 matches) almost immediately.
 const max_visits: usize = 1_000_000;
 
-/// Members and selectors that a query may look at, for the same reason.
+/// Members and selectors that a query may look at, for the same reason. Every 64
+/// bytes or digits of what is compared count as one more.
 const max_comparisons: usize = 10_000_000;
 
 /// Segments of a path. Executing a path needs stack for each of them.
@@ -331,6 +332,12 @@ const Executor = struct {
         if (self.comparisons > max_comparisons) return error.QueryTooComplex;
     }
 
+    fn equal(self: *Executor, a: []const u8, b: []const u8) Error!bool {
+        if (a.len != b.len) return false;
+        try self.compare(a.len / 64);
+        return std.mem.eql(u8, a, b);
+    }
+
     fn execute(self: *Executor, current: Value, segments: []const Segment) Error!void {
         try self.visit();
         if (segments.len == 0) return self.results.append(self.allocator, current);
@@ -359,7 +366,7 @@ const Executor = struct {
             .name => |name| if (current == .obj) {
                 try self.compare(current.obj.len);
                 for (current.obj) |m| {
-                    if (std.mem.eql(u8, m.k, name)) try self.execute(m.v, rest);
+                    if (try self.equal(m.k, name)) try self.execute(m.v, rest);
                 }
             },
             .wildcard => switch (current) {
@@ -404,20 +411,21 @@ const Executor = struct {
         if (item != .obj) return false;
         try self.compare(item.obj.len);
         const field = for (item.obj) |m| {
-            if (std.mem.eql(u8, m.k, filter.field)) break m.v;
+            if (try self.equal(m.k, filter.field)) break m.v;
         } else return false;
 
         switch (filter.operand) {
             .str => |str| {
                 if (field != .str) return false;
                 return switch (filter.op) {
-                    .@"==" => std.mem.eql(u8, field.str, str),
-                    .@"!=" => !std.mem.eql(u8, field.str, str),
+                    .@"==" => try self.equal(field.str, str),
+                    .@"!=" => !try self.equal(field.str, str),
                     else => false,
                 };
             },
             .num => |num| {
                 if (field != .num) return false;
+                try self.compare((field.num.digits.len + num.digits.len) / 64);
                 const order = number_mod.compare(field.num, num);
                 return switch (filter.op) {
                     .@"==" => order == 0,
@@ -919,4 +927,25 @@ test "filters compare numbers exactly" {
     try expectQuery(doc, "$[?(@.n <= 0.10)]", "[{\"n\":0.1}]");
     try expectQuery(doc, "$[?(@.n > -inf)]", "[]");
     try expectQuery("[{\"s\":\")\"}]", "$[?(@.s == ')')]", "[{\"s\":\")\"}]");
+}
+
+test "SONNY-8483: the length of what is compared counts" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = try a.alloc(u8, 1 << 20);
+    @memset(text, '1');
+    const member = [_]json.Member{.{ .k = "a", .v = .{ .str = text } }};
+    const named = [_]json.Member{.{ .k = text, .v = .null }};
+    const number = [_]json.Member{.{ .k = "a", .v = .{ .num = .{ .lexeme = text, .sign = 1, .digits = text, .exp10 = 0 } } }};
+    for ([_]struct { []const json.Member, []const u8 }{
+        .{ &member, try std.fmt.allocPrint(a, "$[?(@.a=='{s}')]", .{text}) },
+        .{ &number, try std.fmt.allocPrint(a, "$[?(@.a=={s})]", .{text}) },
+        .{ &named, try std.fmt.allocPrint(a, "$[*]['{s}']", .{text}) },
+    }) |case| {
+        const items = try a.alloc(Value, 2_000);
+        @memset(items, .{ .obj = @constCast(case[0]) });
+        try std.testing.expectError(error.QueryTooComplex, query(a, .{ .arr = items }, case[1]));
+        try std.testing.expectEqual(10, (try query(a, .{ .arr = items[0..10] }, case[1])).values.len);
+    }
 }
