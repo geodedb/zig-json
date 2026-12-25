@@ -106,6 +106,16 @@ pub fn hasDuplicateKeys(allocator: Allocator, members: []const json.Member) Allo
 
 /// Copy a value with everything it refers to.
 pub fn clone(allocator: Allocator, value: Value) Allocator.Error!Value {
+    return cloneBounded(allocator, value, std.math.maxInt(usize)) catch |err| switch (err) {
+        error.OutOfMemory => |e| e,
+        error.DepthLimit => unreachable,
+    };
+}
+
+/// `clone` for values that may be nested too deeply or refer to themselves.
+/// Fails with `DepthLimit` if more than `levels` arrays and objects are nested.
+pub fn cloneBounded(allocator: Allocator, value: Value, levels: usize) (Allocator.Error || error{DepthLimit})!Value {
+    if (levels == 0 and (value == .arr or value == .obj)) return error.DepthLimit;
     switch (value) {
         .null, .bool => return value,
         .num => |n| {
@@ -127,7 +137,7 @@ pub fn clone(allocator: Allocator, value: Value) Allocator.Error!Value {
                 allocator.free(items);
             }
             for (arr, items) |item, *copy| {
-                copy.* = try clone(allocator, item);
+                copy.* = try cloneBounded(allocator, item, levels - 1);
                 done += 1;
             }
             return .{ .arr = items };
@@ -140,7 +150,9 @@ pub fn clone(allocator: Allocator, value: Value) Allocator.Error!Value {
                 allocator.free(members);
             }
             for (obj, members) |m, *copy| {
-                copy.* = try cloneMember(allocator, m.k, m.v);
+                const k = try allocator.dupe(u8, m.k);
+                errdefer allocator.free(k);
+                copy.* = .{ .k = k, .v = try cloneBounded(allocator, m.v, levels - 1) };
                 done += 1;
             }
             return .{ .obj = members };
