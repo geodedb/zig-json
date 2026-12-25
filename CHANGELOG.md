@@ -58,6 +58,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dates in the years 0000 to 9999 of UTC. A time zone is required where the
   format has one. Writing a timestamp outside these years fails with
   `TimestampOutOfRange` (SONNY-8483).
+- `cborDecode` takes memory only for items that are there, and limits their
+  number with the new option `max_nodes`; more fail with `NodeLimit`
+  (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
