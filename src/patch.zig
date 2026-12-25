@@ -14,6 +14,8 @@
 const std = @import("std");
 const json = @import("json.zig");
 const pointer_mod = @import("pointer.zig");
+const number_mod = @import("number.zig");
+const value_mod = @import("value.zig");
 
 const Value = json.Value;
 const Member = json.Member;
@@ -43,366 +45,327 @@ pub const PatchError = error{
     PathNotFound,
     TestFailed,
     OutOfMemory,
+    /// The operations exceed one of the limits in `ApplyOptions`.
+    LimitExceeded,
+};
+
+/// Limits for all operations of a patch together. The document itself does not
+/// count, whatever its size.
+pub const ApplyOptions = struct {
+    /// Bytes of keys, strings and numbers that `add`, `replace` and `copy` add
+    max_bytes: usize = 8 * 1024 * 1024,
+    /// Values that `add`, `replace` and `copy` add
+    max_nodes: u32 = 1_000_000,
+    /// Depth of the values that operations put into the document
+    max_depth: u16 = 256,
+    /// Work: about the values and members that are looked at, moved or copied
+    max_steps: u64 = 1_000_000_000,
 };
 
 /// Apply a JSON Patch document to a value
 /// Returns a new modified document (does not modify original)
 pub fn apply(allocator: std.mem.Allocator, doc: Value, patch: []const Operation) PatchError!Value {
-    var current = try cloneValue(allocator, doc);
-    errdefer freeValue(allocator, current);
-
-    for (patch) |op| {
-        // PERF-002 (partial): the `test` operation is a pure comparison -- it
-        // never mutates the document. Evaluate it in place rather than letting
-        // applyOperation clone the entire tree just to hand back an identical
-        // copy. This turns each `test` op from O(docsize) into O(path depth).
-        if (op.op == .@"test") {
-            const expected = op.value orelse return error.InvalidPatch;
-            const actual = pointer_mod.evaluate(current, op.path) orelse return error.PathNotFound;
-            if (!actual.eql(expected)) return error.TestFailed;
-            continue;
-        }
-
-        const new_current = try applyOperation(allocator, current, op);
-        freeValue(allocator, current);
-        current = new_current;
-    }
-
-    return current;
+    return applyWithOptions(allocator, doc, patch, .{});
 }
 
-/// Apply a single operation
-fn applyOperation(allocator: std.mem.Allocator, doc: Value, op: Operation) PatchError!Value {
-    switch (op.op) {
-        .add => {
-            const val = op.value orelse return error.InvalidPatch;
-            return addValue(allocator, doc, op.path, val);
-        },
-        .remove => {
-            return removeValue(allocator, doc, op.path);
-        },
-        .replace => {
-            const val = op.value orelse return error.InvalidPatch;
-            // Replace is remove + add
-            const removed = try removeValue(allocator, doc, op.path);
-            defer freeValue(allocator, removed);
-            return addValue(allocator, removed, op.path, val);
-        },
-        .move => {
-            const from = op.from orelse return error.InvalidPatch;
-            // Get the value at 'from'
-            const val = pointer_mod.evaluate(doc, from) orelse return error.PathNotFound;
-            // Remove from source and add to destination
-            const removed = try removeValue(allocator, doc, from);
-            defer freeValue(allocator, removed);
-            return addValue(allocator, removed, op.path, val);
-        },
-        .copy => {
-            const from = op.from orelse return error.InvalidPatch;
-            // Get the value at 'from'
-            const val = pointer_mod.evaluate(doc, from) orelse return error.PathNotFound;
-            // Clone and add to destination (addValue re-clones, so we need to free)
-            const cloned = try cloneValue(allocator, val);
-            defer freeValue(allocator, cloned);
-            return addValue(allocator, doc, op.path, cloned);
-        },
-        .@"test" => {
-            // NQUAL-005: dead code. The `test` op is a pure comparison and is
-            // handled in-place in apply() (see the PERF-002 guard there), which
-            // `continue`s before ever calling applyOperation. apply() is the
-            // only caller, so this arm is unreachable for `.@"test"`.
-            unreachable;
-        },
-    }
+/// `apply` with other limits
+pub fn applyWithOptions(allocator: std.mem.Allocator, doc: Value, patch: []const Operation, options: ApplyOptions) PatchError!Value {
+    var patcher: Patcher = .{ .allocator = allocator, .root = try value_mod.clone(allocator, doc), .options = options };
+    errdefer freeValue(allocator, patcher.root);
+    for (patch) |op| try patcher.applyOperation(op);
+    return patcher.root;
 }
 
-/// Add a value at the specified path
-fn addValue(allocator: std.mem.Allocator, doc: Value, path: []const u8, value: Value) PatchError!Value {
-    if (path.len == 0) {
-        // Replace entire document
-        return try cloneValue(allocator, value);
-    }
+/// Changes a document in place. `root` is complete after every error, and can
+/// be freed.
+const Patcher = struct {
+    allocator: std.mem.Allocator,
+    root: Value,
+    options: ApplyOptions,
+    added_bytes: usize = 0,
+    added_nodes: usize = 0,
+    steps: u64 = 0,
 
-    if (path[0] != '/') return error.InvalidPath;
+    /// The last reference token of a path and what it refers to a child of.
+    const Location = struct {
+        parent: *Value,
+        token: []const u8,
+    };
 
-    // Find the parent path and the key/index to add
-    const last_slash = std.mem.lastIndexOf(u8, path, "/") orelse return error.InvalidPath;
-    const parent_path = path[0..last_slash];
-    const key_escaped = path[last_slash + 1 ..];
-    const key = unescape(allocator, key_escaped) catch return error.InvalidPath;
-    defer allocator.free(key);
-
-    return addValueAtPath(allocator, doc, if (parent_path.len == 0) "" else parent_path, key, value);
-}
-
-fn addValueAtPath(allocator: std.mem.Allocator, doc: Value, parent_path: []const u8, key: []const u8, value: Value) PatchError!Value {
-    if (parent_path.len == 0) {
-        // Add to root
-        switch (doc) {
-            .obj => |obj| {
-                var members: std.ArrayList(Member) = .empty;
-                errdefer members.deinit(allocator);
-                for (obj) |m| {
-                    try members.append(allocator, .{ .k = try allocator.dupe(u8, m.k), .v = try cloneValue(allocator, m.v) });
+    fn applyOperation(self: *Patcher, op: Operation) PatchError!void {
+        switch (op.op) {
+            .add => try self.addCopy(op.path, op.value orelse return error.InvalidPatch),
+            .remove => {
+                const removed = try self.take(op.path);
+                freeValue(self.allocator, removed);
+            },
+            .replace => {
+                const value = op.value orelse return error.InvalidPatch;
+                const target = try self.find(op.path);
+                const in_array = op.path.len > 0 and (try self.locate(op.path)).parent.* == .arr;
+                if (!in_array) return self.addCopy(op.path, value);
+                try self.charge(value, op.path);
+                const copy = try value_mod.clone(self.allocator, value);
+                freeValue(self.allocator, target.*);
+                target.* = copy;
+            },
+            .move => {
+                const from = op.from orelse return error.InvalidPatch;
+                if (std.mem.eql(u8, from, op.path)) {
+                    _ = try self.find(from);
+                    return;
                 }
-                try members.append(allocator, .{ .k = try allocator.dupe(u8, key), .v = try cloneValue(allocator, value) });
-                return .{ .obj = try members.toOwnedSlice(allocator) };
+                const moved = try self.take(from);
+                errdefer freeValue(self.allocator, moved);
+                _ = try self.measure(moved, op.path);
+                try self.put(op.path, moved);
+            },
+            .copy => {
+                const from = op.from orelse return error.InvalidPatch;
+                const source = try self.find(from);
+                try self.addCopy(op.path, source.*);
+            },
+            .@"test" => {
+                const expected = op.value orelse return error.InvalidPatch;
+                const actual = try self.find(op.path);
+                if (!try self.equal(actual.*, expected)) return error.TestFailed;
+            },
+        }
+    }
+
+    fn step(self: *Patcher, count: usize) error{LimitExceeded}!void {
+        self.steps +|= count;
+        if (self.steps > self.options.max_steps) return error.LimitExceeded;
+    }
+
+    const Size = struct { nodes: usize = 0, bytes: usize = 0 };
+
+    /// The size of `value`, which must not be too deep for `path`.
+    fn measure(self: *Patcher, value: Value, path: []const u8) error{LimitExceeded}!Size {
+        var size: Size = .{};
+        try self.measureInto(&size, value, 1 + std.mem.count(u8, path, "/"));
+        return size;
+    }
+
+    fn measureInto(self: *Patcher, size: *Size, value: Value, depth: usize) error{LimitExceeded}!void {
+        try self.step(1);
+        size.nodes += 1;
+        switch (value) {
+            .null, .bool => {},
+            .num => |n| size.bytes += n.lexeme.len + n.digits.len,
+            .str => |s| size.bytes += s.len,
+            .arr => |arr| {
+                if (depth > self.options.max_depth) return error.LimitExceeded;
+                for (arr) |item| try self.measureInto(size, item, depth + 1);
+            },
+            .obj => |obj| {
+                if (depth > self.options.max_depth) return error.LimitExceeded;
+                for (obj) |m| {
+                    size.bytes += m.k.len;
+                    try self.measureInto(size, m.v, depth + 1);
+                }
+            },
+        }
+    }
+
+    /// Count a copy of `value` that is added at `path`.
+    fn charge(self: *Patcher, value: Value, path: []const u8) error{LimitExceeded}!void {
+        const size = try self.measure(value, path);
+        self.added_nodes += size.nodes;
+        self.added_bytes += size.bytes;
+        if (self.added_nodes > self.options.max_nodes) return error.LimitExceeded;
+        if (self.added_bytes > self.options.max_bytes) return error.LimitExceeded;
+    }
+
+    fn addCopy(self: *Patcher, path: []const u8, value: Value) PatchError!void {
+        try self.charge(value, path);
+        const copy = try value_mod.clone(self.allocator, value);
+        errdefer freeValue(self.allocator, copy);
+        try self.put(path, copy);
+    }
+
+    /// The value at a path
+    fn find(self: *Patcher, path: []const u8) PatchError!*Value {
+        if (path.len == 0) return &self.root;
+        const location = try self.locate(path);
+        return self.child(location);
+    }
+
+    fn locate(self: *Patcher, path: []const u8) PatchError!Location {
+        if (path.len == 0 or path[0] != '/') return error.InvalidPath;
+        var parent = &self.root;
+        var tokens = std.mem.splitScalar(u8, path[1..], '/');
+        var token = tokens.first();
+        while (tokens.next()) |next| : (token = next) {
+            parent = try self.child(.{ .parent = parent, .token = token });
+        }
+        return .{ .parent = parent, .token = token };
+    }
+
+    fn child(self: *Patcher, location: Location) PatchError!*Value {
+        switch (location.parent.*) {
+            .obj => |obj| {
+                const i = try self.findMember(obj, location.token, 0) orelse return error.PathNotFound;
+                return &obj[i].v;
             },
             .arr => |arr| {
-                var items: std.ArrayList(Value) = .empty;
-                errdefer items.deinit(allocator);
-                if (std.mem.eql(u8, key, "-")) {
-                    // Append to end
-                    for (arr) |item| {
-                        try items.append(allocator, try cloneValue(allocator, item));
-                    }
-                    try items.append(allocator, try cloneValue(allocator, value));
-                } else {
-                    const idx = std.fmt.parseInt(usize, key, 10) catch return error.InvalidPath;
-                    if (idx > arr.len) return error.PathNotFound;
-                    for (arr, 0..) |item, i| {
-                        if (i == idx) {
-                            try items.append(allocator, try cloneValue(allocator, value));
-                        }
-                        try items.append(allocator, try cloneValue(allocator, item));
-                    }
-                    if (idx == arr.len) {
-                        try items.append(allocator, try cloneValue(allocator, value));
-                    }
-                }
-                return .{ .arr = try items.toOwnedSlice(allocator) };
+                const i = pointer_mod.parseIndex(location.token) orelse return error.InvalidPath;
+                if (i >= arr.len) return error.PathNotFound;
+                return &arr[i];
             },
             else => return error.PathNotFound,
         }
     }
 
-    // Navigate to parent and add there
-    return modifyAtPath(allocator, doc, parent_path, key, value, .add);
-}
-
-const ModifyOp = enum { add, remove };
-
-fn modifyAtPath(allocator: std.mem.Allocator, doc: Value, path: []const u8, key: []const u8, value: ?Value, op: ModifyOp) PatchError!Value {
-    if (path.len == 0 or path[0] != '/') {
-        // At target
-        return doModify(allocator, doc, key, value, op);
+    /// The first member from `start` on that a reference token names
+    fn findMember(self: *Patcher, obj: []const Member, token: []const u8, start: usize) PatchError!?usize {
+        for (obj[start..], start..) |m, i| {
+            // Names of other lengths differ at once; an escape makes them shorter.
+            try self.step(if (m.k.len <= token.len) 1 + m.k.len / 16 else 1);
+            if (pointer_mod.tokenEqualsKey(token, m.k) catch return error.InvalidPath) return i;
+        }
+        return null;
     }
 
-    // Parse next token
-    const rest = path[1..];
-    const end = std.mem.indexOf(u8, rest, "/") orelse rest.len;
-    const token_escaped = rest[0..end];
-    const token = unescape(allocator, token_escaped) catch return error.InvalidPath;
-    defer allocator.free(token);
-    const remaining = if (end < rest.len) rest[end..] else "";
-
-    switch (doc) {
-        .obj => |obj| {
-            var members: std.ArrayList(Member) = .empty;
-            errdefer members.deinit(allocator);
-            var found = false;
-            for (obj) |m| {
-                if (std.mem.eql(u8, m.k, token)) {
-                    found = true;
-                    const new_val = try modifyAtPath(allocator, m.v, remaining, key, value, op);
-                    try members.append(allocator, .{ .k = try allocator.dupe(u8, m.k), .v = new_val });
-                } else {
-                    try members.append(allocator, .{ .k = try allocator.dupe(u8, m.k), .v = try cloneValue(allocator, m.v) });
-                }
-            }
-            if (!found) return error.PathNotFound;
-            return .{ .obj = try members.toOwnedSlice(allocator) };
-        },
-        .arr => |arr| {
-            const idx = std.fmt.parseInt(usize, token, 10) catch return error.InvalidPath;
-            if (idx >= arr.len) return error.PathNotFound;
-            var items: std.ArrayList(Value) = .empty;
-            errdefer items.deinit(allocator);
-            for (arr, 0..) |item, i| {
-                if (i == idx) {
-                    const new_val = try modifyAtPath(allocator, item, remaining, key, value, op);
-                    try items.append(allocator, new_val);
-                } else {
-                    try items.append(allocator, try cloneValue(allocator, item));
-                }
-            }
-            return .{ .arr = try items.toOwnedSlice(allocator) };
-        },
-        else => return error.PathNotFound,
-    }
-}
-
-fn doModify(allocator: std.mem.Allocator, doc: Value, key: []const u8, value: ?Value, op: ModifyOp) PatchError!Value {
-    switch (doc) {
-        .obj => |obj| {
-            var members: std.ArrayList(Member) = .empty;
-            errdefer members.deinit(allocator);
-            var found = false;
-            for (obj) |m| {
-                if (std.mem.eql(u8, m.k, key)) {
-                    found = true;
-                    if (op == .add) {
-                        // Replace existing
-                        try members.append(allocator, .{ .k = try allocator.dupe(u8, m.k), .v = try cloneValue(allocator, value.?) });
-                    }
-                    // For remove, just skip this member
-                } else {
-                    try members.append(allocator, .{ .k = try allocator.dupe(u8, m.k), .v = try cloneValue(allocator, m.v) });
-                }
-            }
-            if (!found) {
-                if (op == .add) {
-                    try members.append(allocator, .{ .k = try allocator.dupe(u8, key), .v = try cloneValue(allocator, value.?) });
-                } else {
-                    return error.PathNotFound;
-                }
-            }
-            return .{ .obj = try members.toOwnedSlice(allocator) };
-        },
-        .arr => |arr| {
-            var items: std.ArrayList(Value) = .empty;
-            errdefer items.deinit(allocator);
-            if (std.mem.eql(u8, key, "-")) {
-                if (op == .add) {
-                    for (arr) |item| {
-                        try items.append(allocator, try cloneValue(allocator, item));
-                    }
-                    try items.append(allocator, try cloneValue(allocator, value.?));
-                } else {
-                    return error.InvalidPath;
-                }
+    /// Add `value`, or replace a member with it. It belongs to the document
+    /// unless there is an error.
+    fn put(self: *Patcher, path: []const u8, value: Value) PatchError!void {
+        if (path.len == 0) {
+            freeValue(self.allocator, self.root);
+            self.root = value;
+            return;
+        }
+        const location = try self.locate(path);
+        const token = location.token;
+        switch (location.parent.*) {
+            .obj => |obj| if (try self.findMember(obj, token, 0)) |i| {
+                try self.removeMembers(location, i + 1);
+                const member = &location.parent.obj[i];
+                freeValue(self.allocator, member.v);
+                member.v = value;
             } else {
-                const idx = std.fmt.parseInt(usize, key, 10) catch return error.InvalidPath;
-                if (op == .remove) {
-                    if (idx >= arr.len) return error.PathNotFound;
-                    for (arr, 0..) |item, i| {
-                        if (i != idx) {
-                            try items.append(allocator, try cloneValue(allocator, item));
-                        }
-                    }
-                } else {
-                    if (idx > arr.len) return error.PathNotFound;
-                    for (arr, 0..) |item, i| {
-                        if (i == idx) {
-                            try items.append(allocator, try cloneValue(allocator, value.?));
-                        }
-                        try items.append(allocator, try cloneValue(allocator, item));
-                    }
-                    if (idx == arr.len) {
-                        try items.append(allocator, try cloneValue(allocator, value.?));
-                    }
-                }
-            }
-            return .{ .arr = try items.toOwnedSlice(allocator) };
-        },
-        else => return error.PathNotFound,
-    }
-}
-
-/// Remove a value at the specified path
-fn removeValue(allocator: std.mem.Allocator, doc: Value, path: []const u8) PatchError!Value {
-    if (path.len == 0) return error.InvalidPath; // Can't remove root
-    if (path[0] != '/') return error.InvalidPath;
-
-    const last_slash = std.mem.lastIndexOf(u8, path, "/") orelse return error.InvalidPath;
-    const parent_path = path[0..last_slash];
-    const key_escaped = path[last_slash + 1 ..];
-    const key = unescape(allocator, key_escaped) catch return error.InvalidPath;
-    defer allocator.free(key);
-
-    if (parent_path.len == 0) {
-        return doModify(allocator, doc, key, null, .remove);
-    }
-    return modifyAtPath(allocator, doc, parent_path, key, null, .remove);
-}
-
-/// Unescape a JSON Pointer token
-fn unescape(allocator: std.mem.Allocator, token: []const u8) ![]u8 {
-    var result: std.ArrayList(u8) = .empty;
-    errdefer result.deinit(allocator);
-
-    var i: usize = 0;
-    while (i < token.len) {
-        if (token[i] == '~') {
-            if (i + 1 >= token.len) return error.InvalidPath;
-            if (token[i + 1] == '0') {
-                try result.append(allocator, '~');
-                i += 2;
-            } else if (token[i + 1] == '1') {
-                try result.append(allocator, '/');
-                i += 2;
-            } else {
-                return error.InvalidPath;
-            }
-        } else {
-            try result.append(allocator, token[i]);
-            i += 1;
+                const key = pointer_mod.unescape(token, self.allocator) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidPointer => return error.InvalidPath,
+                };
+                errdefer self.allocator.free(key);
+                self.added_bytes += key.len;
+                if (self.added_bytes > self.options.max_bytes) return error.LimitExceeded;
+                try self.step(obj.len / 8);
+                const members = try self.allocator.realloc(obj, obj.len + 1);
+                members[obj.len] = .{ .k = key, .v = value };
+                location.parent.* = .{ .obj = members };
+            },
+            .arr => |arr| {
+                const i = if (std.mem.eql(u8, token, "-"))
+                    arr.len
+                else
+                    pointer_mod.parseIndex(token) orelse return error.InvalidPath;
+                if (i > arr.len) return error.PathNotFound;
+                try self.step(arr.len / 8 + (arr.len - i));
+                const items = try self.allocator.realloc(arr, arr.len + 1);
+                @memmove(items[i + 1 ..], items[i..arr.len]);
+                items[i] = value;
+                location.parent.* = .{ .arr = items };
+            },
+            else => return error.PathNotFound,
         }
     }
 
-    return result.toOwnedSlice(allocator);
-}
-
-/// Deep clone a Value
-fn cloneValue(allocator: std.mem.Allocator, value: Value) PatchError!Value {
-    switch (value) {
-        .null => return .null,
-        .bool => |b| return .{ .bool = b },
-        .num => |n| return .{ .num = .{
-            .lexeme = try allocator.dupe(u8, n.lexeme),
-            .sign = n.sign,
-            .digits = try allocator.dupe(u8, n.digits),
-            .exp10 = n.exp10,
-        } },
-        .str => |s| return .{ .str = try allocator.dupe(u8, s) },
-        .arr => |arr| {
-            var items: std.ArrayList(Value) = .empty;
-            errdefer items.deinit(allocator);
-            for (arr) |item| {
-                try items.append(allocator, try cloneValue(allocator, item));
-            }
-            return .{ .arr = try items.toOwnedSlice(allocator) };
-        },
-        .obj => |obj| {
-            var members: std.ArrayList(Member) = .empty;
-            errdefer members.deinit(allocator);
-            for (obj) |m| {
-                try members.append(allocator, .{
-                    .k = try allocator.dupe(u8, m.k),
-                    .v = try cloneValue(allocator, m.v),
-                });
-            }
-            return .{ .obj = try members.toOwnedSlice(allocator) };
-        },
+    /// Remove the value at a path and return it.
+    fn take(self: *Patcher, path: []const u8) PatchError!Value {
+        const location = try self.locate(path);
+        switch (location.parent.*) {
+            .obj => |obj| {
+                const first = try self.findMember(obj, location.token, 0) orelse return error.PathNotFound;
+                const value = obj[first].v;
+                obj[first].v = .null;
+                errdefer freeValue(self.allocator, value);
+                try self.removeMembers(location, first);
+                return value;
+            },
+            .arr => |arr| {
+                const i = pointer_mod.parseIndex(location.token) orelse return error.InvalidPath;
+                if (i >= arr.len) return error.PathNotFound;
+                try self.step(arr.len / 8 + (arr.len - i));
+                const value = arr[i];
+                @memmove(arr[i .. arr.len - 1], arr[i + 1 ..]);
+                arr[arr.len - 1] = .null;
+                errdefer freeValue(self.allocator, value);
+                location.parent.* = .{ .arr = try self.allocator.realloc(arr, arr.len - 1) };
+                return value;
+            },
+            else => return error.PathNotFound,
+        }
     }
-}
 
-/// Free a cloned Value
-pub fn freeValue(allocator: std.mem.Allocator, value: Value) void {
-    switch (value) {
-        .null, .bool => {},
-        .num => |n| {
-            allocator.free(n.lexeme);
-            if (n.digits.ptr != n.lexeme.ptr) {
-                allocator.free(n.digits);
+    /// Remove all members with the name of the location from `start` on.
+    /// There is more than one if the parser allowed it.
+    fn removeMembers(self: *Patcher, location: Location, start: usize) PatchError!void {
+        const obj = location.parent.obj;
+        var count: usize = 0;
+        var next = start;
+        while (try self.findMember(obj, location.token, next)) |i| : (next = i + 1) count += 1;
+        if (count == 0) return;
+
+        try self.step(obj.len / 8);
+        const members = try self.allocator.alloc(Member, obj.len - count);
+        var kept: usize = 0;
+        for (obj, 0..) |m, i| {
+            if (i >= start and (pointer_mod.tokenEqualsKey(location.token, m.k) catch false)) {
+                value_mod.freeMember(self.allocator, m);
+            } else {
+                members[kept] = m;
+                kept += 1;
             }
-        },
-        .str => |s| allocator.free(s),
-        .arr => |arr| {
-            for (arr) |item| {
-                freeValue(allocator, item);
-            }
-            allocator.free(arr);
-        },
-        .obj => |obj| {
-            for (obj) |m| {
-                allocator.free(m.k);
-                freeValue(allocator, m.v);
-            }
-            allocator.free(obj);
-        },
+        }
+        self.allocator.free(obj);
+        location.parent.* = .{ .obj = members };
     }
-}
+
+    fn equal(self: *Patcher, a: Value, b: Value) error{LimitExceeded}!bool {
+        try self.step(1);
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+        switch (a) {
+            .null => return true,
+            .bool => |v| return v == b.bool,
+            .num => |n| {
+                try self.step(@min(n.digits.len, b.num.digits.len) / 16);
+                return number_mod.compare(n, b.num) == 0;
+            },
+            .str => |s| {
+                try self.step(s.len / 16);
+                return std.mem.eql(u8, s, b.str);
+            },
+            .arr => |arr| {
+                if (arr.len != b.arr.len) return false;
+                for (arr, b.arr) |x, y| if (!try self.equal(x, y)) return false;
+                return true;
+            },
+            .obj => |obj| {
+                if (obj.len != b.obj.len) return false;
+                for (obj, 0..) |m, i| {
+                    const other = try self.findKey(b.obj, m.k, i) orelse return false;
+                    if (!try self.equal(m.v, other)) return false;
+                }
+                return true;
+            },
+        }
+    }
+
+    /// The value of the member `key`, which is likely at `guess`
+    fn findKey(self: *Patcher, obj: []const Member, key: []const u8, guess: usize) error{LimitExceeded}!?Value {
+        for (0..obj.len) |i| {
+            const m = obj[(guess + i) % obj.len];
+            try self.step(if (m.k.len == key.len) 1 + key.len / 16 else 1);
+            if (std.mem.eql(u8, m.k, key)) return m.v;
+        }
+        return null;
+    }
+};
+
+/// Free a value returned by a function of this module
+pub const freeValue = value_mod.free;
 
 /// Parse a patch document from JSON
 pub fn parsePatch(allocator: std.mem.Allocator, patch_doc: Value) PatchError![]Operation {
@@ -485,7 +448,7 @@ fn diffValues(allocator: std.mem.Allocator, ops: *std.ArrayList(Operation), path
         try ops.append(allocator, .{
             .op = .replace,
             .path = try allocator.dupe(u8, path),
-            .value = try cloneValue(allocator, to),
+            .value = try value_mod.clone(allocator, to),
         });
         return;
     }
@@ -508,7 +471,7 @@ fn diffValues(allocator: std.mem.Allocator, ops: *std.ArrayList(Operation), path
                 try ops.append(allocator, .{
                     .op = .replace,
                     .path = try allocator.dupe(u8, path),
-                    .value = try cloneValue(allocator, to),
+                    .value = try value_mod.clone(allocator, to),
                 });
             }
         },
@@ -550,7 +513,7 @@ fn diffArrays(allocator: std.mem.Allocator, ops: *std.ArrayList(Operation), path
             try ops.append(allocator, .{
                 .op = .add,
                 .path = elem_path,
-                .value = try cloneValue(allocator, to[i]),
+                .value = try value_mod.clone(allocator, to[i]),
             });
         }
     }
@@ -601,7 +564,7 @@ fn diffObjects(allocator: std.mem.Allocator, ops: *std.ArrayList(Operation), pat
             try ops.append(allocator, .{
                 .op = .add,
                 .path = member_path,
-                .value = try cloneValue(allocator, tm.v),
+                .value = try value_mod.clone(allocator, tm.v),
             });
         }
     }
@@ -715,7 +678,7 @@ pub fn patchToValue(allocator: std.mem.Allocator, ops: []const Operation) PatchE
         if (op.value) |val| {
             try members.append(allocator, .{
                 .k = try allocator.dupe(u8, "value"),
-                .v = try cloneValue(allocator, val),
+                .v = try value_mod.clone(allocator, val),
             });
         }
 
@@ -742,12 +705,12 @@ pub fn patchToValue(allocator: std.mem.Allocator, ops: []const Operation) PatchE
 pub fn mergePatch(allocator: std.mem.Allocator, target: Value, patch: Value) PatchError!Value {
     // If patch is not an object, it replaces the target entirely
     if (patch != .obj) {
-        return try cloneValue(allocator, patch);
+        return try value_mod.clone(allocator, patch);
     }
 
     // Start with target (clone if object, otherwise start with empty object)
     var result: Value = if (target == .obj)
-        try cloneValue(allocator, target)
+        try value_mod.clone(allocator, target)
     else
         .{ .obj = &.{} };
     errdefer freeValue(allocator, result);
@@ -763,7 +726,7 @@ pub fn mergePatch(allocator: std.mem.Allocator, target: Value, patch: Value) Pat
             const merged = if (existing) |e|
                 try mergePatch(allocator, e.v, patch_member.v)
             else
-                try cloneValue(allocator, patch_member.v);
+                try value_mod.clone(allocator, patch_member.v);
             errdefer freeValue(allocator, merged);
 
             result = try setKey(allocator, result, patch_member.k, merged);
@@ -783,7 +746,7 @@ fn findMember(obj: []const Member, key: []const u8) ?*const Member {
 
 /// Remove a key from an object, returning a new object
 fn removeKey(allocator: std.mem.Allocator, obj: Value, key: []const u8) PatchError!Value {
-    if (obj != .obj) return try cloneValue(allocator, obj);
+    if (obj != .obj) return try value_mod.clone(allocator, obj);
 
     var members: std.ArrayList(Member) = .empty;
     errdefer members.deinit(allocator);
@@ -792,7 +755,7 @@ fn removeKey(allocator: std.mem.Allocator, obj: Value, key: []const u8) PatchErr
         if (!std.mem.eql(u8, m.k, key)) {
             try members.append(allocator, .{
                 .k = try allocator.dupe(u8, m.k),
-                .v = try cloneValue(allocator, m.v),
+                .v = try value_mod.clone(allocator, m.v),
             });
         }
     }
@@ -838,7 +801,7 @@ fn setKey(allocator: std.mem.Allocator, obj: Value, key: []const u8, value: Valu
         } else {
             try members.append(allocator, .{
                 .k = try allocator.dupe(u8, m.k),
-                .v = try cloneValue(allocator, m.v),
+                .v = try value_mod.clone(allocator, m.v),
             });
         }
     }
@@ -1502,4 +1465,144 @@ test "ASR-017 mergePatch under OOM sweep does not double-free" {
         try std.testing.expect(!guard.double_free_detected);
         _ = guard.drainLeaks();
     }
+}
+
+fn parseTestValue(arena: *std.heap.ArenaAllocator, text: []const u8) !Value {
+    var err = json.ParseError.init();
+    const doc = try json.parse(arena.allocator(), text, .{}, &err);
+    return doc.root;
+}
+
+/// Applies the patch with an allocator that reports leaks.
+fn expectPatched(expected: PatchError![]const u8, document: []const u8, patch: []const u8) !void {
+    const allocator = std.testing.allocator;
+    errdefer std.debug.print("{s} to {s}\n", .{ patch[0..@min(patch.len, 200)], document[0..@min(document.len, 80)] });
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const doc = try parseTestValue(&arena, document);
+    const ops = try parsePatch(arena.allocator(), try parseTestValue(&arena, patch));
+    if (expected) |text| {
+        const result = try apply(allocator, doc, ops);
+        defer freeValue(allocator, result);
+        const written = try json.stringify(allocator, result);
+        defer allocator.free(written);
+        try std.testing.expectEqualStrings(text, written);
+    } else |err| {
+        try std.testing.expectError(err, apply(allocator, doc, ops));
+    }
+    // The document never changes.
+    const before = try parseTestValue(&arena, document);
+    try std.testing.expect(doc.eql(before));
+}
+
+test "copies of the document cannot grow without limit" {
+    const allocator = std.testing.allocator;
+    var patch: std.ArrayList(u8) = .empty;
+    defer patch.deinit(allocator);
+    try patch.append(allocator, '[');
+    for (0..20) |i| {
+        try patch.print(allocator, "{s}{{\"op\":\"copy\",\"from\":\"\",\"path\":\"/{d}\"}}", .{ if (i == 0) "" else ",", i });
+    }
+    try patch.append(allocator, ']');
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const doc = try parseTestValue(&arena, "{\"a\":1}");
+    const ops = try parsePatch(arena.allocator(), try parseTestValue(&arena, patch.items));
+    try std.testing.expectError(error.LimitExceeded, @as(anyerror!Value, apply(allocator, doc, ops)));
+}
+
+test "failed operations free everything" {
+    const doc = "{\"a\":[1,{\"b\":\"text\"}],\"c\":2}";
+    for ([_][]const u8{
+        "[{\"op\":\"remove\",\"path\":\"/none\"}]",
+        "[{\"op\":\"remove\",\"path\":\"/a/1/none\"}]",
+        "[{\"op\":\"remove\",\"path\":\"/a/7\"}]",
+        "[{\"op\":\"replace\",\"path\":\"/a/7\",\"value\":0}]",
+        "[{\"op\":\"add\",\"path\":\"/none/x\",\"value\":0}]",
+        "[{\"op\":\"add\",\"path\":\"/a/3\",\"value\":0}]",
+        "[{\"op\":\"add\",\"path\":\"/c/x\",\"value\":0}]",
+        "[{\"op\":\"copy\",\"from\":\"/c\",\"path\":\"/a/1/x/y\"}]",
+        "[{\"op\":\"move\",\"from\":\"/a\",\"path\":\"/a/1/x\"}]",
+        "[{\"op\":\"add\",\"path\":\"/d\",\"value\":[1,2]},{\"op\":\"test\",\"path\":\"/none\",\"value\":0}]",
+    }) |patch| {
+        try expectPatched(error.PathNotFound, doc, patch);
+    }
+}
+
+fn applyUnderTest(allocator: std.mem.Allocator, doc: Value, ops: []const Operation) !void {
+    freeValue(allocator, try apply(allocator, doc, ops));
+}
+
+test "patching frees everything when memory runs out" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const doc = try parseTestValue(&arena, "{\"a\":[1,{\"b\":\"text\"}],\"c\":2,\"d\":null}");
+    const ops = try parsePatch(arena.allocator(), try parseTestValue(&arena,
+        \\[{"op":"add","path":"/a/1/~0x","value":{"y":[1.5]}},
+        \\ {"op":"copy","from":"/a","path":"/e"},
+        \\ {"op":"move","from":"/a/0","path":"/f"},
+        \\ {"op":"replace","path":"/c","value":"z"},
+        \\ {"op":"remove","path":"/e/1"}]
+    ));
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, applyUnderTest, .{ doc, ops });
+}
+
+test "operations at the root work like below it" {
+    try expectPatched("{\"a\":2}", "{\"a\":1}", "[{\"op\":\"add\",\"path\":\"/a\",\"value\":2}]");
+    try expectPatched("{\"p\":1}", "{}",
+        \\[{"op":"add","path":"/p","value":1},{"op":"copy","from":"/p","path":"/p"},
+        \\ {"op":"move","from":"/p","path":"/p"},{"op":"test","path":"/p","value":1.0}]
+    );
+    try expectPatched("{\"b\":1}", "{\"a\":1,\"b\":2}", "[{\"op\":\"move\",\"from\":\"/a\",\"path\":\"/b\"}]");
+    try expectPatched("{}", "[1]", "[{\"op\":\"replace\",\"path\":\"\",\"value\":{}}]");
+    try expectPatched("{\"\":{\"\":2}}", "{\"\":{}}", "[{\"op\":\"add\",\"path\":\"//\",\"value\":2}]");
+    try expectPatched("[0,1,2,3]", "[1,9,3]",
+        \\[{"op":"add","path":"/0","value":0},{"op":"replace","path":"/2","value":2},
+        \\ {"op":"remove","path":"/3"},{"op":"add","path":"/-","value":3}]
+    );
+}
+
+test "array indexes are digits without leading zeros" {
+    for ([_][]const u8{ "01", "+1", "1_0", "-0", "", "99999999999999999999999" }) |index| {
+        var buf: [100]u8 = undefined;
+        const patch = try std.fmt.bufPrint(&buf, "[{{\"op\":\"remove\",\"path\":\"/{s}\"}}]", .{index});
+        try expectPatched(error.InvalidPath, "[0,1,2,3,4,5,6,7,8,9,10]", patch);
+    }
+}
+
+test "limits of a patch" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const doc = try parseTestValue(&arena, "{\"a\":[\"0123456789\",[[1]]],\"b\":{}}");
+    const ops = try parsePatch(arena.allocator(), try parseTestValue(&arena,
+        \\[{"op":"copy","from":"/a","path":"/b/cc"},{"op":"add","path":"/d","value":[true]},{"op":"test","path":"/d","value":[true]}]
+    ));
+    const enough: ApplyOptions = .{ .max_nodes = 7, .max_bytes = 15, .max_depth = 5, .max_steps = 1000 };
+    freeValue(allocator, try applyWithOptions(allocator, doc, ops, enough));
+    var less = [_]ApplyOptions{enough} ** 4;
+    less[0].max_nodes = 6;
+    less[1].max_bytes = 14;
+    less[2].max_depth = 4;
+    less[3].max_steps = 15;
+    for (less) |options| {
+        try std.testing.expectError(error.LimitExceeded, applyWithOptions(allocator, doc, ops, options));
+    }
+}
+
+test "names that occur twice are treated as one" {
+    var members = [_]Member{
+        .{ .k = "a", .v = .{ .bool = true } },
+        .{ .k = "b", .v = .null },
+        .{ .k = "a", .v = .{ .bool = false } },
+    };
+    const doc: Value = .{ .obj = &members };
+    const allocator = std.testing.allocator;
+    const set = try apply(allocator, doc, &.{.{ .op = .replace, .path = "/a", .value = .null }});
+    defer freeValue(allocator, set);
+    try std.testing.expectEqual(@as(usize, 2), set.obj.len);
+    const removed = try apply(allocator, doc, &.{.{ .op = .remove, .path = "/a" }});
+    defer freeValue(allocator, removed);
+    try std.testing.expectEqual(@as(usize, 1), removed.obj.len);
+    try std.testing.expectEqualStrings("b", removed.obj[0].k);
 }

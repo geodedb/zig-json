@@ -66,7 +66,7 @@ pub fn evaluate(root: Value, ptr: []const u8) ?Value {
 /// token actually contains a `~` does it walk the escape sequences. A malformed
 /// escape (trailing `~` or `~` followed by anything other than `0`/`1`) yields
 /// `error.InvalidPointer`.
-fn tokenEqualsKey(token: []const u8, key: []const u8) !bool {
+pub fn tokenEqualsKey(token: []const u8, key: []const u8) !bool {
     // Fast path: no escapes -- a direct byte comparison.
     if (std.mem.indexOfScalar(u8, token, '~') == null) {
         return std.mem.eql(u8, token, key);
@@ -95,6 +95,35 @@ fn tokenEqualsKey(token: []const u8, key: []const u8) !bool {
     }
 
     return ki == key.len;
+}
+
+/// The array index that a reference token stands for: digits without leading
+/// zeros.
+pub fn parseIndex(token: []const u8) ?usize {
+    if (token.len == 0 or (token.len > 1 and token[0] == '0')) return null;
+    for (token) |c| if (!std.ascii.isDigit(c)) return null;
+    return std.fmt.parseInt(usize, token, 10) catch null;
+}
+
+/// The key that a reference token stands for (~0 -> ~, ~1 -> /)
+pub fn unescape(token: []const u8, a: std.mem.Allocator) error{ OutOfMemory, InvalidPointer }![]u8 {
+    const key = try a.alloc(u8, token.len - std.mem.count(u8, token, "~"));
+    errdefer a.free(key);
+    var i: usize = 0;
+    for (key) |*c| {
+        c.* = token[i];
+        i += 1;
+        if (c.* != '~') continue;
+        if (i == token.len) return error.InvalidPointer;
+        c.* = switch (token[i]) {
+            '0' => '~',
+            '1' => '/',
+            else => return error.InvalidPointer,
+        };
+        i += 1;
+    }
+    if (i != token.len) return error.InvalidPointer;
+    return key;
 }
 
 /// Escape a key for use in a JSON Pointer (~ -> ~0, / -> ~1)
