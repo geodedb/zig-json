@@ -16,6 +16,7 @@ const json = @import("json.zig");
 const pointer_mod = @import("pointer.zig");
 const number_mod = @import("number.zig");
 const value_mod = @import("value.zig");
+const value_compare = @import("value_compare.zig");
 
 const Value = json.Value;
 const Member = json.Member;
@@ -128,12 +129,12 @@ const Patcher = struct {
             .@"test" => {
                 const expected = op.value orelse return error.InvalidPatch;
                 const actual = try self.find(op.path);
-                if (!try self.equal(actual.*, expected)) return error.TestFailed;
+                if (!try value_compare.eql(self, actual.*, expected)) return error.TestFailed;
             },
         }
     }
 
-    fn step(self: *Patcher, count: usize) error{LimitExceeded}!void {
+    pub fn step(self: *Patcher, count: u64) error{LimitExceeded}!void {
         self.steps +|= count;
         if (self.steps > self.options.max_steps) return error.LimitExceeded;
     }
@@ -322,46 +323,6 @@ const Patcher = struct {
         self.allocator.free(obj);
         location.parent.* = .{ .obj = members };
     }
-
-    fn equal(self: *Patcher, a: Value, b: Value) error{LimitExceeded}!bool {
-        try self.step(1);
-        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
-        switch (a) {
-            .null => return true,
-            .bool => |v| return v == b.bool,
-            .num => |n| {
-                try self.step(@min(n.digits.len, b.num.digits.len) / 16);
-                return number_mod.compare(n, b.num) == 0;
-            },
-            .str => |s| {
-                try self.step(s.len / 16);
-                return std.mem.eql(u8, s, b.str);
-            },
-            .arr => |arr| {
-                if (arr.len != b.arr.len) return false;
-                for (arr, b.arr) |x, y| if (!try self.equal(x, y)) return false;
-                return true;
-            },
-            .obj => |obj| {
-                if (obj.len != b.obj.len) return false;
-                for (obj, 0..) |m, i| {
-                    const other = try self.findKey(b.obj, m.k, i) orelse return false;
-                    if (!try self.equal(m.v, other)) return false;
-                }
-                return true;
-            },
-        }
-    }
-
-    /// The value of the member `key`, which is likely at `guess`
-    fn findKey(self: *Patcher, obj: []const Member, key: []const u8, guess: usize) error{LimitExceeded}!?Value {
-        for (0..obj.len) |i| {
-            const m = obj[(guess + i) % obj.len];
-            try self.step(if (m.k.len == key.len) 1 + key.len / 16 else 1);
-            if (std.mem.eql(u8, m.k, key)) return m.v;
-        }
-        return null;
-    }
 };
 
 /// Free a value returned by a function of this module
@@ -468,7 +429,10 @@ fn diffValues(allocator: std.mem.Allocator, ops: *std.ArrayList(Operation), path
             }
         },
         .num => {
-            if (number_mod.compare(from.num, to.num) != 0) {
+            // Nobody knows whether numbers with such exponents are equal.
+            const unknown = number_mod.split(from.num).saturated() and
+                !std.mem.eql(u8, from.num.lexeme, to.num.lexeme);
+            if (unknown or number_mod.compare(from.num, to.num) != 0) {
                 try appendOperation(allocator, ops, .replace, try allocator.dupe(u8, path), to);
             }
         },
@@ -524,11 +488,18 @@ fn diffObjects(allocator: std.mem.Allocator, ops: *std.ArrayList(Operation), pat
     const to_index = try value_mod.KeyIndex.init(allocator, to);
     defer to_index.deinit(allocator);
 
-    // Process keys in 'from'
-    for (from) |fm| {
+    // Process keys in 'from'. Of members with the same name the last one counts,
+    // and one operation changes them all.
+    for (from, 0..) |fm, from_i| {
+        if (from_index.findLast(fm.k) != from_i) continue;
         if (to_index.findLast(fm.k)) |i| {
             // Key exists in both - diff the values
             const member_path = try buildObjectPath(allocator, path, fm.k);
+            if (from_index.isRepeated(fm.k)) {
+                // A path into them would refer to the first one.
+                try appendOperation(allocator, ops, .replace, member_path, to[i].v);
+                continue;
+            }
             defer allocator.free(member_path);
             try diffValues(allocator, ops, member_path, fm.v, to[i].v);
         } else {
@@ -1406,4 +1377,86 @@ test "numbers with the same value do not differ" {
     try std.testing.expectEqual(@as(usize, 0), ops.len);
     const other = try diff(arena.allocator(), from, try parseTestValue(&arena, "[1,1e2,5e-1]"));
     try std.testing.expectEqual(@as(usize, 1), other.len);
+}
+
+const TestDocs = struct {
+    a: json.Document,
+    b: json.Document,
+
+    fn init(a: []const u8, b: []const u8) !TestDocs {
+        var err: json.ParseError = undefined;
+        const options: json.ParseOptions = .{ .unique_keys = false };
+        var first = try json.parse(std.testing.allocator, a, options, &err);
+        errdefer first.deinit();
+        return .{ .a = first, .b = try json.parse(std.testing.allocator, b, options, &err) };
+    }
+
+    fn deinit(self: *TestDocs) void {
+        self.a.deinit();
+        self.b.deinit();
+    }
+};
+
+test "SONNY-8483: the test operation compares like the validator" {
+    const a = std.testing.allocator;
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "{\"role\":\"user\",\"role\":\"admin\"}", "{\"role\":\"user\",\"role\":\"user\"}", false },
+        .{ "{\"role\":\"user\",\"role\":\"user\"}", "{\"role\":\"user\",\"admin\":true}", false },
+        .{ "{\"role\":\"user\",\"admin\":true}", "{\"role\":\"user\",\"role\":\"user\"}", false },
+        .{ "{\"a\":[1,{\"b\":2}],\"c\":3}", "{\"c\":3.0,\"a\":[1e0,{\"b\":2}]}", true },
+    }) |case| {
+        var docs = try TestDocs.init(case[0], case[1]);
+        defer docs.deinit();
+        const ops = [_]Operation{.{ .op = .@"test", .path = "", .value = docs.b.root }};
+        if (case[2]) {
+            freeValue(a, try apply(a, docs.a.root, &ops));
+        } else {
+            try std.testing.expectError(error.TestFailed, apply(a, docs.a.root, &ops));
+        }
+    }
+
+    // Nobody knows whether these numbers are equal.
+    var docs = try TestDocs.init("1e99999999998", "1e99999999999");
+    defer docs.deinit();
+    const ops = [_]Operation{.{ .op = .@"test", .path = "", .value = docs.b.root }};
+    try std.testing.expectError(error.LimitExceeded, apply(a, docs.a.root, &ops));
+}
+
+test "SONNY-8483: the test operation accepts large equal objects" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const members = try a.alloc(Member, 100_000);
+    for (members, 0..) |*m, i| m.* = .{ .k = try std.fmt.allocPrint(a, "{d}", .{i}), .v = .null };
+    const doc: Value = .{ .obj = members };
+    const ops = [_]Operation{.{ .op = .@"test", .path = "", .value = doc }};
+    _ = try applyWithOptions(a, doc, &ops, .{ .max_steps = 1_000_000 });
+}
+
+test "SONNY-8483: diff of objects with repeated names and of huge numbers" {
+    const a = std.testing.allocator;
+    for ([_][3][]const u8{
+        .{ "{\"a\":1,\"a\":2,\"b\":3}", "{\"b\":3}", "{\"b\":3}" },
+        .{ "{\"a\":1,\"a\":2}", "{\"a\":2}", "{\"a\":2}" },
+        .{ "{\"a\":1,\"a\":2}", "{\"a\":3}", "{\"a\":3}" },
+        .{ "{\"a\":{\"x\":1},\"a\":{\"x\":2}}", "{\"a\":{\"x\":3}}", "{\"a\":{\"x\":3}}" },
+        .{ "{\"b\":0}", "{\"b\":0,\"a\":1,\"a\":2}", "{\"b\":0,\"a\":2}" },
+        .{ "[1e99999999998]", "[1e99999999999]", "[1e99999999999]" },
+    }) |case| {
+        errdefer std.debug.print("{s} -> {s}\n", .{ case[0], case[1] });
+        var docs = try TestDocs.init(case[0], case[1]);
+        defer docs.deinit();
+        const ops = try diff(a, docs.a.root, docs.b.root);
+        defer freeDiffOperations(a, ops);
+        const result = try apply(a, docs.a.root, ops);
+        defer freeValue(a, result);
+        const text = try json.stringify(a, result);
+        defer a.free(text);
+        try std.testing.expectEqualStrings(case[2], text);
+    }
+    var docs = try TestDocs.init("[1e99999999999,1]", "[1e99999999999,1.0]");
+    defer docs.deinit();
+    const ops = try diff(a, docs.a.root, docs.b.root);
+    defer freeDiffOperations(a, ops);
+    try std.testing.expectEqual(0, ops.len);
 }
