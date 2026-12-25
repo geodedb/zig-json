@@ -94,6 +94,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `toValue` copies a `Value` as it is, calls `jsonMarshal`, applies all field
   options and normalizes integers, so that its result equals the parsed output
   of `encode` (SONNY-8483).
+- `unmarshal` copies any JSON value into fields of type `Value` and numbers into
+  fields of type `Number` (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

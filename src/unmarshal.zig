@@ -17,6 +17,7 @@ const json = @import("json.zig");
 const encode_mod = @import("encode.zig");
 const number_mod = @import("number.zig");
 const pointer = @import("pointer.zig");
+const value_mod = @import("value.zig");
 
 const Value = json.Value;
 const Member = json.Member;
@@ -173,6 +174,13 @@ pub fn free(comptime T: type, allocator: std.mem.Allocator, value: *T) void {
 fn fromValueInternal(comptime T: type, allocator: std.mem.Allocator, value: Value, opts: UnmarshalOptions) UnmarshalError!T {
     const info = @typeInfo(T);
 
+    // A copy, since the document can be freed before the result
+    if (T == Value) return cloneValue(allocator, value);
+    if (T == Number) {
+        if (value != .num) return error.TypeMismatch;
+        return (try cloneValue(allocator, value)).num;
+    }
+
     // Check for custom unmarshaler first
     if (comptime encode_mod.hasJsonUnmarshal(T)) {
         return T.jsonUnmarshal(allocator, value) catch |err| return if (@as(anyerror, err) == error.OutOfMemory) error.OutOfMemory else error.InvalidFormat;
@@ -265,10 +273,6 @@ fn fromValueInternal(comptime T: type, allocator: std.mem.Allocator, value: Valu
         },
 
         .@"struct" => |s| {
-            // Special case: json.Value - return as-is
-            if (T == Value) {
-                return value;
-            }
             if (value != .obj) return error.TypeMismatch;
             return unmarshalStruct(T, s, allocator, value.obj, opts);
         },
@@ -310,6 +314,14 @@ fn fromValueInternal(comptime T: type, allocator: std.mem.Allocator, value: Valu
 /// Internal unmarshaling with path tracking for detailed errors
 fn fromValueInternalWithPath(comptime T: type, allocator: std.mem.Allocator, value: Value, opts: UnmarshalOptions, path: []const u8) UnmarshalResult(T) {
     const info = @typeInfo(T);
+
+    if (T == Value or T == Number) {
+        if (fromValueInternal(T, allocator, value, opts)) |copy| return .{ .ok = copy } else |err| switch (err) {
+            error.OutOfMemory => return .{ .err = makePathError(allocator, path, .out_of_memory, "Out of memory", null, null) },
+            error.TypeMismatch => return .{ .err = makePathError(allocator, path, .type_mismatch, "Type mismatch", "number", valueTypeName(value)) },
+            else => return .{ .err = makePathError(allocator, path, .json_parse, "Nesting too deep", null, null) },
+        }
+    }
 
     // Check for custom unmarshaler first
     if (comptime encode_mod.hasJsonUnmarshal(T)) {
@@ -482,9 +494,6 @@ fn fromValueInternalWithPath(comptime T: type, allocator: std.mem.Allocator, val
         },
 
         .@"struct" => |s| {
-            if (T == Value) {
-                return .{ .ok = value };
-            }
             if (value != .obj) {
                 return .{ .err = makePathError(allocator, path, .type_mismatch, "Type mismatch", "object", valueTypeName(value)) };
             }
@@ -602,7 +611,7 @@ fn unmarshalStruct(
         if (unknown_list_initialized) {
             for (unknown_list.items) |m| {
                 allocator.free(m.k);
-                freeClonedValue(allocator, m.v);
+                value_mod.free(allocator, m.v);
             }
             unknown_list.deinit(allocator);
         }
@@ -688,7 +697,7 @@ fn unmarshalStruct(
         // Clean up if we collected but have no unknown field (shouldn't happen normally)
         for (unknown_list.items) |m| {
             allocator.free(m.k);
-            freeClonedValue(allocator, m.v);
+            value_mod.free(allocator, m.v);
         }
         unknown_list.deinit(allocator);
     }
@@ -796,111 +805,20 @@ fn assignUnknownMembers(comptime T: type, ptr: *T, members: []Member, allocator:
 /// `unknown` field. This bound prevents unbounded recursion / stack overflow.
 const max_clone_depth: usize = 512;
 
-/// Error returned for deep-clone recursion is folded into the existing JsonParse
-/// variant to avoid widening the public UnmarshalError set.
-const CloneError = std.mem.Allocator.Error || error{JsonParse};
+/// Copy a value for a field. Nesting that is too deep is folded into the
+/// existing JsonParse variant to avoid widening the public UnmarshalError set.
+fn cloneValue(allocator: std.mem.Allocator, value: Value) error{ OutOfMemory, JsonParse }!Value {
+    return value_mod.cloneBounded(allocator, value, max_clone_depth) catch |err| switch (err) {
+        error.OutOfMemory => |e| e,
+        error.DepthLimit => error.JsonParse,
+    };
+}
 
 /// Deep clone a Member (key and value)
-fn cloneMember(allocator: std.mem.Allocator, member: Member) CloneError!Member {
-    return cloneMemberDepth(allocator, member, 0);
-}
-
-fn cloneMemberDepth(allocator: std.mem.Allocator, member: Member, depth: usize) CloneError!Member {
+fn cloneMember(allocator: std.mem.Allocator, member: Member) error{ OutOfMemory, JsonParse }!Member {
     const k = try allocator.dupe(u8, member.k);
     errdefer allocator.free(k);
-    const v = try cloneValueDepth(allocator, member.v, depth);
-    return .{ .k = k, .v = v };
-}
-
-/// Free a cloned Value tree
-fn freeClonedValue(allocator: std.mem.Allocator, value: Value) void {
-    switch (value) {
-        .null, .bool => {},
-        .num => |n| {
-            // Free lexeme, and digits if it doesn't point into lexeme
-            const digits_ptr = @intFromPtr(n.digits.ptr);
-            const lexeme_ptr = @intFromPtr(n.lexeme.ptr);
-            const lexeme_end = lexeme_ptr + n.lexeme.len;
-            if (digits_ptr < lexeme_ptr or digits_ptr >= lexeme_end) {
-                allocator.free(n.digits);
-            }
-            allocator.free(n.lexeme);
-        },
-        .str => |s| allocator.free(s),
-        .arr => |arr| {
-            for (arr) |item| freeClonedValue(allocator, item);
-            allocator.free(arr);
-        },
-        .obj => |obj| {
-            for (obj) |m| {
-                allocator.free(m.k);
-                freeClonedValue(allocator, m.v);
-            }
-            allocator.free(obj);
-        },
-    }
-}
-
-/// Deep clone a Value tree
-fn cloneValue(allocator: std.mem.Allocator, value: Value) CloneError!Value {
-    return cloneValueDepth(allocator, value, 0);
-}
-
-fn cloneValueDepth(allocator: std.mem.Allocator, value: Value, depth: usize) CloneError!Value {
-    if (depth >= max_clone_depth) return error.JsonParse;
-    switch (value) {
-        .null => return .null,
-        .bool => |b| return .{ .bool = b },
-        .num => |n| {
-            const lexeme = try allocator.dupe(u8, n.lexeme);
-            // Digits often point into lexeme, need to adjust
-            const digits_ptr = @intFromPtr(n.digits.ptr);
-            const lexeme_ptr = @intFromPtr(n.lexeme.ptr);
-            const lexeme_end = lexeme_ptr + n.lexeme.len;
-            const digits = if (digits_ptr >= lexeme_ptr and digits_ptr < lexeme_end) blk: {
-                const offset = digits_ptr - lexeme_ptr;
-                break :blk lexeme[offset .. offset + n.digits.len];
-            } else try allocator.dupe(u8, n.digits);
-            return .{ .num = .{
-                .lexeme = lexeme,
-                .sign = n.sign,
-                .digits = digits,
-                .exp10 = n.exp10,
-            } };
-        },
-        .str => |s| return .{ .str = try allocator.dupe(u8, s) },
-        .arr => |arr| {
-            const items = try allocator.alloc(Value, arr.len);
-            // Free already-cloned siblings and the backing array if a deeper clone
-            // fails (e.g. depth bound hit) so partial clones never leak.
-            var built: usize = 0;
-            errdefer {
-                for (items[0..built]) |item| freeClonedValue(allocator, item);
-                allocator.free(items);
-            }
-            for (arr, 0..) |item, i| {
-                items[i] = try cloneValueDepth(allocator, item, depth + 1);
-                built = i + 1;
-            }
-            return .{ .arr = items };
-        },
-        .obj => |obj| {
-            const members = try allocator.alloc(Member, obj.len);
-            var built: usize = 0;
-            errdefer {
-                for (members[0..built]) |m| {
-                    allocator.free(m.k);
-                    freeClonedValue(allocator, m.v);
-                }
-                allocator.free(members);
-            }
-            for (obj, 0..) |m, i| {
-                members[i] = try cloneMemberDepth(allocator, m, depth + 1);
-                built = i + 1;
-            }
-            return .{ .obj = members };
-        },
-    }
+    return .{ .k = k, .v = try cloneValue(allocator, member.v) };
 }
 
 /// Try to unmarshal a JSON member into an inline struct field
@@ -1426,6 +1344,9 @@ fn usesOnlyDefaultStorage(comptime T: type, current: T, default: T) bool {
 fn freeInternal(comptime T: type, allocator: std.mem.Allocator, value: *T) void {
     const info = @typeInfo(T);
 
+    if (T == Value) return value_mod.free(allocator, value.*);
+    if (T == Number) return value_mod.free(allocator, .{ .num = value.* });
+
     switch (info) {
         .pointer => |ptr| {
             // SONNY-2443: a []const T or *const T field only promises that
@@ -1936,7 +1857,7 @@ test "unmarshal with unknown member capture" {
         // Free the cloned Member contents
         for (result.extra) |m| {
             std.testing.allocator.free(m.k);
-            freeClonedValue(std.testing.allocator, m.v);
+            value_mod.free(std.testing.allocator, m.v);
         }
         std.testing.allocator.free(result.extra);
     }
@@ -1983,7 +1904,7 @@ test "unmarshal with optional unknown member capture" {
         if (result1.extra) |e| {
             for (e) |m| {
                 std.testing.allocator.free(m.k);
-                freeClonedValue(std.testing.allocator, m.v);
+                value_mod.free(std.testing.allocator, m.v);
             }
             std.testing.allocator.free(e);
         }
@@ -2026,7 +1947,7 @@ test "unknown member capture round-trip" {
         std.testing.allocator.free(decoded.name);
         for (decoded.extra) |m| {
             std.testing.allocator.free(m.k);
-            freeClonedValue(std.testing.allocator, m.v);
+            value_mod.free(std.testing.allocator, m.v);
         }
         std.testing.allocator.free(decoded.extra);
     }
@@ -2183,7 +2104,7 @@ test "unmarshal with StringHashMap unknown capture" {
         var it = result.extra.iterator();
         while (it.next()) |entry| {
             std.testing.allocator.free(entry.key_ptr.*);
-            freeClonedValue(std.testing.allocator, entry.value_ptr.*);
+            value_mod.free(std.testing.allocator, entry.value_ptr.*);
         }
         var extra_copy = result.extra;
         extra_copy.deinit();
@@ -2576,4 +2497,36 @@ test "SONNY-2449: numeric decoding preserves every parser allocation failure" {
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{false});
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{true});
+}
+
+test "a field of type Value takes any JSON value" {
+    const allocator = std.testing.allocator;
+    const Holder = struct { v: Value };
+    for ([_][]const u8{
+        "{\"v\":\"hello\"}",                                                            "{\"v\":null}", "{\"v\":[1,{\"a\":-1.50}]}",
+        "{\"v\":{\"num\":{\"lexeme\":\"1\",\"sign\":1,\"digits\":\"1\",\"exp10\":0}}}",
+    }) |input| {
+        errdefer std.debug.print("{s}\n", .{input});
+        var holder = try unmarshal(Holder, allocator, input);
+        defer free(Holder, allocator, &holder);
+        const text = try json.stringify(allocator, holder.v);
+        defer allocator.free(text);
+        try std.testing.expectEqualStrings(input["{\"v\":".len .. input.len - 1], text);
+
+        var result = unmarshalWithInfo(Holder, allocator, input);
+        try std.testing.expect(result == .ok);
+        defer free(Holder, allocator, &result.ok);
+        try std.testing.expect(result.ok.v.eql(holder.v));
+    }
+}
+
+test "a field of type Number takes a number" {
+    const allocator = std.testing.allocator;
+    const Holder = struct { n: Number };
+    var holder = try unmarshal(Holder, allocator, "{\"n\":12.50}");
+    defer free(Holder, allocator, &holder);
+    try std.testing.expectEqualStrings("12.50", holder.n.lexeme);
+    try std.testing.expectError(error.TypeMismatch, unmarshal(Holder, allocator,
+        \\{"n":{"lexeme":"1","sign":1,"digits":"1","exp10":0}}
+    ));
 }
