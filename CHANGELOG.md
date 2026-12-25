@@ -54,6 +54,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Numbers from `cborDecode` are normalized like parsed ones, for floats of any
   size. NaN and the infinities fail with `InvalidFloat`, or become null with the
   new option `non_finite_as_null` (SONNY-8483).
+- `Timestamp` and `parseTimestamp` read the whole text, and accept only existing
+  dates in the years 0000 to 9999 of UTC. A time zone is required where the
+  format has one. Writing a timestamp outside these years fails with
+  `TimestampOutOfRange` (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

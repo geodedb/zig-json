@@ -47,81 +47,58 @@ pub const Timestamp = struct {
         return @intCast(@divFloor(self.nanos, std.time.ns_per_ms));
     }
 
-    /// Parse from RFC 3339 string
-    pub fn fromRfc3339(s: []const u8) !Timestamp {
-        // Minimal RFC 3339 parsing: YYYY-MM-DDTHH:MM:SSZ or with offset
-        if (s.len < 20) return error.InvalidFormat;
+    /// The first and the last second that RFC 3339 can express.
+    const min_seconds: i128 = -62_167_219_200; // 0000-01-01T00:00:00Z
+    const max_seconds: i128 = 253_402_300_799; // 9999-12-31T23:59:59Z
 
-        const year = std.fmt.parseInt(i32, s[0..4], 10) catch return error.InvalidFormat;
-        if (s[4] != '-') return error.InvalidFormat;
-        const month = std.fmt.parseInt(u8, s[5..7], 10) catch return error.InvalidFormat;
-        if (s[7] != '-') return error.InvalidFormat;
-        const day = std.fmt.parseInt(u8, s[8..10], 10) catch return error.InvalidFormat;
-        if (s[10] != 'T' and s[10] != 't' and s[10] != ' ') return error.InvalidFormat;
-        const hour = std.fmt.parseInt(u8, s[11..13], 10) catch return error.InvalidFormat;
-        if (s[13] != ':') return error.InvalidFormat;
-        const minute = std.fmt.parseInt(u8, s[14..16], 10) catch return error.InvalidFormat;
-        if (s[16] != ':') return error.InvalidFormat;
-        const second = std.fmt.parseInt(u8, s[17..19], 10) catch return error.InvalidFormat;
-
-        // Validate ranges
-        if (month < 1 or month > 12) return error.InvalidFormat;
-        if (day < 1 or day > 31) return error.InvalidFormat;
-        if (hour > 23) return error.InvalidFormat;
-        if (minute > 59) return error.InvalidFormat;
-        if (second > 60) return error.InvalidFormat; // Allow leap second
-
-        // Calculate days since epoch
-        const days = daysFromEpoch(year, month, day);
-        const secs_of_day: i64 = @as(i64, hour) * 3600 + @as(i64, minute) * 60 + @as(i64, second);
-        var total_secs: i64 = days * 86400 + secs_of_day;
-
-        // Handle fractional seconds
-        var frac_nanos: i64 = 0;
-        var pos: usize = 19;
-        if (pos < s.len and s[pos] == '.') {
-            pos += 1;
-            var frac: i64 = 0;
-            var frac_digits: u8 = 0;
-            while (pos < s.len and s[pos] >= '0' and s[pos] <= '9') {
-                if (frac_digits < 9) {
-                    frac = frac * 10 + (s[pos] - '0');
-                    frac_digits += 1;
-                }
-                pos += 1;
-            }
-            // Pad to nanoseconds
-            while (frac_digits < 9) {
-                frac *= 10;
-                frac_digits += 1;
-            }
-            frac_nanos = frac;
-        }
-
-        // Handle timezone
-        if (pos < s.len) {
-            const tz_char = s[pos];
-            if (tz_char == 'Z' or tz_char == 'z') {
-                // UTC, no adjustment needed
-            } else if (tz_char == '+' or tz_char == '-') {
-                if (pos + 6 > s.len) return error.InvalidFormat;
-                const tz_hour = std.fmt.parseInt(i32, s[pos + 1 .. pos + 3], 10) catch return error.InvalidFormat;
-                if (s[pos + 3] != ':') return error.InvalidFormat;
-                const tz_min = std.fmt.parseInt(i32, s[pos + 4 .. pos + 6], 10) catch return error.InvalidFormat;
-                const offset_secs: i64 = (@as(i64, tz_hour) * 60 + @as(i64, tz_min)) * 60;
-                if (tz_char == '+') {
-                    total_secs -= offset_secs;
-                } else {
-                    total_secs += offset_secs;
-                }
-            }
-        }
-
-        return .{ .nanos = @as(i128, total_secs) * std.time.ns_per_s + frac_nanos };
+    fn isExpressible(self: Timestamp) bool {
+        const seconds = @divFloor(self.nanos, std.time.ns_per_s);
+        return seconds >= min_seconds and seconds <= max_seconds;
     }
 
-    /// Format as RFC 3339 string
+    /// Parse from RFC 3339 string: YYYY-MM-DDTHH:MM:SS, an optional fraction,
+    /// and Z or an offset. Digits after the ninth of the fraction are ignored.
+    /// The instant must lie in the years 0000 to 9999 of UTC.
+    pub fn fromRfc3339(s: []const u8) !Timestamp {
+        if (s.len < 20) return error.InvalidFormat;
+        if (s[4] != '-' or s[7] != '-' or s[13] != ':' or s[16] != ':') return error.InvalidFormat;
+        if (s[10] != 'T' and s[10] != 't' and s[10] != ' ') return error.InvalidFormat;
+
+        const year = try parseDigits(s[0..4]);
+        const month = try parseDigits(s[5..7]);
+        const day = try parseDigits(s[8..10]);
+        const hour = try parseDigits(s[11..13]);
+        const minute = try parseDigits(s[14..16]);
+        const second = try parseDigits(s[17..19]);
+        try checkDate(year, month, day);
+        if (hour > 23 or minute > 59) return error.InvalidFormat;
+        if (second > 60) return error.InvalidFormat; // Allow leap second
+
+        var pos: usize = 19;
+        var frac_nanos: u32 = 0;
+        if (s[pos] == '.') {
+            pos += 1;
+            const start = pos;
+            var unit: u32 = 100_000_000;
+            while (pos < s.len and std.ascii.isDigit(s[pos])) : (pos += 1) {
+                frac_nanos += (s[pos] - '0') * unit;
+                unit /= 10;
+            }
+            if (pos == start) return error.InvalidFormat;
+        }
+
+        const ts: Timestamp = .{
+            .nanos = (secondsOf(year, month, day, hour, minute, second) - try parseOffset(s[pos..])) *
+                std.time.ns_per_s + frac_nanos,
+        };
+        if (!ts.isExpressible()) return error.InvalidFormat;
+        return ts;
+    }
+
+    /// Format as RFC 3339 string.
+    /// Fails with `TimestampOutOfRange` outside the years 0000 to 9999.
     pub fn toRfc3339(self: Timestamp, allocator: std.mem.Allocator) ![]u8 {
+        if (!self.isExpressible()) return error.TimestampOutOfRange;
         const secs = self.toUnix();
         const abs_ns: i128 = if (self.nanos < 0) -self.nanos else self.nanos;
         const nanos: u32 = @intCast(@mod(abs_ns, std.time.ns_per_s));
@@ -182,7 +159,8 @@ pub const Timestamp = struct {
         } else if (value == .num) {
             // Support numeric Unix timestamps
             const secs = std.fmt.parseInt(i64, value.num.lexeme, 10) catch return error.InvalidFormat;
-            return Timestamp.fromUnix(secs);
+            const ts = Timestamp.fromUnix(secs);
+            return if (ts.isExpressible()) ts else error.InvalidFormat;
         }
         return error.TypeMismatch;
     }
@@ -467,6 +445,34 @@ const DateComponents = struct {
     day: u8,
 };
 
+/// The value of a field that consists of digits only.
+fn parseDigits(text: []const u8) error{InvalidFormat}!u32 {
+    for (text) |c| if (!std.ascii.isDigit(c)) return error.InvalidFormat;
+    return std.fmt.parseInt(u32, text, 10) catch error.InvalidFormat;
+}
+
+fn checkDate(year: u32, month: u32, day: u32) error{InvalidFormat}!void {
+    if (year > 9999 or month < 1 or month > 12) return error.InvalidFormat;
+    if (day < 1 or day > daysInMonth(@intCast(year), @intCast(month))) return error.InvalidFormat;
+}
+
+/// Seconds since the epoch, for a date that `checkDate` accepts.
+fn secondsOf(year: u32, month: u32, day: u32, hour: u32, minute: u32, second: u32) i128 {
+    const days = daysFromEpoch(@intCast(year), @intCast(month), @intCast(day));
+    return days * 86400 + @as(i64, hour) * 3600 + @as(i64, minute) * 60 + second;
+}
+
+/// Seconds east of UTC for "Z" or "+hh:mm".
+fn parseOffset(text: []const u8) error{InvalidFormat}!i64 {
+    if (std.ascii.eqlIgnoreCase(text, "Z")) return 0;
+    if (text.len != 6 or text[3] != ':' or (text[0] != '+' and text[0] != '-')) return error.InvalidFormat;
+    const hour = try parseDigits(text[1..3]);
+    const minute = try parseDigits(text[4..6]);
+    if (hour > 23 or minute > 59) return error.InvalidFormat;
+    const seconds = @as(i64, hour) * 3600 + @as(i64, minute) * 60;
+    return if (text[0] == '-') -seconds else seconds;
+}
+
 fn isLeapYear(year: i32) bool {
     const y = if (year >= 0) @as(u32, @intCast(year)) else @as(u32, @intCast(-year));
     return (y % 4 == 0 and y % 100 != 0) or y % 400 == 0;
@@ -489,7 +495,7 @@ fn daysFromEpoch(year: i32, month: u8, day: u8) i64 {
     const d: i64 = day;
     // Shift the year so that the leap day falls at the end of the era.
     const y: i64 = @as(i64, year) - @intFromBool(m <= 2);
-    const era: i64 = @divFloor(if (y >= 0) y else y - 399, 400);
+    const era: i64 = @divFloor(y, 400);
     const yoe: i64 = y - era * 400; // [0, 399]
     const doy: i64 = @divTrunc(153 * (m + (if (m > 2) @as(i64, -3) else 9)) + 2, 5) + d - 1; // [0, 365]
     const doe: i64 = yoe * 365 + @divTrunc(yoe, 4) - @divTrunc(yoe, 100) + doy; // [0, 146096]
@@ -504,7 +510,7 @@ fn daysFromEpoch(year: i32, month: u8, day: u8) i64 {
 /// (verified by the "date helpers O(1) equivalence" test below).
 fn daysToDate(days_since_epoch: i64) DateComponents {
     const z: i64 = days_since_epoch + 719468;
-    const era: i64 = @divFloor(if (z >= 0) z else z - 146096, 146097);
+    const era: i64 = @divFloor(z, 146097);
     const doe: i64 = z - era * 146097; // [0, 146096]
     const yoe: i64 = @divTrunc(doe - @divTrunc(doe, 1460) + @divTrunc(doe, 36524) - @divTrunc(doe, 146096), 365); // [0, 399]
     const y: i64 = yoe + era * 400;
@@ -874,7 +880,9 @@ pub fn FormattedTimestamp(comptime fmt: TimeFormat) type {
 }
 
 /// Format a timestamp using a format pattern
+/// Fails with `TimestampOutOfRange` outside the years 0000 to 9999.
 pub fn formatTimestamp(ts: Timestamp, pattern: []const u8, allocator: std.mem.Allocator) ![]u8 {
+    if (!ts.isExpressible()) return error.TimestampOutOfRange;
     const secs = ts.toUnix();
     const abs_ns: i128 = if (ts.nanos < 0) -ts.nanos else ts.nanos;
     const micros: u32 = @intCast(@mod(@divFloor(abs_ns, std.time.ns_per_us), 1_000_000));
@@ -901,14 +909,14 @@ pub fn formatTimestamp(ts: Timestamp, pattern: []const u8, allocator: std.mem.Al
                 'Y' => {
                     // 4-digit year
                     var buf: [5]u8 = undefined;
-                    const year_u: u32 = @intCast(if (date.year < 0) -date.year else date.year);
+                    const year_u: u32 = @intCast(date.year);
                     const s = std.fmt.bufPrint(&buf, "{d:0>4}", .{year_u}) catch unreachable;
                     try result.appendSlice(allocator, s);
                 },
                 'y' => {
                     // 2-digit year
                     var buf: [3]u8 = undefined;
-                    const year_u: u32 = @intCast(@mod(if (date.year < 0) -date.year else date.year, 100));
+                    const year_u: u32 = @intCast(@mod(date.year, 100));
                     const s = std.fmt.bufPrint(&buf, "{d:0>2}", .{year_u}) catch unreachable;
                     try result.appendSlice(allocator, s);
                 },
@@ -986,14 +994,15 @@ pub fn formatTimestamp(ts: Timestamp, pattern: []const u8, allocator: std.mem.Al
     return try result.toOwnedSlice(allocator);
 }
 
-/// Parse a timestamp from a string using a format pattern
+/// Parse a timestamp from a string using a format pattern.
+/// The pattern must cover the whole string, and the string the whole pattern.
 pub fn parseTimestamp(s: []const u8, pattern: []const u8) !Timestamp {
-    var year: i32 = 1970;
-    var month: u8 = 1;
-    var day: u8 = 1;
-    var hour: u8 = 0;
-    var minute: u8 = 0;
-    var second: u8 = 0;
+    var year: u32 = 1970;
+    var month: u32 = 1;
+    var day: u32 = 1;
+    var hour: u32 = 0;
+    var minute: u32 = 0;
+    var second: u32 = 0;
     var micros: u32 = 0;
     var is_pm = false;
     var is_12h = false;
@@ -1009,41 +1018,41 @@ pub fn parseTimestamp(s: []const u8, pattern: []const u8) !Timestamp {
                 'Y' => {
                     // 4-digit year
                     if (si + 4 > s.len) return error.InvalidFormat;
-                    year = std.fmt.parseInt(i32, s[si .. si + 4], 10) catch return error.InvalidFormat;
+                    year = try parseDigits(s[si .. si + 4]);
                     si += 4;
                 },
                 'y' => {
                     // 2-digit year (assume 2000s)
                     if (si + 2 > s.len) return error.InvalidFormat;
-                    const y2 = std.fmt.parseInt(i32, s[si .. si + 2], 10) catch return error.InvalidFormat;
+                    const y2 = try parseDigits(s[si .. si + 2]);
                     year = if (y2 >= 70) 1900 + y2 else 2000 + y2;
                     si += 2;
                 },
                 'm' => {
                     // 2-digit month
                     if (si + 2 > s.len) return error.InvalidFormat;
-                    month = std.fmt.parseInt(u8, s[si .. si + 2], 10) catch return error.InvalidFormat;
+                    month = try parseDigits(s[si .. si + 2]);
                     if (month < 1 or month > 12) return error.InvalidFormat;
                     si += 2;
                 },
                 'd' => {
                     // 2-digit day
                     if (si + 2 > s.len) return error.InvalidFormat;
-                    day = std.fmt.parseInt(u8, s[si .. si + 2], 10) catch return error.InvalidFormat;
+                    day = try parseDigits(s[si .. si + 2]);
                     if (day < 1 or day > 31) return error.InvalidFormat;
                     si += 2;
                 },
                 'H' => {
                     // 2-digit hour 24h
                     if (si + 2 > s.len) return error.InvalidFormat;
-                    hour = std.fmt.parseInt(u8, s[si .. si + 2], 10) catch return error.InvalidFormat;
+                    hour = try parseDigits(s[si .. si + 2]);
                     if (hour > 23) return error.InvalidFormat;
                     si += 2;
                 },
                 'I' => {
                     // 2-digit hour 12h
                     if (si + 2 > s.len) return error.InvalidFormat;
-                    hour = std.fmt.parseInt(u8, s[si .. si + 2], 10) catch return error.InvalidFormat;
+                    hour = try parseDigits(s[si .. si + 2]);
                     if (hour < 1 or hour > 12) return error.InvalidFormat;
                     is_12h = true;
                     si += 2;
@@ -1051,21 +1060,21 @@ pub fn parseTimestamp(s: []const u8, pattern: []const u8) !Timestamp {
                 'M' => {
                     // 2-digit minute
                     if (si + 2 > s.len) return error.InvalidFormat;
-                    minute = std.fmt.parseInt(u8, s[si .. si + 2], 10) catch return error.InvalidFormat;
+                    minute = try parseDigits(s[si .. si + 2]);
                     if (minute > 59) return error.InvalidFormat;
                     si += 2;
                 },
                 'S' => {
                     // 2-digit second
                     if (si + 2 > s.len) return error.InvalidFormat;
-                    second = std.fmt.parseInt(u8, s[si .. si + 2], 10) catch return error.InvalidFormat;
+                    second = try parseDigits(s[si .. si + 2]);
                     if (second > 60) return error.InvalidFormat; // Allow leap second
                     si += 2;
                 },
                 'f' => {
                     // 6-digit microseconds
                     if (si + 6 > s.len) return error.InvalidFormat;
-                    micros = std.fmt.parseInt(u32, s[si .. si + 6], 10) catch return error.InvalidFormat;
+                    micros = try parseDigits(s[si .. si + 6]);
                     si += 6;
                 },
                 'p' => {
@@ -1090,23 +1099,22 @@ pub fn parseTimestamp(s: []const u8, pattern: []const u8) !Timestamp {
                         const sign: i64 = if (s[si] == '-') -1 else 1;
                         si += 1;
                         if (si + 2 > s.len) return error.InvalidFormat;
-                        const tz_hour = std.fmt.parseInt(i32, s[si .. si + 2], 10) catch return error.InvalidFormat;
+                        const tz_hour = try parseDigits(s[si .. si + 2]);
+                        if (tz_hour > 23) return error.InvalidFormat;
                         si += 2;
                         // Skip optional colon
                         if (si < s.len and s[si] == ':') si += 1;
-                        var tz_min: i32 = 0;
-                        if (si + 2 <= s.len) {
-                            tz_min = std.fmt.parseInt(i32, s[si .. si + 2], 10) catch 0;
-                            if (tz_min != 0) si += 2;
-                        }
+                        if (si + 2 > s.len) return error.InvalidFormat;
+                        const tz_min = try parseDigits(s[si .. si + 2]);
+                        if (tz_min > 59) return error.InvalidFormat;
+                        si += 2;
                         tz_offset_secs = sign * (@as(i64, tz_hour) * 3600 + @as(i64, tz_min) * 60);
-                    }
+                    } else return error.InvalidFormat;
                 },
                 'Z' => {
-                    // Timezone name - just skip "UTC" for now
-                    if (si + 3 <= s.len and std.mem.eql(u8, s[si .. si + 3], "UTC")) {
-                        si += 3;
-                    }
+                    // Timezone name
+                    if (!std.mem.startsWith(u8, s[si..], "UTC")) return error.InvalidFormat;
+                    si += 3;
                 },
                 '%' => {
                     // Literal percent
@@ -1126,6 +1134,8 @@ pub fn parseTimestamp(s: []const u8, pattern: []const u8) !Timestamp {
         }
     }
 
+    if (pi < pattern.len or si < s.len) return error.InvalidFormat;
+
     // Convert 12h to 24h if needed
     if (is_12h) {
         if (is_pm and hour < 12) {
@@ -1135,13 +1145,10 @@ pub fn parseTimestamp(s: []const u8, pattern: []const u8) !Timestamp {
         }
     }
 
-    // Calculate timestamp
-    const days = daysFromEpoch(year, month, day);
-    const secs_of_day: i64 = @as(i64, hour) * 3600 + @as(i64, minute) * 60 + @as(i64, second);
-    const total_secs: i64 = days * 86400 + secs_of_day - tz_offset_secs;
-    const nanos: i128 = @as(i128, total_secs) * std.time.ns_per_s + @as(i128, micros) * std.time.ns_per_us;
-
-    return .{ .nanos = nanos };
+    try checkDate(year, month, day);
+    const total_secs = secondsOf(year, month, day, hour, minute, second) - tz_offset_secs;
+    const ts: Timestamp = .{ .nanos = total_secs * std.time.ns_per_s + micros * std.time.ns_per_us };
+    return if (ts.isExpressible()) ts else error.InvalidFormat;
 }
 
 // ============================================================================
@@ -1262,4 +1269,66 @@ test "FormattedTimestamp JSON marshal/unmarshal" {
 
     const parsed = try SqlTimestamp.jsonUnmarshal(allocator, v);
     try std.testing.expectEqual(@as(i64, 1705314600), parsed.toUnix());
+}
+
+test "Timestamp refuses what RFC 3339 cannot express" {
+    const allocator = std.testing.allocator;
+    const invalid = [_][]const u8{
+        "-009-01-01T00:00:00Z",
+        "+009-01-01T00:00:00Z",
+        "2024-+1-01T00:00:00Z",
+        "0000-01-01T00:00:00+00:01",
+        "9999-12-31T23:59:59-00:01",
+        "2024-02-30T00:00:00Z",
+        "2023-02-29T00:00:00Z",
+        "2024-01-01T00:00:00Zx",
+        "2024-01-01T00:00:00 ",
+        "2024-01-01T00:00:00.",
+        "2024-01-01T00:00:00.Z",
+        "2024-01-01T00:00:00.5",
+        "2024-01-01T00:00:00+99:99",
+        "2024-01-01T00:00:00+24:00",
+        "2024-01-01T00:00:00+1:000",
+        "2024-01-01T00:00:00+01:00Z",
+    };
+    for (invalid) |text| {
+        errdefer std.debug.print("{s}\n", .{text});
+        try std.testing.expectError(error.InvalidFormat, Timestamp.fromRfc3339(text));
+    }
+    for ([_][]const u8{ "9223372036854775807", "-9223372036854775808", "-99999999999", "253402300800", "-62167219201" }) |lexeme| {
+        const number: Value = .{ .num = .{ .lexeme = lexeme, .sign = 1, .digits = "1", .exp10 = 0 } };
+        try std.testing.expectError(error.InvalidFormat, Timestamp.jsonUnmarshal(allocator, number));
+    }
+    for ([_][]const u8{ "0000-01-01T00:00:00Z", "0000-02-29T12:00:00Z", "0000-03-01T00:00:00Z", "9999-12-31T23:59:59Z" }) |text| {
+        const written = try (try Timestamp.fromRfc3339(text)).toRfc3339(allocator);
+        defer allocator.free(written);
+        try std.testing.expectEqualStrings(text, written);
+    }
+}
+
+test "writing a timestamp out of range is an error" {
+    const allocator = std.testing.allocator;
+    for ([_]i128{ -62167219201, 253402300800, std.math.maxInt(i64), std.math.minInt(i64), std.math.maxInt(i96) }) |seconds| {
+        const ts = Timestamp.fromUnixNs(seconds * std.time.ns_per_s);
+        try std.testing.expectError(error.TimestampOutOfRange, ts.toRfc3339(allocator));
+        try std.testing.expectError(error.TimestampOutOfRange, formatTimestamp(ts, "%Y", allocator));
+    }
+}
+
+test "parseTimestamp reads the whole text" {
+    const pattern = "%Y-%m-%dT%H:%M:%S%z";
+    try std.testing.expectEqual(@as(i64, 1705311000), (try parseTimestamp("2024-01-15T10:30:00+0100", pattern)).toUnix());
+    try std.testing.expectEqual(@as(i64, 1705311000), (try parseTimestamp("2024-01-15T10:30:00+01:00", pattern)).toUnix());
+    for ([_][]const u8{
+        "2024-01-15",
+        "2024-01-15T10:30:00",
+        "2024-01-15T10:30:00Zx",
+        "2024-01-15T10:30:00x",
+        "2024-02-30T10:30:00Z",
+        "-024-01-15T10:30:00Z",
+        "0000-01-01T00:00:00+0100",
+    }) |text| {
+        errdefer std.debug.print("{s}\n", .{text});
+        try std.testing.expectError(error.InvalidFormat, parseTimestamp(text, pattern));
+    }
 }
