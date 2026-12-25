@@ -215,6 +215,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that build (SONNY-8483).
 - The `test` operation of JSON Patch compares as `validate` does, and `diff`
   handles repeated names and numbers with huge exponents (SONNY-8483).
+- JSONPath queries count the length of the names, strings and numbers that they
+  compare (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
