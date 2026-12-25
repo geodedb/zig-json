@@ -64,6 +64,29 @@ pub const KeyIndex = struct {
     };
 };
 
+/// Whether `text` is a number in the grammar of RFC 8259.
+pub fn isNumberLexeme(text: []const u8) bool {
+    var rest = if (std.mem.startsWith(u8, text, "-")) text[1..] else text;
+    const integer = countDigits(rest);
+    if (integer == 0 or (integer > 1 and rest[0] == '0')) return false;
+    rest = rest[integer..];
+    if (rest.len > 0 and rest[0] == '.') {
+        const fraction = countDigits(rest[1..]);
+        if (fraction == 0) return false;
+        rest = rest[1 + fraction ..];
+    }
+    if (rest.len == 0) return true;
+    if (rest[0] != 'e' and rest[0] != 'E') return false;
+    rest = rest[1..];
+    if (rest.len > 0 and (rest[0] == '+' or rest[0] == '-')) rest = rest[1..];
+    return rest.len > 0 and countDigits(rest) == rest.len;
+}
+
+fn countDigits(text: []const u8) usize {
+    for (text, 0..) |c, i| if (!std.ascii.isDigit(c)) return i;
+    return text.len;
+}
+
 /// Copy a value with everything it refers to.
 pub fn clone(allocator: Allocator, value: Value) Allocator.Error!Value {
     switch (value) {
