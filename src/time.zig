@@ -100,8 +100,7 @@ pub const Timestamp = struct {
     pub fn toRfc3339(self: Timestamp, allocator: std.mem.Allocator) ![]u8 {
         if (!self.isExpressible()) return error.TimestampOutOfRange;
         const secs = self.toUnix();
-        const abs_ns: i128 = if (self.nanos < 0) -self.nanos else self.nanos;
-        const nanos: u32 = @intCast(@mod(abs_ns, std.time.ns_per_s));
+        const nanos: u32 = @intCast(@mod(self.nanos, std.time.ns_per_s));
 
         // Convert to calendar date
         const days_since_epoch: i64 = @divFloor(secs, 86400);
@@ -120,27 +119,12 @@ pub const Timestamp = struct {
             });
         } else {
             // Include fractional seconds, trimming trailing zeros
-            var frac = nanos;
-            var digits: u8 = 9;
-            while (digits > 1 and frac % 10 == 0) {
-                frac /= 10;
-                digits -= 1;
-            }
-            // Format with fixed precision based on remaining digits
-            var buf: [32]u8 = undefined;
-            const frac_str = std.fmt.bufPrint(&buf, "{d}", .{frac}) catch unreachable;
-            // Pad with leading zeros if necessary
-            var padded: [9]u8 = [_]u8{'0'} ** 9;
-            const start = 9 - frac_str.len;
-            @memcpy(padded[start..], frac_str);
-            // Trim trailing zeros
-            var end: usize = 9;
-            while (end > 1 and padded[end - 1] == '0') {
-                end -= 1;
-            }
+            var buf: [9]u8 = undefined;
+            const padded = std.fmt.bufPrint(&buf, "{d:0>9}", .{nanos}) catch unreachable;
+            const frac = std.mem.trimEnd(u8, padded, "0");
             const year_u: u32 = @intCast(date.year);
             return std.fmt.allocPrint(allocator, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{s}Z", .{
-                year_u, date.month, date.day, hour, minute, second, padded[0..end],
+                year_u, date.month, date.day, hour, minute, second, frac,
             });
         }
     }
@@ -884,8 +868,7 @@ pub fn FormattedTimestamp(comptime fmt: TimeFormat) type {
 pub fn formatTimestamp(ts: Timestamp, pattern: []const u8, allocator: std.mem.Allocator) ![]u8 {
     if (!ts.isExpressible()) return error.TimestampOutOfRange;
     const secs = ts.toUnix();
-    const abs_ns: i128 = if (ts.nanos < 0) -ts.nanos else ts.nanos;
-    const micros: u32 = @intCast(@mod(@divFloor(abs_ns, std.time.ns_per_us), 1_000_000));
+    const micros: u32 = @intCast(@mod(@divFloor(ts.nanos, std.time.ns_per_us), 1_000_000));
 
     // Convert to calendar date
     const days_since_epoch: i64 = @divFloor(secs, 86400);
@@ -1331,4 +1314,28 @@ test "parseTimestamp reads the whole text" {
         errdefer std.debug.print("{s}\n", .{text});
         try std.testing.expectError(error.InvalidFormat, parseTimestamp(text, pattern));
     }
+}
+
+test "fractions of a second keep their place" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { i128, []const u8 }{
+        .{ 250_000_000, "1970-01-01T00:00:00.25Z" },
+        .{ 500_000_000, "1970-01-01T00:00:00.5Z" },
+        .{ 50_000_000, "1970-01-01T00:00:00.05Z" },
+        .{ 1, "1970-01-01T00:00:00.000000001Z" },
+        .{ 100, "1970-01-01T00:00:00.0000001Z" },
+        .{ 999_999_999, "1970-01-01T00:00:00.999999999Z" },
+        .{ -250_000_000, "1969-12-31T23:59:59.75Z" },
+        .{ -1, "1969-12-31T23:59:59.999999999Z" },
+        .{ -std.time.ns_per_s, "1969-12-31T23:59:59Z" },
+    };
+    for (cases) |case| {
+        const text = try Timestamp.fromUnixNs(case[0]).toRfc3339(allocator);
+        defer allocator.free(text);
+        try std.testing.expectEqualStrings(case[1], text);
+        try std.testing.expectEqual(case[0], (try Timestamp.fromRfc3339(text)).nanos);
+    }
+    const micros = try formatTimestamp(Timestamp.fromUnixNs(-250_000_000), "%S.%f", allocator);
+    defer allocator.free(micros);
+    try std.testing.expectEqualStrings("59.750000", micros);
 }
