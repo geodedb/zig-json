@@ -99,6 +99,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   URI that the schema itself does not define (SONNY-8483).
 - `ReaderTokenizer` uses input as soon as it arrives, and keeps returning
   `IoError` after its reader has failed (SONNY-8483).
+- `max_operations` accounts for the prefixes that compaction tries
+  (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
