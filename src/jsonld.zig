@@ -139,7 +139,8 @@ pub const Error = error{
     /// `expand`, `compact`, `flatten` or `frame` does not support a feature that
     /// the document, the context or the frame uses, or it is used in a way
     /// JSON-LD does not allow. Also: a context to compact with would change the
-    /// meaning of a name in the document.
+    /// meaning of a name in the document. Every operation, `toNQuads` included,
+    /// fails with it for a context with a value of the wrong type.
     ExpansionUnsupported,
     /// N-Quads output needs an IRI that contains a character N-Quads does not
     /// allow in one (a control character, a space or any of <>"{}|^`\), or a
@@ -968,7 +969,7 @@ pub const Processor = struct {
     /// and a value without a type or a language stays outside of a value object.
     /// Terms with a type or a language give value objects and references, those
     /// with the container `@list` lists. A member whose name is neither a term
-    /// nor an IRI has no meaning in JSON-LD; it is kept under that name.
+    /// nor an IRI has no meaning in JSON-LD and is dropped.
     ///
     /// Fails with `Error.ExpansionUnsupported` for what it does not support:
     /// `@nest`, reverse terms, and containers other than `@list` and `@set`.
@@ -996,7 +997,7 @@ pub const Processor = struct {
 
     /// The name of a member.
     const Key = struct {
-        /// An IRI, a keyword, or a name without a meaning. Owned
+        /// An IRI, a blank node label or a keyword. Owned
         name: []const u8,
         def: ?TermDefinition = null,
     };
@@ -1301,8 +1302,8 @@ pub const Processor = struct {
         return iri;
     }
 
-    /// What `name` stands for as the name of a member. Null if its term has no
-    /// IRI, so that the member is to be ignored.
+    /// What `name` stands for as the name of a member. Null if the member is to
+    /// be ignored: its term has no IRI, or it is neither a term nor an IRI.
     fn expandKey(self: *Self, context: *const Context, name: []const u8) ExpandError!?Key {
         try self.spend(0, name.len);
         const def = context.getTerm(name);
@@ -1313,7 +1314,14 @@ pub const Processor = struct {
         };
         errdefer self.allocator.free(expanded);
         try self.spend(0, expanded.len);
-        if (Keywords.isKeyword(expanded) and !Keywords.isValidKeyword(expanded)) return Error.ExpansionUnsupported;
+        if (Keywords.isKeyword(expanded)) {
+            if (!Keywords.isValidKeyword(expanded)) return Error.ExpansionUnsupported;
+        } else if (std.mem.indexOfScalar(u8, expanded, ':') == null) {
+            // The IRI of a reverse term is not that of its `@id`.
+            if (def) |d| if (d.reverse or d.unsupported) return Error.ExpansionUnsupported;
+            self.allocator.free(expanded);
+            return null;
+        }
         return .{ .name = expanded, .def = def };
     }
 
@@ -1533,7 +1541,7 @@ pub const Processor = struct {
                 };
                 defer pending.definitions.deinit();
                 defer pending.defined.deinit();
-                var vocab_value: json.Value = .{ .bool = false };
+                var vocab_value: ?json.Value = null;
                 for (obj) |member| {
                     // Every member may copy its text into the context.
                     try self.spend(1, member.k.len);
@@ -1557,7 +1565,7 @@ pub const Processor = struct {
                         } else if (member.v == .null) {
                             // No base, not even that of the options
                             try self.setText(&result.base, "");
-                        }
+                        } else return Error.ExpansionUnsupported;
                     } else if (std.mem.eql(u8, member.k, Keywords.vocab)) {
                         // Handled below: it can be relative to @base.
                         vocab_value = member.v;
@@ -1567,32 +1575,25 @@ pub const Processor = struct {
                             try self.setText(&result.language, member.v.str);
                         } else if (member.v == .null) {
                             clearText(self.allocator, &result.language);
-                        }
+                        } else return Error.ExpansionUnsupported;
                     } else if (std.mem.eql(u8, member.k, Keywords.direction)) {
                         // Handle @direction
-                        if (member.v == .str) {
-                            result.direction = if (std.mem.eql(u8, member.v.str, "ltr"))
-                                .ltr
-                            else if (std.mem.eql(u8, member.v.str, "rtl"))
-                                .rtl
-                            else
-                                null;
-                        }
+                        result.direction = try directionOf(member.v);
                     } else if (!Keywords.isKeyword(member.k)) {
                         try pending.definitions.put(member.k, member.v);
                     }
                 }
-                if (vocab_value == .str) {
-                    const vocab = try self.expandMapping(result, vocab_value.str, null, null, depth);
+                if (vocab_value) |value| if (value == .str) {
+                    const vocab = try self.expandMapping(result, value.str, null, null, depth);
                     defer self.allocator.free(vocab);
                     const base = result.base orelse self.options.base;
                     try self.spend(1, optionalLen(base));
                     const absolute = if (std.mem.startsWith(u8, vocab, "_:")) null else try resolveIri(self.allocator, base, vocab);
                     defer if (absolute) |iri| self.allocator.free(iri);
                     try self.setText(&result.vocab, absolute orelse vocab);
-                } else if (vocab_value == .null) {
+                } else if (value == .null) {
                     clearText(self.allocator, &result.vocab);
-                }
+                } else return Error.ExpansionUnsupported;
                 for (obj) |member| {
                     if (!Keywords.isKeyword(member.k)) try self.defineTerm(result, &pending, member.k, depth);
                 }
@@ -1623,7 +1624,7 @@ pub const Processor = struct {
                 }
                 return current;
             },
-            else => {},
+            else => return Error.ExpansionUnsupported,
         }
 
         return result;
@@ -1772,22 +1773,21 @@ pub const Processor = struct {
                             try self.setText(&term_def.iri, iri);
                         } else if (member.v == .null) {
                             clearText(self.allocator, &term_def.iri);
-                        }
+                        } else return Error.ExpansionUnsupported;
                     } else if (std.mem.eql(u8, member.k, Keywords.type_kw)) {
-                        if (member.v == .str) {
-                            const datatype = try self.expandMapping(context, member.v.str, term, pending, depth);
-                            defer self.allocator.free(datatype);
-                            try self.setText(&term_def.type_mapping, datatype);
-                        }
+                        if (member.v != .str) return Error.ExpansionUnsupported;
+                        const datatype = try self.expandMapping(context, member.v.str, term, pending, depth);
+                        defer self.allocator.free(datatype);
+                        try self.setText(&term_def.type_mapping, datatype);
                     } else if (std.mem.eql(u8, member.k, Keywords.language)) {
                         if (member.v == .str) {
                             try self.setText(&term_def.language, member.v.str);
                         } else if (member.v == .null) {
                             // No language, whatever the default is
                             try self.setText(&term_def.language, "");
-                        }
+                        } else return Error.ExpansionUnsupported;
                     } else if (std.mem.eql(u8, member.k, Keywords.direction)) {
-                        term_def.direction = if (member.v == .str) std.meta.stringToEnum(Context.Direction, member.v.str) else null;
+                        term_def.direction = try directionOf(member.v);
                         term_def.no_direction = term_def.direction == null;
                     } else if (std.mem.eql(u8, member.k, Keywords.container)) {
                         const containers = if (member.v == .arr) member.v.arr else &[_]json.Value{member.v};
@@ -1807,14 +1807,15 @@ pub const Processor = struct {
                     } else if (std.mem.eql(u8, member.k, Keywords.nest) or std.mem.eql(u8, member.k, Keywords.index)) {
                         term_def.unsupported = true;
                     } else if (std.mem.eql(u8, member.k, Keywords.prefix)) {
-                        term_def.prefix = member.v == .bool and member.v.bool;
+                        if (member.v != .bool) return Error.ExpansionUnsupported;
+                        term_def.prefix = member.v.bool;
                     }
                 }
 
                 // If no @id, use term as IRI
                 if (!has_id) term_def.iri = try self.expandMapping(context, term, term, pending, depth);
             },
-            else => return,
+            else => return Error.ExpansionUnsupported,
         }
 
         if (protected_previous) |previous| {
@@ -2890,6 +2891,13 @@ fn memberValue(obj: []const json.Member, name: []const u8) ?json.Value {
     return null;
 }
 
+/// The value of `@direction` in a context. Null is no direction.
+fn directionOf(value: json.Value) Error!?Context.Direction {
+    if (value == .null) return null;
+    if (value != .str) return Error.ExpansionUnsupported;
+    return std.meta.stringToEnum(Context.Direction, value.str) orelse Error.ExpansionUnsupported;
+}
+
 /// Whether `name` is an IRI or a blank node label.
 fn isIriOrBlank(name: []const u8) bool {
     return std.mem.startsWith(u8, name, "_:") or hasScheme(name);
@@ -3769,7 +3777,7 @@ test "ASR-023: blank node ids are per-instance and deterministic across runs" {
 
 /// Build a `depth`-deep nested single-member object tree, all strings duped
 /// from `allocator` so each level owns real heap key/value allocations:
-///   {"k": {"k": {"k": ... {"leaf": "v"} ... }}}
+///   {"http://n/k": {"http://n/k": ... "leaf-value" ...}}
 /// Free with `freeValue(allocator, ...)`.
 fn buildDeepObject(allocator: std.mem.Allocator, depth: usize) !json.Value {
     var current: json.Value = .{ .str = try allocator.dupe(u8, "leaf-value") };
@@ -3777,7 +3785,7 @@ fn buildDeepObject(allocator: std.mem.Allocator, depth: usize) !json.Value {
     while (i < depth) : (i += 1) {
         const members = try allocator.alloc(json.Member, 1);
         members[0] = .{
-            .k = try allocator.dupe(u8, "nestedKey"),
+            .k = try allocator.dupe(u8, "http://n/k"),
             .v = current,
         };
         current = .{ .obj = members };
@@ -4062,7 +4070,7 @@ test "SONNY-8483: a remote array of contexts larger than the cache" {
 
     var doc_members = [_]json.Member{
         .{ .k = "@context", .v = .{ .str = "https://array" } },
-        .{ .k = "other", .v = .{ .str = "x" } },
+        .{ .k = "http://other", .v = .{ .str = "x" } },
     };
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -4193,7 +4201,8 @@ test "SONNY-8483: replacing or resetting a context frees the old one" {
     const result = try expand(allocator, doc.root, .{});
     defer freeValue(allocator, result);
     try std.testing.expectEqualStrings("http://t/3", result.obj[0].k);
-    try std.testing.expectEqualStrings("u", result.obj[1].k);
+    // Without a vocabulary, `u` has no meaning.
+    try std.testing.expectEqual(1, result.obj.len);
 }
 
 /// The node with this `@id` in `flattened`, or the only one without.
@@ -4269,7 +4278,7 @@ test "SONNY-8483: JSON-LD processing is leak-clean under OOM" {
 // SONNY-8483: processing budget
 // =============================================================================
 
-/// `{"@context":{"t0":"http://t/0",...},"list":[{"@context":{}},...]}`
+/// `{"@context":{"t0":"http://t/0",...},"http://list":[{"@context":{}},...]}`
 fn nestedContextDocument(a: std.mem.Allocator, terms: usize, nested: usize) !json.Value {
     const context = try a.alloc(json.Member, terms);
     for (context, 0..) |*member, i| member.* = .{
@@ -4282,7 +4291,7 @@ fn nestedContextDocument(a: std.mem.Allocator, terms: usize, nested: usize) !jso
     @memset(list, .{ .obj = inner });
     const members = try a.alloc(json.Member, 2);
     members[0] = .{ .k = "@context", .v = .{ .obj = context } };
-    members[1] = .{ .k = "list", .v = .{ .arr = list } };
+    members[1] = .{ .k = "http://list", .v = .{ .arr = list } };
     return .{ .obj = members };
 }
 
@@ -4431,7 +4440,7 @@ test "SONNY-8483: a nested object cannot redefine a protected term" {
     const allocator = std.testing.allocator;
     var err = json.ParseError.init();
     var doc = try json.parse(allocator,
-        \\{"@context":{"@protected":true,"a":"http://a"},"b":{"@context":{"a":"http://evil"},"a":"x"}}
+        \\{"@context":{"@protected":true,"a":"http://a"},"http://b":{"@context":{"a":"http://evil"},"a":"x"}}
     , .{}, &err);
     defer doc.deinit();
     try std.testing.expectError(Error.ProtectedTermRedefinition, expand(allocator, doc.root, .{}));
@@ -4641,7 +4650,7 @@ test "SONNY-8483: a remote context is the @context of its document" {
         defer freeValue(allocator, expanded);
         // Members next to @context are not part of the context.
         try std.testing.expectEqualStrings("http://a.example/a", expanded.obj[0].k);
-        try std.testing.expectEqualStrings("b", expanded.obj[1].k);
+        try std.testing.expectEqual(1, expanded.obj.len);
     }
 }
 
@@ -4814,7 +4823,7 @@ test "SONNY-8483: expansion follows the order of the IRI expansion algorithm" {
         // A vocabulary that is relative to the base
         .{ .document = "{\"@context\":{\"@vocab\":\"v#\",\"@base\":\"http://b/\"},\"p\":1}", .want = "{\"http://b/v#p\":1}" },
         // Without a base or a vocabulary
-        .{ .document = "{\"@id\":\"a\",\"@type\":\"T\",\"p\":1}", .want = "{\"@id\":\"a\",\"@type\":\"T\",\"p\":1}" },
+        .{ .document = "{\"@id\":\"a\",\"@type\":\"T\",\"p\":1}", .want = "{\"@id\":\"a\",\"@type\":\"T\"}" },
         // A term that is null has no meaning, whatever the vocabulary is.
         .{ .document = "{\"@context\":{\"@vocab\":\"http://v/\",\"n\":null},\"n\":1,\"p\":2}", .want = "{\"http://v/p\":2}" },
         // Two names of one property
@@ -4944,11 +4953,13 @@ test "SONNY-8483: compaction keeps the meaning of names and values" {
         .{ .document = "{\"http://p\":{\"@id\":\"http://a\"}}", .context = "{\"p\":{\"@id\":\"http://p\",\"@reverse\":true}}", .want = "{\"http://p\":{\"@id\":\"http://a\"}}" },
         // A name for something else
         .{ .document = "{\"http://e/p\":1}", .context = "{\"ex\":\"http://e/\",\"ex:p\":\"http://q\"}", .want = "{\"http://e/p\":1}" },
-        .{ .document = "{\"p\":1}", .context = "{\"p\":\"http://p\"}", .want = null },
-        .{ .document = "{\"p\":1}", .context = "{\"@vocab\":\"http://v/\"}", .want = null },
+        .{ .document = "{\"http://p\":1}", .context = "{\"http://p\":\"http://q\"}", .want = null },
+        .{ .document = "{\"http://p\":1}", .context = "{\"http://p\":null}", .want = null },
+        .{ .document = "{\"p\":1}", .context = "{\"p\":\"http://p\"}", .want = "{}" },
+        .{ .document = "{\"p\":1}", .context = "{\"@vocab\":\"http://v/\"}", .want = "{}" },
         .{ .document = "{\"@type\":\"T\"}", .context = "{\"T\":\"http://T\"}", .want = null },
         .{ .document = "{\"@id\":\"a\"}", .context = "{\"@base\":\"http://b/\"}", .want = null },
-        .{ .document = "{\"p\":1}", .context = "{\"q\":\"http://q\",\"p\":null}", .want = "{\"p\":1}" },
+        .{ .document = "{\":p\":1}", .context = "{\"q\":\"http://q\",\":p\":null}", .want = "{\":p\":1}" },
     };
     for (cases) |case| {
         errdefer std.debug.print("document: {s}\n", .{case.document});
@@ -5078,4 +5089,44 @@ test "SONNY-8483: a relative context URL is resolved against its document" {
     for ([_][]const u8{ "{\"@context\":\"d/outer\"}", "{\"@context\":{\"@import\":\"d/outer\"}}" }) |document| {
         try std.testing.expectError(Error.InvalidIri, expectOutput(.expand, document, "null", .{ .document_loader = relativeLoader }, ""));
     }
+}
+
+test "SONNY-8483: a context value of the wrong type is an error" {
+    const contexts = [_][]const u8{
+        "{\"@vocab\":1}",                                      "{\"@vocab\":{}}",
+        "{\"@vocab\":false}",                                  "{\"@base\":1}",
+        "{\"@base\":[\"http://b/\"]}",                         "{\"@language\":true}",
+        "{\"@language\":[\"en\"]}",                            "{\"@direction\":1}",
+        "{\"@direction\":\"up\"}",                             "1",
+        "[{},true]",                                           "{\"a\":1}",
+        "{\"a\":[\"http://a\"]}",                              "{\"a\":{\"@id\":1}}",
+        "{\"a\":{\"@id\":\"http://a\",\"@type\":1}}",          "{\"a\":{\"@id\":\"http://a\",\"@type\":null}}",
+        "{\"a\":{\"@id\":\"http://a\",\"@language\":1}}",      "{\"a\":{\"@id\":\"http://a\",\"@direction\":\"up\"}}",
+        "{\"a\":{\"@id\":\"http://a\",\"@prefix\":\"true\"}}",
+    };
+    for (contexts) |context| {
+        errdefer std.debug.print("context: {s}\n", .{context});
+        if (expandTermA(context)) return error.TestExpectedError else |e| try std.testing.expectEqual(Error.ExpansionUnsupported, e);
+    }
+    // Null removes what was set.
+    try expandTermA("[{\"@vocab\":null,\"@base\":null,\"@language\":null,\"@direction\":null},null,{\"a\":null}]");
+    try expandTermA("{\"a\":{\"@id\":null,\"@language\":null,\"@direction\":null}}");
+}
+
+test "SONNY-8483: members that are neither a term nor an IRI are dropped" {
+    const cases = [_]struct { document: []const u8, want: []const u8 }{
+        .{ .document = "{\"@id\":\"http://a\",\"p\":{\"http://q\":1},\"http://q\":2}", .want = "{\"@id\":\"http://a\",\"http://q\":2}" },
+        // Not even looked at
+        .{ .document = "{\"p\":{\"@unknown\":1}}", .want = "{}" },
+        .{ .document = "{\"\":1,\"a/b\":2,\"_:c\":3,\"urn:d\":4}", .want = "{\"_:c\":3,\"urn:d\":4}" },
+        // A vocabulary or a term that gives no IRI
+        .{ .document = "{\"@context\":{\"@vocab\":\"v/\",\"q\":\"r\"},\"p\":1,\"q\":2}", .want = "{}" },
+        .{ .document = "{\"http://p\":{\"@value\":\"x\",\"note\":1}}", .want = "{\"http://p\":{\"@value\":\"x\"}}" },
+        .{ .document = "{\"http://p\":{\"@list\":[1],\"note\":1}}", .want = "{\"http://p\":{\"@list\":[1]}}" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("document: {s}\n", .{case.document});
+        try expectOutput(.expand, case.document, "null", .{}, case.want);
+    }
+    try expectOutput(.compact, "{\"p\":1,\"http://q\":2}", "{\"p\":\"http://p\"}", .{}, "{\"http://q\":2}");
 }

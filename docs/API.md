@@ -880,9 +880,10 @@ document of a million values with 1,100,000 in about half a second.
 
 Expand JSON-LD document. Names become IRIs, but a single value stays outside of
 an array, and a value without a type or a language outside of a value object. A
-member whose name is neither a term nor an IRI is kept as it is. What is not
+member whose name is neither a term nor an IRI is dropped. What is not
 supported, such as `@nest`, reverse terms, and containers other than `@list` and
-`@set`, fails with `ExpansionUnsupported`:
+`@set`, fails with `ExpansionUnsupported`, and so does a context with a value of
+the wrong type:
 
 ```zig
 pub fn ldExpand(
