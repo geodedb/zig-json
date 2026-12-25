@@ -46,9 +46,19 @@ pub const KeyIndex = struct {
         };
     }
 
+    /// Whether there is more than one member with the name `key`
+    pub fn isRepeated(self: KeyIndex, key: []const u8) bool {
+        const end = self.endOf(key);
+        return end >= 2 and std.mem.eql(u8, self.members[self.order[end - 2]].k, key);
+    }
+
+    fn endOf(self: KeyIndex, key: []const u8) usize {
+        return std.sort.upperBound(usize, self.order, Context{ .members = self.members, .key = key }, Context.compare);
+    }
+
     /// The position of the last member with the name `key`
     pub fn findLast(self: KeyIndex, key: []const u8) ?usize {
-        const end = std.sort.upperBound(usize, self.order, Context{ .members = self.members, .key = key }, Context.compare);
+        const end = self.endOf(key);
         if (end == 0) return null;
         const i = self.order[end - 1];
         return if (std.mem.eql(u8, self.members[i].k, key)) i else null;

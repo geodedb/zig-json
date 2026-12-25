@@ -18,7 +18,7 @@ fn BudgetError(comptime Budget: type) type {
 }
 
 /// Whether `a` and `b` are equal, accounting for every comparison: that of two
-/// objects takes up to the product of their sizes. Members are equal in any
+/// objects with a different order takes up to the product of their sizes. Members are equal in any
 /// order, but those with the same name must be in the same one. With exponents
 /// beyond the limit of `Number`, equality can take all of the budget.
 pub fn eql(budget: anytype, a: Value, b: Value) BudgetError(@TypeOf(budget))!bool {
@@ -46,6 +46,12 @@ pub fn eql(budget: anytype, a: Value, b: Value) BudgetError(@TypeOf(budget))!boo
         },
         .obj => |obj| {
             if (obj.len != b.obj.len) return false;
+            // Usually the names are in the same order, so that members with the
+            // same position belong together.
+            if (try sameNames(budget, obj, b.obj)) {
+                for (obj, b.obj) |m, other| if (!try eql(budget, m.v, other.v)) return false;
+                return true;
+            }
             for (obj, 0..) |m, i| {
                 // The second member with a name is compared to the second one with
                 // that name. Every member of `b` is therefore compared to one.
@@ -63,6 +69,15 @@ pub fn eql(budget: anytype, a: Value, b: Value) BudgetError(@TypeOf(budget))!boo
             return true;
         },
     }
+}
+
+/// Whether two objects of the same size have the same names in the same order.
+fn sameNames(budget: anytype, a: []const json.Member, b: []const json.Member) BudgetError(@TypeOf(budget))!bool {
+    for (a, b, 0..) |m, other, i| {
+        if (i % 4 == 0) try budget.step(1);
+        if (!try eqlStr(budget, m.k, other.k)) return false;
+    }
+    return true;
 }
 
 fn eqlStr(budget: anytype, a: []const u8, b: []const u8) BudgetError(@TypeOf(budget))!bool {
