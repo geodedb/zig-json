@@ -753,9 +753,8 @@ defer json.freeValue(allocator, value);
 ## SIMD Primitives
 
 The library ships a set of standalone, tested SIMD scanning primitives in the
-`simd` module (re-exported as `json.simd_mod`). They are **opt-in** and are
-**not** wired into the default parser/tokenizer/unmarshaler, which are scalar.
-They operate on raw byte slices and do not, by themselves, perform JSON
+`simd` module (re-exported as `json.simd_mod`). The parser of `json.parse` uses
+`skipWhitespaceSIMD` and `scanStringSIMD`; the others are **opt-in**. They operate on raw byte slices and do not, by themselves, perform JSON
 validation, escape decoding, or surrogate-pair handling.
 
 ### `SimdParser`
