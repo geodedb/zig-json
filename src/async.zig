@@ -594,10 +594,10 @@ pub const AsyncParser = struct {
     fn advance(self: *Self) void {
         if (self.pos < self.input.items.len) {
             if (self.input.items[self.pos] == '\n') {
-                self.line += 1;
+                self.line +|= 1;
                 self.col = 1;
             } else {
-                self.col += 1;
+                self.col +|= 1;
             }
             self.pos += 1;
             self.bytes_since_yield += 1;
@@ -1566,4 +1566,16 @@ test "SONNY-8483: recovery removes whole members and items" {
         defer doc.deinit();
         try std.testing.expect(result.completed.eql(doc.root));
     }
+}
+
+test "SONNY-8483: the async parser counts lines and columns up to the largest number" {
+    const max = std.math.maxInt(u32);
+    var parser = AsyncParser.init(std.testing.allocator, .{});
+    defer parser.deinit();
+    try parser.addInput("  \n [1,\n2]");
+    parser.line = max;
+    parser.col = max;
+    const result = parser.parse();
+    defer if (result == .completed) freeValue(std.testing.allocator, result.completed);
+    try std.testing.expect(result == .completed);
 }
