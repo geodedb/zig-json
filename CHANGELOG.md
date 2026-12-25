@@ -108,6 +108,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   returns an error other than `error.NotFound`. A schema that an external schema
   contains is used only for references of that schema and of those that refer to
   it (SONNY-8483).
+- `ldCompact` no longer uses a compact IRI or an IRI as a key if the context
+  defines it as a term with another meaning (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

@@ -2094,9 +2094,13 @@ pub const Processor = struct {
     fn standsFor(self: *Self, context: *const Context, text: []const u8, iri: []const u8, place: IriPlace) (Error || std.mem.Allocator.Error)!bool {
         const vocab = place != .id;
         if (vocab) {
-            // A term without an IRI; a member with this name has no meaning, as
-            // it should be for a name that is no IRI.
-            if (context.getTerm(text)) |def| if (def.iri == null) return place == .key and !isIriOrBlank(iri);
+            if (context.getTerm(text)) |def| {
+                // A term without an IRI; a member with this name has no meaning,
+                // as it should be for a name that is no IRI.
+                if (def.iri == null) return place == .key and !isIriOrBlank(iri);
+                // The term would apply, not the IRI.
+                if (place == .key and !def.keepsValues()) return false;
+            }
         }
         const expanded = try context.expandIri(text, vocab, false) orelse
             (if (place == .key) null else try resolveIri(self.allocator, context.base orelse self.options.base, text)) orelse
@@ -5213,4 +5217,46 @@ test "SONNY-8483: compaction accounts for every prefix it tries" {
     defer doc.deinit();
     try std.testing.expectError(Error.ProcessingLimitExceeded, compact(a, doc.root, ctx.root, .{ .max_operations = 50_000 }));
     freeValue(a, try compact(a, doc.root, ctx.root, .{}));
+}
+
+test "SONNY-8483: compaction does not use names that change a value" {
+    const a = std.testing.allocator;
+    const document = "{\"http://e/p\":\"x\",\"@type\":\"http://e/p\"}";
+    for ([_]struct { []const u8, ?[]const u8 }{
+        // As a compact IRI: with another prefix, or else as an IRI
+        .{ "{\"ex\":\"http://e/\",\"ex:p\":{\"@id\":\"http://e/p\",\"@container\":\"@list\"}}", "{\"http://e/p\":\"x\",\"@type\":\"ex:p\"}" },
+        .{ "{\"ex\":\"http://e/\",\"ex:p\":{\"@id\":\"http://e/p\",\"@type\":\"@json\"}}", "{\"http://e/p\":\"x\",\"@type\":\"ex:p\"}" },
+        .{ "{\"ex\":\"http://e/\",\"ey\":\"http://e/\",\"ex:p\":{\"@id\":\"http://e/p\",\"@container\":\"@list\"}}", "{\"ey:p\":\"x\",\"@type\":\"ex:p\"}" },
+        // As an IRI
+        .{ "{\"http://e/p\":{\"@id\":\"http://e/p\",\"@container\":\"@list\"}}", null },
+        .{ "{\"http://e/p\":{\"@id\":\"http://e/p\",\"@container\":\"@list\"},\"ex\":\"http://e/\"}", "{\"ex:p\":\"x\",\"@type\":\"ex:p\"}" },
+        // A term that gives its values a type is known to change them.
+        .{ "{\"ex\":\"http://e/\",\"ex:p\":{\"@id\":\"http://e/p\",\"@type\":\"@id\"}}", "{\"ex:p\":{\"@value\":\"x\"},\"@type\":\"ex:p\"}" },
+    }) |case| {
+        const context, const want = case;
+        errdefer std.debug.print("context: {s}\n", .{context});
+        var err = json.ParseError.init();
+        var doc = try json.parse(a, document, .{}, &err);
+        defer doc.deinit();
+        var ctx = try json.parse(a, context, .{}, &err);
+        defer ctx.deinit();
+        const compacted = compact(a, doc.root, ctx.root, .{}) catch |e| {
+            try std.testing.expectEqual(Error.ExpansionUnsupported, e);
+            try std.testing.expectEqual(null, want);
+            continue;
+        };
+        defer freeValue(a, compacted);
+
+        // Read with the context, the output means the same as the document.
+        const text = try json.stringify(a, compacted);
+        defer a.free(text);
+        const with_context = try std.fmt.allocPrint(a, "{{\"@context\":{s},{s}", .{ context, text[1..] });
+        defer a.free(with_context);
+        const meaning = if (std.mem.indexOf(u8, text, "@value") != null)
+            "{\"http://e/p\":{\"@value\":\"x\"},\"@type\":\"http://e/p\"}"
+        else
+            document;
+        try expectOutput(.expand, with_context, "null", .{}, meaning);
+        try std.testing.expectEqualStrings(want orelse return error.TestUnexpectedResult, text);
+    }
 }
