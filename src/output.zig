@@ -112,7 +112,7 @@ fn writeUnit(writer: anytype, unit: u16) !void {
 pub fn writeNumber(writer: anytype, number: json.Number) !void {
     if (value_mod.isNumberLexeme(number.lexeme)) return writer.writeAll(number.lexeme);
     if (number.digits.len == 0) {
-        // The parser does not normalize the number +1 of JSON5.
+        // Only a number built by the caller has "+" and no digits.
         if (std.mem.startsWith(u8, number.lexeme, "+") and value_mod.isNumberLexeme(number.lexeme[1..])) {
             return writer.writeAll(number.lexeme[1..]);
         }
