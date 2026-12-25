@@ -49,6 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ErrorCode.SchemaInvalid` (SONNY-8483).
 - `compileSchema` resolves each reference once; validation does not resolve any
   (SONNY-8483).
+- The budget of `ldFrame` covers values that do not match (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

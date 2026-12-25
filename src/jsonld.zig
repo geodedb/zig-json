@@ -1957,10 +1957,11 @@ pub const Processor = struct {
     }
 
     fn matchesFrame(self: *Self, value: json.Value, frame_obj: []const json.Member) !bool {
+        try self.spend(1, 0);
         if (value != .obj) return false;
 
         // Check @type constraint
-        try self.spend(1 + frame_obj.len / 4, 0);
+        try self.spend(frame_obj.len / 4, 0);
         for (frame_obj) |frame_member| {
             if (std.mem.eql(u8, frame_member.k, Keywords.type_kw)) {
                 var found = false;
@@ -4363,4 +4364,21 @@ test "SONNY-8483: N-Quads output accounts for language tags" {
     context[0].v = .{ .str = "en" };
     @memset(strings, .{ .str = "" });
     a.free(try toNQuads(a, .{ .obj = &members }, .{ .max_operations = 100_000 }));
+}
+
+test "SONNY-8483: a frame accounts for the values it skips" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const numbers = try arena.allocator().alloc(json.Value, 10_000);
+    @memset(numbers, .{ .bool = true });
+    var input = [_]json.Member{.{ .k = "http://a/p", .v = .{ .arr = numbers } }};
+    var empty = [_]json.Member{};
+    const frame_members = try arena.allocator().alloc(json.Member, 1_000);
+    @memset(frame_members, .{ .k = "http://a/p", .v = .{ .obj = &empty } });
+
+    if (frame(a, .{ .obj = &input }, .{ .obj = frame_members }, .{ .max_operations = 1_000_000 })) |framed| {
+        freeValue(a, framed);
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(Error.ProcessingLimitExceeded, err);
 }
