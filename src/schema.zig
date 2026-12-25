@@ -60,6 +60,13 @@ pub const SchemaNode = struct {
     /// The schemas that `ref` and `dynamic_ref` lead to, set by `compile`
     ref_node: ?*const SchemaNode = null,
     dynamic_ref_node: ?*const SchemaNode = null,
+    /// The name of the $dynamicAnchor at `dynamic_ref_node`, if `dynamic_ref`
+    /// uses it: the dynamic scope then has a say in where it leads.
+    dynamic_ref_anchor: ?[]const u8 = null,
+    /// The nearest ancestor with an $id, or else the root
+    resource: ?*const SchemaNode = null,
+    /// The nodes of a resource with a $dynamicAnchor, by name
+    dynamic_anchors: std.StringHashMapUnmanaged(*const SchemaNode) = .empty,
 
     schema_type: ?std.EnumSet(TypeName) = null,
     const_val: ?Value = null,
@@ -206,7 +213,7 @@ pub fn compile(a: std.mem.Allocator, doc: *const Document, opts: SchemaOptions, 
     try id_registry.put("", root);
 
     // Collect anchors and $id values with base URI context
-    try collectIdentifiers(root, alloc, "", &limits, err, &anchors, &dynamic_anchors, &id_registry);
+    try collectIdentifiers(root, alloc, "", root, &limits, err, &anchors, &dynamic_anchors, &id_registry);
 
     // Fetch external schemas if there is a resolver
     var fetched = std.StringHashMap(void).init(alloc);
@@ -284,7 +291,7 @@ fn resolveExternalRef(
     // Collect identifiers from the external schema. It answers to the URI it
     // was fetched from, whatever its own $id says.
     try register(id_registry, uri_base, ext_root, err);
-    try collectIdentifiers(ext_root, alloc, uri_base, limits, err, anchors, dynamic_anchors, id_registry);
+    try collectIdentifiers(ext_root, alloc, uri_base, ext_root, limits, err, anchors, dynamic_anchors, id_registry);
 
     // External refs in the fetched schema come later
     try limits.pending.append(alloc, ext_root);
@@ -324,7 +331,12 @@ fn resolveExternalRefs(
             node.ref_node = try resolveRef(alloc, &known, ref, node.base_uri, limits, err) orelse return unresolvedRef(err);
         }
         if (node.dynamic_ref) |ref| {
-            node.dynamic_ref_node = try resolveDynamicRef(alloc, &known, ref, node.base_uri, limits, err) orelse return unresolvedRef(err);
+            const target = try resolveRef(alloc, &known, ref, node.base_uri, limits, err) orelse return unresolvedRef(err);
+            node.dynamic_ref_node = target;
+            if (target.dynamic_anchor) |name| {
+                const frag_pos = std.mem.indexOfScalar(u8, ref, '#') orelse ref.len;
+                if (std.mem.eql(u8, ref[@min(frag_pos + 1, ref.len)..], name)) node.dynamic_ref_anchor = name;
+            }
         }
     }
 
@@ -354,6 +366,7 @@ fn collectIdentifiers(
     node: *SchemaNode,
     alloc: std.mem.Allocator,
     base_uri: []const u8,
+    resource: *SchemaNode,
     limits: *CompileLimits,
     err: *ParseError,
     anchors: *std.StringHashMap(*SchemaNode),
@@ -362,17 +375,20 @@ fn collectIdentifiers(
 ) CompileError!void {
     // Determine the new base URI for this node
     var current_base = base_uri;
+    var current_resource = resource;
     if (node.id) |id| {
         // Resolve $id against current base URI. An empty fragment is allowed and
         // means the same as none.
         try limits.spend(base_uri.len + id.len, err);
         const resolved_id = try resolveIdUri(alloc, base_uri, if (std.mem.endsWith(u8, id, "#")) id[0 .. id.len - 1] else id);
         current_base = resolved_id;
+        current_resource = node;
         try register(id_registry, resolved_id, node, err);
     }
 
     // Store the base URI in the node for $ref resolution
     node.base_uri = current_base;
+    node.resource = current_resource;
 
     // Register anchors with their full URI (base + #anchor)
     if (node.anchor) |anch| {
@@ -385,19 +401,15 @@ fn collectIdentifiers(
     }
     if (node.dynamic_anchor) |danch| {
         try limits.spend((current_base.len + danch.len) / 4, err);
-        // Only register plain anchor if not already registered (outermost wins per $dynamicRef spec)
-        if (!dynamic_anchors.contains(danch)) {
-            try dynamic_anchors.put(danch, node);
-        }
-        // Always register with full URI (uniquely identifies this specific anchor)
         const full_anchor = try std.fmt.allocPrint(alloc, "{s}#{s}", .{ current_base, danch });
         try register(dynamic_anchors, full_anchor, node, err);
         // Both kinds of anchor share their names.
         if (anchors.get(full_anchor)) |other| if (other != node) return invalidSchema(err);
+        try current_resource.dynamic_anchors.put(alloc, danch, node);
     }
 
     // Recurse into child schemas with updated base URI
-    try visitChildren(node, collectIdentifiers, .{ alloc, current_base, limits, err, anchors, dynamic_anchors, id_registry });
+    try visitChildren(node, collectIdentifiers, .{ alloc, current_base, current_resource, limits, err, anchors, dynamic_anchors, id_registry });
 }
 
 /// Make `uri` lead to `node`. A schema in which it leads to another one is
@@ -748,6 +760,12 @@ const ValidateError = error{ OutOfMemory, RegexLimit, ValidationLimit, DepthLimi
 /// Steps for visiting one schema node with one value.
 const node_steps = 8;
 
+/// The schema resources that validation has entered to get to a node.
+const Scope = struct {
+    resource: *const SchemaNode,
+    outer: ?*const Scope,
+};
+
 const ValidationContext = struct {
     allocator: std.mem.Allocator,
     errors: std.ArrayList(ValidationError),
@@ -764,6 +782,8 @@ const ValidationContext = struct {
     scratch: *regex_mod.Scratch,
     opts: SchemaOptions,
     schema: *const CompiledSchema,
+    /// The innermost resource, whose entry is on the stack of `validateNode`
+    scope: ?*const Scope,
     evaluated_props: std.StringHashMap(void),
     evaluated_items: std.AutoHashMap(usize, void),
     fn init(a: std.mem.Allocator, sch: *const CompiledSchema, opts: SchemaOptions, limit: *?ValidationError, steps: *u64, scratch: *regex_mod.Scratch) ValidationContext {
@@ -776,6 +796,7 @@ const ValidationContext = struct {
             .scratch = scratch,
             .opts = opts,
             .schema = sch,
+            .scope = null,
             .evaluated_props = std.StringHashMap(void).init(a),
             .evaluated_items = std.AutoHashMap(usize, void).init(a),
         };
@@ -784,7 +805,9 @@ const ValidationContext = struct {
     /// A context for a subschema whose failures do not fail `self`.
     fn nested(self: *ValidationContext) error{ValidationLimit}!ValidationContext {
         try self.spend(2 * node_steps);
-        return init(self.allocator, self.schema, self.opts, self.limit, self.steps, self.scratch);
+        var ctx = init(self.allocator, self.schema, self.opts, self.limit, self.steps, self.scratch);
+        ctx.scope = self.scope;
+        return ctx;
     }
 
     fn deinit(self: *ValidationContext) void {
@@ -1017,18 +1040,6 @@ fn resolveRef(alloc: std.mem.Allocator, schema: *const CompiledSchema, ref: []co
     return schema.anchors.get(uri) orelse schema.dynamic_anchors.get(uri);
 }
 
-/// Resolve a $dynamicRef to a SchemaNode
-/// It resolves like a $ref first. Only if that leads to a $dynamicAnchor does
-/// the dynamic scope matter; per JSON Schema 2020-12 the OUTERMOST anchor of the
-/// name in it wins, here the first one registered under the plain name.
-fn resolveDynamicRef(alloc: std.mem.Allocator, schema: *const CompiledSchema, ref: []const u8, current_base: []const u8, limits: *CompileLimits, err: *ParseError) CompileError!?*const SchemaNode {
-    const initial = try resolveRef(alloc, schema, ref, current_base, limits, err) orelse return null;
-    const anchor = initial.dynamic_anchor orelse return initial;
-    const frag_pos = std.mem.indexOfScalar(u8, ref, '#') orelse return initial;
-    if (!std.mem.eql(u8, ref[frag_pos + 1 ..], anchor)) return initial;
-    return schema.dynamic_anchors.get(anchor) orelse initial;
-}
-
 /// Resolve a JSON pointer within a SchemaNode tree
 fn resolvePointer(alloc: std.mem.Allocator, root: *const SchemaNode, ptr: []const u8, limits: *CompileLimits, err: *ParseError) CompileError!?*const SchemaNode {
     if (ptr.len == 0) return root;
@@ -1176,13 +1187,29 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
         return;
     }
 
+    const outer = ctx.scope;
+    defer ctx.scope = outer;
+    var scope: Scope = undefined;
+    if (node.resource) |resource| if (outer == null or outer.?.resource != resource) {
+        scope = .{ .resource = resource, .outer = outer };
+        ctx.scope = &scope;
+    };
+
     if (node.ref != null) {
         const ref_node = node.ref_node orelse return ctx.unresolved(inst_ptr, node.location, "$ref");
         try validateNode(ctx, inst, ref_node, inst_ptr, depth + 1, sdepth + 1);
     }
 
     if (node.dynamic_ref != null) {
-        const ref_node = node.dynamic_ref_node orelse return ctx.unresolved(inst_ptr, node.location, "$dynamicRef");
+        var ref_node = node.dynamic_ref_node orelse return ctx.unresolved(inst_ptr, node.location, "$dynamicRef");
+        if (node.dynamic_ref_anchor) |name| {
+            // The outermost resource with an anchor of that name wins.
+            var next = ctx.scope;
+            while (next) |entered| : (next = entered.outer) {
+                try ctx.spend(1 + name.len / 64);
+                ref_node = entered.resource.dynamic_anchors.get(name) orelse ref_node;
+            }
+        }
         try validateNode(ctx, inst, ref_node, inst_ptr, depth + 1, sdepth + 1);
     }
 
@@ -3052,5 +3079,36 @@ test "SONNY-8483: an identifier names one schema" {
     for (good) |schema_json| {
         errdefer std.debug.print("schema: {s}\n", .{schema_json});
         try std.testing.expectEqual(null, try compileCode(a, schema_json, .{}, resolver));
+    }
+}
+
+test "SONNY-8483: a dynamic reference leads to the outermost resource entered" {
+    const a = std.testing.allocator;
+    // `nums` is also entered through `strs`, `decoy` never.
+    const schema_json =
+        \\{"$id":"http://e/root","$defs":{
+        \\"decoy":{"$id":"decoy","$dynamicAnchor":"T","type":"null"},
+        \\"list":{"$id":"list","items":{"$dynamicRef":"#T"},"$defs":{"T":{"$dynamicAnchor":"T"}}},
+        \\"strs":{"$id":"strs","$ref":"list","properties":{"nums":{"$ref":"nums"}},"$defs":{"T":{"$dynamicAnchor":"T","type":"string"}}},
+        \\"nums":{"$id":"nums","$ref":"list","$defs":{"T":{"$dynamicAnchor":"T","type":"integer"}}}},
+        \\"properties":{"strs":{"$ref":"strs"},"nums":{"$ref":"nums"},"list":{"$ref":"list"},
+        \\"not_strs":{"not":{"$ref":"strs"}}}}
+    ;
+    const cases = [_]struct { []const u8, bool }{
+        .{ "{\"strs\":[\"a\"],\"nums\":[1],\"list\":[1,\"a\",{}]}", true },
+        .{ "{\"nums\":[1],\"strs\":[\"a\"]}", true },
+        .{ "{\"strs\":[1]}", false },
+        .{ "{\"nums\":[\"a\"]}", false },
+        .{ "{\"not_strs\":[1]}", true },
+        .{ "{\"not_strs\":[\"a\"]}", false },
+        .{ "{\"strs\":{\"nums\":[\"a\"]}}", true },
+        .{ "{\"strs\":{\"nums\":[1]}}", false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("instance: {s}\n", .{case[0]});
+        var err = json.ParseError.init();
+        var inst = try json.parse(a, case[0], .{}, &err);
+        defer inst.deinit();
+        try std.testing.expectEqual(case[1], try verdict(schema_json, inst.root, .{}));
     }
 }
