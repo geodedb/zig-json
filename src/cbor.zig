@@ -17,6 +17,8 @@
 
 const std = @import("std");
 const json = @import("json.zig");
+const encode_mod = @import("encode.zig");
+const value_mod = @import("value.zig");
 
 /// CBOR major types (3 high bits of the initial byte)
 pub const MajorType = enum(u3) {
@@ -113,6 +115,9 @@ pub const DecodeOptions = struct {
     allow_indefinite: bool = true,
     /// Strict mode (reject unknown tags)
     strict: bool = false,
+    /// Decode NaN and the infinities as null. By default they fail with
+    /// `InvalidFloat`, since JSON cannot represent them.
+    non_finite_as_null: bool = false,
 };
 
 /// CBOR encode/decode errors
@@ -529,14 +534,8 @@ pub const Decoder = struct {
     fn decodeUnsignedInt(self: *Self, additional: u5) !json.Value {
         const value = try self.readArgument(additional);
         var buf: [32]u8 = undefined;
-        const formatted = std.fmt.bufPrint(&buf, "{d}", .{value}) catch return error.IntegerOverflow;
-        const lexeme = try self.allocator.dupe(u8, formatted);
-        return .{ .num = .{
-            .lexeme = lexeme,
-            .sign = 1,
-            .digits = lexeme,
-            .exp10 = 0,
-        } };
+        const formatted = std.fmt.bufPrint(&buf, "{d}", .{value}) catch unreachable;
+        return value_mod.number(self.allocator, formatted);
     }
 
     fn decodeNegativeInt(self: *Self, additional: u5) !json.Value {
@@ -545,14 +544,8 @@ pub const Decoder = struct {
         const actual: i128 = -1 - @as(i128, value);
 
         var buf: [40]u8 = undefined;
-        const formatted = std.fmt.bufPrint(&buf, "{d}", .{actual}) catch return error.IntegerOverflow;
-        const lexeme = try self.allocator.dupe(u8, formatted);
-        return .{ .num = .{
-            .lexeme = lexeme,
-            .sign = -1,
-            .digits = if (lexeme[0] == '-') lexeme[1..] else lexeme,
-            .exp10 = 0,
-        } };
+        const formatted = std.fmt.bufPrint(&buf, "{d}", .{actual}) catch unreachable;
+        return value_mod.number(self.allocator, formatted);
     }
 
     fn decodeByteString(self: *Self, additional: u5) !json.Value {
@@ -853,21 +846,21 @@ pub const Decoder = struct {
                 const bits = std.mem.bigToNative(u16, @bitCast(bytes[0..2].*));
                 const f16_val: f16 = @bitCast(bits);
                 const f64_val: f64 = f16_val;
-                return floatToValue(self.allocator, f64_val);
+                return floatToValue(self.allocator, self.options, f64_val);
             },
             26 => {
                 // Single-precision float
                 const bytes = try self.readBytes(4);
                 const bits = std.mem.bigToNative(u32, @bitCast(bytes[0..4].*));
                 const f32_val: f32 = @bitCast(bits);
-                return floatToValue(self.allocator, f32_val);
+                return floatToValue(self.allocator, self.options, f32_val);
             },
             27 => {
                 // Double-precision float
                 const bytes = try self.readBytes(8);
                 const bits = std.mem.bigToNative(u64, @bitCast(bytes[0..8].*));
                 const f64_val: f64 = @bitCast(bits);
-                return floatToValue(self.allocator, f64_val);
+                return floatToValue(self.allocator, self.options, f64_val);
             },
             31 => return error.UnexpectedBreak,
             else => return error.InvalidSimpleValue,
@@ -881,68 +874,17 @@ pub const Decoder = struct {
 
 /// Convert a decoded CBOR float into a JSON number value.
 ///
-/// Handles the NaN / +Infinity / -Infinity special cases (which `{d}`
-/// formatting cannot round-trip into a valid JSON number lexeme) before
-/// falling back to decimal formatting. Shared by both the non-streaming
-/// `Decoder` and the `StreamingDecoder` so the two produce identical output
-/// for the same bytes (QUAL-017).
-fn floatToValue(allocator: std.mem.Allocator, value: anytype) CborError!json.Value {
-    const f64_val: f64 = @floatCast(value);
-
-    // Handle special values. The lexeme is heap-allocated like every other
-    // decoded number so that freeValue() can free it uniformly -- returning a
-    // string literal here would make freeValue() perform an invalid free.
-    if (std.math.isNan(f64_val)) {
-        const lexeme = try allocator.dupe(u8, "NaN");
-        return .{ .num = .{ .lexeme = lexeme, .sign = 1, .digits = lexeme, .exp10 = 0 } };
-    } else if (std.math.isInf(f64_val)) {
-        if (f64_val < 0) {
-            const lexeme = try allocator.dupe(u8, "-Infinity");
-            return .{ .num = .{ .lexeme = lexeme, .sign = -1, .digits = lexeme[1..], .exp10 = 0 } };
-        }
-        const lexeme = try allocator.dupe(u8, "Infinity");
-        return .{ .num = .{ .lexeme = lexeme, .sign = 1, .digits = lexeme, .exp10 = 0 } };
+/// JSON has no NaN and no infinity: they are an error, or null if the options
+/// say so. Shared by `Decoder` and `StreamingDecoder` (QUAL-017).
+fn floatToValue(allocator: std.mem.Allocator, options: DecodeOptions, value: f64) CborError!json.Value {
+    if (!std.math.isFinite(value)) {
+        return if (options.non_finite_as_null) .null else error.InvalidFloat;
     }
-
-    var buf: [32]u8 = undefined;
-    const formatted = std.fmt.bufPrint(&buf, "{d}", .{f64_val}) catch {
-        return error.InvalidFloat;
-    };
-    const lexeme = try allocator.dupe(u8, formatted);
-    return .{ .num = .{
-        .lexeme = lexeme,
-        .sign = if (f64_val < 0) @as(i8, -1) else @as(i8, 1),
-        .digits = lexeme,
-        .exp10 = 0,
-    } };
+    var buf: [encode_mod.float_lexeme_buf_len]u8 = undefined;
+    return value_mod.number(allocator, encode_mod.renderFloatLexeme(&buf, value));
 }
 
-fn freeValue(allocator: std.mem.Allocator, value: json.Value) void {
-    switch (value) {
-        .null, .bool => {},
-        .num => |n| {
-            // Free the lexeme if it was heap-allocated
-            // We always allocate lexeme in CBOR decoding
-            if (n.lexeme.len > 0) {
-                allocator.free(n.lexeme);
-            }
-        },
-        .str => |s| allocator.free(s),
-        .arr => |arr| {
-            for (arr) |item| {
-                freeValue(allocator, item);
-            }
-            allocator.free(arr);
-        },
-        .obj => |obj| {
-            for (obj) |m| {
-                allocator.free(m.k);
-                freeValue(allocator, m.v);
-            }
-            allocator.free(obj);
-        },
-    }
-}
+const freeValue = value_mod.free;
 
 fn encodeBase64(allocator: std.mem.Allocator, data: []const u8) ![]const u8 {
     const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1412,28 +1354,16 @@ pub const StreamingDecoder = struct {
     fn decodeUnsignedInt(self: *Self, additional: u5) !json.Value {
         const value = try self.readArgument(additional);
         var buf: [32]u8 = undefined;
-        const formatted = std.fmt.bufPrint(&buf, "{d}", .{value}) catch return error.IntegerOverflow;
-        const lexeme = try self.allocator.dupe(u8, formatted);
-        return .{ .num = .{
-            .lexeme = lexeme,
-            .sign = 1,
-            .digits = lexeme,
-            .exp10 = 0,
-        } };
+        const formatted = std.fmt.bufPrint(&buf, "{d}", .{value}) catch unreachable;
+        return value_mod.number(self.allocator, formatted);
     }
 
     fn decodeNegativeInt(self: *Self, additional: u5) !json.Value {
         const value = try self.readArgument(additional);
         const actual: i128 = -1 - @as(i128, value);
         var buf: [40]u8 = undefined;
-        const formatted = std.fmt.bufPrint(&buf, "{d}", .{actual}) catch return error.IntegerOverflow;
-        const lexeme = try self.allocator.dupe(u8, formatted);
-        return .{ .num = .{
-            .lexeme = lexeme,
-            .sign = -1,
-            .digits = if (lexeme[0] == '-') lexeme[1..] else lexeme,
-            .exp10 = 0,
-        } };
+        const formatted = std.fmt.bufPrint(&buf, "{d}", .{actual}) catch unreachable;
+        return value_mod.number(self.allocator, formatted);
     }
 
     fn decodeByteString(self: *Self, additional: u5) !json.Value {
@@ -1557,19 +1487,19 @@ pub const StreamingDecoder = struct {
                 const bits = std.mem.bigToNative(u16, @bitCast(bytes[0..2].*));
                 const f16_val: f16 = @bitCast(bits);
                 const f64_val: f64 = f16_val;
-                return floatToValue(self.allocator, f64_val);
+                return floatToValue(self.allocator, self.options, f64_val);
             },
             26 => {
                 // Single-precision float
                 const bytes = try self.readBytes(4);
                 const f32_val: f32 = @bitCast(std.mem.bigToNative(u32, @bitCast(bytes[0..4].*)));
-                return floatToValue(self.allocator, f32_val);
+                return floatToValue(self.allocator, self.options, f32_val);
             },
             27 => {
                 // Double-precision float
                 const bytes = try self.readBytes(8);
                 const f64_val: f64 = @bitCast(std.mem.bigToNative(u64, @bitCast(bytes[0..8].*)));
-                return floatToValue(self.allocator, f64_val);
+                return floatToValue(self.allocator, self.options, f64_val);
             },
             31 => return error.UnexpectedBreak,
             else => return error.InvalidSimpleValue,
@@ -2161,38 +2091,6 @@ test "QUAL-017: decoders agree on half/single/double floats" {
     try expectDecodersEquivalent(&[_]u8{ 0xfb, 0x3f, 0xf1, 0x99, 0x99, 0x99, 0x99, 0x99, 0x9a });
 }
 
-test "QUAL-017: decoders agree on NaN and Infinity" {
-    const allocator = std.testing.allocator;
-
-    // Half-precision NaN: 0xf9 0x7e 0x00
-    {
-        const nan_bytes = [_]u8{ 0xf9, 0x7e, 0x00 };
-        try expectDecodersEquivalent(&nan_bytes);
-        const v = try decodeStreamingOne(allocator, &nan_bytes);
-        defer free(allocator, v);
-        try std.testing.expect(v == .num);
-        try std.testing.expectEqualStrings("NaN", v.num.lexeme);
-    }
-    // Half-precision +Infinity: 0xf9 0x7c 0x00
-    {
-        const inf_bytes = [_]u8{ 0xf9, 0x7c, 0x00 };
-        try expectDecodersEquivalent(&inf_bytes);
-        const v = try decodeStreamingOne(allocator, &inf_bytes);
-        defer free(allocator, v);
-        try std.testing.expect(v == .num);
-        try std.testing.expectEqualStrings("Infinity", v.num.lexeme);
-    }
-    // Half-precision -Infinity: 0xf9 0xfc 0x00
-    {
-        const ninf_bytes = [_]u8{ 0xf9, 0xfc, 0x00 };
-        try expectDecodersEquivalent(&ninf_bytes);
-        const v = try decodeStreamingOne(allocator, &ninf_bytes);
-        defer free(allocator, v);
-        try std.testing.expect(v == .num);
-        try std.testing.expectEqualStrings("-Infinity", v.num.lexeme);
-    }
-}
-
 test "QUAL-017: decoders agree on simple-value 24 (null/undefined)" {
     const allocator = std.testing.allocator;
 
@@ -2426,5 +2324,48 @@ test "encode integers over the whole CBOR range" {
         const bytes = try encode(allocator, doc.root, .{});
         defer allocator.free(bytes);
         try std.testing.expectEqualSlices(u8, case[1], bytes);
+    }
+}
+
+fn decodeBoth(data: []const u8) ![2]json.Value {
+    const whole = try decode(std.testing.allocator, data, .{});
+    errdefer free(std.testing.allocator, whole);
+    return .{ whole, try decodeStreamingOne(std.testing.allocator, data) };
+}
+
+test "decoded numbers equal parsed ones" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "\x00", "0" },
+        .{ "\x18\x64", "100" },
+        .{ "\x39\x03\xe7", "-1000" },
+        .{ "\xf9\x3e\x00", "1.5" },
+        .{ "\xf9\xbe\x00", "-1.5" },
+        .{ "\xf9\x80\x00", "0" },
+        .{ "\xf9\x49\x00", "10.0" },
+        .{ "\xfb\x7e\x37\xe4\x3c\x88\x00\x75\x9c", "1e300" },
+        .{ "\xfb\x00\x00\x00\x00\x00\x00\x00\x01", "5e-324" },
+    };
+    for (cases) |case| {
+        var err = json.ParseError.init();
+        var doc = try json.parse(allocator, case[1], .{}, &err);
+        defer doc.deinit();
+        const three: json.Number = .{ .lexeme = "3", .sign = 1, .digits = "3", .exp10 = 0 };
+        for (try decodeBoth(case[0])) |value| {
+            defer free(allocator, value);
+            try std.testing.expect(value.eql(doc.root) and doc.root.eql(value));
+            for (value.num.digits) |c| try std.testing.expect(std.ascii.isDigit(c));
+            try std.testing.expectEqual(doc.root.num.isInteger(), value.num.isInteger());
+            try std.testing.expectEqual(doc.root.num.isMultipleOf(three), value.num.isMultipleOf(three));
+        }
+    }
+}
+
+test "NaN and infinity are refused or become null" {
+    for ([_][]const u8{ "\xf9\x7e\x00", "\xf9\x7c\x00", "\xf9\xfc\x00", "\xfb\x7f\xf0\x00\x00\x00\x00\x00\x00" }) |data| {
+        try std.testing.expectError(error.InvalidFloat, decode(std.testing.allocator, data, .{}));
+        try std.testing.expectError(error.InvalidFloat, decodeStreamingOne(std.testing.allocator, data));
+        const value = try decode(std.testing.allocator, data, .{ .non_finite_as_null = true });
+        try std.testing.expect(value == .null);
     }
 }
