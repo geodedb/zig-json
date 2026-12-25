@@ -19,6 +19,7 @@
 
 const std = @import("std");
 const string_map = @import("string_map.zig");
+const format_mod = @import("format.zig");
 
 pub const parser = @import("parser.zig");
 pub const emitter = @import("emitter.zig");
@@ -69,6 +70,8 @@ pub const ErrorCode = enum {
     SchemaInvalid,
     /// The resolver returned an error other than `error.NotFound`
     ResolverFailed,
+    /// A `format` that nothing checks, see `SchemaOptions.format_assertion`
+    UnknownFormat,
 };
 
 /// Parse error with location information
@@ -387,7 +390,13 @@ pub const SchemaOptions = struct {
     /// `error.DepthLimit` for more: there is no verdict then.
     max_ref_depth: u16 = 64,
     max_errors: u16 = 8,
+    /// Whether `format` is checked, rather than an annotation: date-time, date,
+    /// time, email, hostname, ipv4, ipv6, uri, uri-reference, uuid, regex and
+    /// `custom_formats`. Compiling a schema with another one fails with
+    /// `ErrorCode.UnknownFormat`.
     format_assertion: bool = true,
+    /// Accept every string for a `format` that is not known.
+    ignore_unknown_formats: bool = false,
     /// Steps for matching one pattern against one string, for every 256 bytes of
     /// the string
     regex_max_steps: u32 = 1_000_000,
@@ -755,6 +764,7 @@ test {
     _ = pointer_mod;
     _ = regex;
     _ = schema_mod;
+    _ = format_mod;
     _ = debug_mod;
     _ = patch_mod;
     _ = jsonl_mod;
