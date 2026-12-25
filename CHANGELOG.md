@@ -134,6 +134,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   input, like `json.parse` (SONNY-8483).
 - `AsyncParser.tryRecover` records an error only if it recovers, and does not
   recover from an exceeded limit (SONNY-8483).
+- `AsyncIterator.next` returns `error.ParseFailed` for invalid input, rather than
+  null as at the end (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

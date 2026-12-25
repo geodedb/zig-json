@@ -703,7 +703,8 @@ pub fn freeValue(allocator: std.mem.Allocator, value: json.Value) void {
 ///   * scalar -> yields that single value once.
 ///
 /// Usage: feed the complete input via `addInput`, then call `next` until it
-/// returns `null`. The first `next` call drives the underlying parser to
+/// returns `null`. An error of the input is `error.ParseFailed`, with details in
+/// `parser.last_error`. The first `next` call drives the underlying parser to
 /// completion and caches the parsed root; subsequent calls walk the cached root.
 ///
 /// Ownership: yielded values are BORROWED from the iterator's cached root. The
@@ -748,17 +749,15 @@ pub const AsyncIterator = struct {
     }
 
     /// Drive the parser to completion once and cache the root value.
-    /// Returns true if a root value is available, false otherwise.
-    fn ensureParsed(self: *Self) bool {
-        if (self.parsed) return self.root != null;
+    fn ensureParsed(self: *Self) error{ParseFailed}!json.Value {
+        if (self.parsed) return self.root orelse error.ParseFailed;
         self.parsed = true;
 
         self.parser.endInput();
 
         var result = self.parser.parse();
-        // Run the incremental state machine to completion. `need_data` here
-        // means the input ended mid-value (incomplete), which we treat as "no
-        // values to yield".
+        // Run the incremental state machine to completion. After `endInput`, it
+        // needs no more data.
         while (true) {
             switch (result) {
                 .completed => |v| {
@@ -770,18 +769,17 @@ pub const AsyncIterator = struct {
                         self.in_container = true;
                         self.container_type = .object;
                     }
-                    return true;
+                    return v;
                 },
                 .yielded => result = self.parser.parse(),
-                .need_data, .err => return false,
+                .need_data, .err => return error.ParseFailed,
             }
         }
     }
 
     /// Get the next value from the stream, or `null` when exhausted.
-    pub fn next(self: *Self) ?json.Value {
-        if (!self.ensureParsed()) return null;
-        const root = self.root.?;
+    pub fn next(self: *Self) error{ParseFailed}!?json.Value {
+        const root = try self.ensureParsed();
 
         switch (root) {
             .arr => |arr| {
@@ -1235,7 +1233,7 @@ test "AsyncIterator yields array elements (GAP-008)" {
 
     var count: usize = 0;
     var sum: usize = 0;
-    while (iter.next()) |v| {
+    while (try iter.next()) |v| {
         try std.testing.expect(v == .num);
         // Each element is a canonically-normalized integer.
         try std.testing.expect(v.num.isInteger());
@@ -1247,7 +1245,7 @@ test "AsyncIterator yields array elements (GAP-008)" {
     try std.testing.expectEqual(@as(usize, 6), sum);
 
     // Exhausted iterator keeps returning null.
-    try std.testing.expect(iter.next() == null);
+    try std.testing.expect(try iter.next() == null);
 }
 
 test "AsyncIterator yields object member values (GAP-008)" {
@@ -1257,16 +1255,16 @@ test "AsyncIterator yields object member values (GAP-008)" {
     defer iter.deinit();
     try iter.addInput("{\"a\": 1, \"b\": \"x\"}");
 
-    const first = iter.next();
+    const first = try iter.next();
     try std.testing.expect(first != null);
     try std.testing.expect(first.? == .num);
 
-    const second = iter.next();
+    const second = try iter.next();
     try std.testing.expect(second != null);
     try std.testing.expect(second.? == .str);
     try std.testing.expectEqualStrings("x", second.?.str);
 
-    try std.testing.expect(iter.next() == null);
+    try std.testing.expect(try iter.next() == null);
 }
 
 test "AsyncIterator yields a single scalar once (GAP-008)" {
@@ -1276,12 +1274,12 @@ test "AsyncIterator yields a single scalar once (GAP-008)" {
     defer iter.deinit();
     try iter.addInput("42");
 
-    const v = iter.next();
+    const v = try iter.next();
     try std.testing.expect(v != null);
     try std.testing.expect(v.? == .num);
     try std.testing.expectEqualStrings("42", v.?.num.digits);
 
-    try std.testing.expect(iter.next() == null);
+    try std.testing.expect(try iter.next() == null);
 }
 
 test "AsyncIterator on incomplete input yields nothing (GAP-008)" {
@@ -1291,7 +1289,7 @@ test "AsyncIterator on incomplete input yields nothing (GAP-008)" {
     defer iter.deinit();
     try iter.addInput("[1, 2"); // never closed
 
-    try std.testing.expect(iter.next() == null);
+    try std.testing.expectError(error.ParseFailed, iter.next());
 }
 
 test "SONNY-2768: AsyncParser rejects \\u escapes that are not four hex digits" {
@@ -1625,4 +1623,19 @@ test "SONNY-8483: only recovered errors count, and limits are none of them" {
         result = parser.parse();
         try std.testing.expect(parser.tryRecover(result.err));
     }
+}
+
+test "SONNY-8483: AsyncIterator tells an error from the end" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "[1, 2", "[1, x]", "", "{\"a\":1,}" }) |input| {
+        var iter = AsyncIterator.init(a, .{});
+        defer iter.deinit();
+        try iter.addInput(input);
+        for (0..2) |_| try std.testing.expectError(error.ParseFailed, iter.next());
+        try std.testing.expect(iter.parser.last_error != null);
+    }
+    var iter = AsyncIterator.init(a, .{});
+    defer iter.deinit();
+    try iter.addInput("[]");
+    for (0..2) |_| try std.testing.expectEqual(null, try iter.next());
 }
