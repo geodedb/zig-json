@@ -75,6 +75,9 @@ pub const TokenizerOptions = struct {
     max_string_len: usize = 1024 * 1024,
 };
 
+/// UTF-8 input can start with one. It is not part of the first token.
+const byte_order_mark = "\xEF\xBB\xBF";
+
 /// Streaming JSON tokenizer
 pub const Tokenizer = struct {
     input: []const u8,
@@ -131,6 +134,10 @@ pub const Tokenizer = struct {
     }
 
     fn scanToken(self: *Tokenizer) TokenizerError!Token {
+        if (self.pos == 0 and std.mem.startsWith(u8, self.input, byte_order_mark)) {
+            self.pos = byte_order_mark.len;
+            self.col = byte_order_mark.len + 1;
+        }
         self.skipWhitespace();
 
         if (self.pos >= self.input.len) {
@@ -1334,6 +1341,9 @@ pub fn ReaderTokenizer(comptime ReaderType: type) type {
         }
 
         fn scanToken(self: *Self) ReaderTokenizerError!Token {
+            if (self.total_read == 0 and try self.peekByte() == byte_order_mark[0]) {
+                for (byte_order_mark) |c| if (try self.readByte() != c) return error.UnexpectedToken;
+            }
             try self.skipWhitespace();
 
             const c = try self.peekByte() orelse {
@@ -2535,4 +2545,39 @@ fn readOrSkip(tokenizer: anytype, how: usize) ?ReaderTokenizerError {
         },
     }
     return null;
+}
+
+test "SONNY-8483: the tokenizers accept a byte order mark" {
+    const a = std.testing.allocator;
+    for ([_]struct { []const u8, ?ReaderTokenizerError }{
+        .{ "\xEF\xBB\xBF[1]", null },
+        .{ "\xEF\xBB\xBF", null },
+        .{ "\xEF\xBB", error.UnexpectedToken },
+        .{ "\xEF\xBB[1]", error.UnexpectedToken },
+        .{ "\xEF\xBB\xBF\xEF\xBB\xBF[1]", error.UnexpectedToken },
+        .{ " \xEF\xBB\xBF[1]", error.UnexpectedToken },
+        .{ "[1]\xEF\xBB\xBF", error.UnexpectedToken },
+    }) |case| {
+        const text, const want = case;
+        for ([_]usize{ 1, 4096 }) |buffer_size| {
+            var tokenizer: Tokenizer = .init(a, text, .{});
+            defer tokenizer.deinit();
+            var reader: std.Io.Reader = .fixed(text);
+            var streaming = try ReaderTokenizer(*std.Io.Reader).init(a, &reader, .{ .buffer_size = buffer_size });
+            defer streaming.deinit();
+            try std.testing.expectEqual(want, readOrSkip(&tokenizer, 0));
+            try std.testing.expectEqual(want, readOrSkip(&streaming, 0));
+            if (want != null or text.len == 3) continue;
+
+            tokenizer.reset();
+            const token = try tokenizer.next();
+            try std.testing.expectEqual(3, token.offset);
+            // As in `json.parse`
+            try std.testing.expectEqual(4, token.col);
+            reader = .fixed(text);
+            var again = try ReaderTokenizer(*std.Io.Reader).init(a, &reader, .{ .buffer_size = buffer_size });
+            defer again.deinit();
+            try std.testing.expectEqualDeep(token, try again.next());
+        }
+    }
 }

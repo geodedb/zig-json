@@ -130,6 +130,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (SONNY-8483).
 - `Tokenizer` and `ReaderTokenizer` keep returning their first error
   (SONNY-8483).
+- `Tokenizer` and `ReaderTokenizer` accept a byte order mark at the start of the
+  input, like `json.parse` (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
