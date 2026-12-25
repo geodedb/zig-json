@@ -87,6 +87,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   subschemas for the same value have evaluated, and nothing else (SONNY-8483).
 - `max_validation_steps` accounts for the length of all numbers that are
   compared (SONNY-8483).
+- `AsyncParser.tryRecover` removes the whole object member with an error,
+  including its name, or the whole array item (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

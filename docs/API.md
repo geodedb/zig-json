@@ -837,7 +837,8 @@ while (true) switch (parser.parse()) {
 
 ### Error Recovery
 
-After an error, `tryRecover` removes the array item that caused it. The next
+After an error, `tryRecover` removes the array item or the object member, name
+and value, that caused it. The next
 `parse` starts again at the beginning of the document. The number of errors is
 therefore limited, to 64 in a document of 256 KiB or more and to more in a
 smaller one. Beyond it, `tryRecover` returns false:

@@ -365,8 +365,37 @@ pub const AsyncParser = struct {
         }
     }
 
+    /// Where the array item or the object member around `pos` starts. Null if
+    /// there is none. The input before `pos` was parsed without an error.
+    fn itemStart(self: *Self) error{OutOfMemory}!?usize {
+        var starts: std.ArrayList(usize) = .empty;
+        defer starts.deinit(self.allocator);
+        var in_string = false;
+        var escaped = false;
+        for (self.input.items[0..self.pos], 1..) |c, next| {
+            if (escaped) {
+                escaped = false;
+            } else if (in_string) {
+                if (c == '\\') escaped = true;
+                if (c == '"') in_string = false;
+            } else switch (c) {
+                '"' => in_string = true,
+                '[', '{' => try starts.append(self.allocator, next),
+                ']', '}' => _ = starts.pop(),
+                ',' => if (starts.items.len > 0) {
+                    starts.items[starts.items.len - 1] = next;
+                },
+                else => {},
+            }
+        }
+        return starts.getLastOrNull();
+    }
+
     /// Try to recover from a parse error and continue parsing
     /// Returns true if recovery was successful and parsing can continue
+    ///
+    /// Removes the array item or the object member with the error, name and
+    /// value, so that no value gets the name of another.
     ///
     /// The document is parsed again after each error, so that the number of
     /// errors is limited: to 64 in a document of 256 KiB or more, and to more in
@@ -380,6 +409,7 @@ pub const AsyncParser = struct {
         const reparsed = self.bytes_reparsed +| self.input.items.len;
         if (reparsed > @max(max_reparsed_bytes, max_reparses *| self.input.items.len)) return false;
         self.bytes_reparsed = reparsed;
+        const start = (self.itemStart() catch null) orelse return false;
 
         // Record the error
         self.recovered_errors.append(self.allocator, err) catch {
@@ -389,7 +419,7 @@ pub const AsyncParser = struct {
         self.errors_recovered += 1;
 
         // Skip to the next value
-        const start = self.pos;
+        self.seek(start);
         self.skipToNextValue();
         self.skipWhitespace();
 
@@ -991,20 +1021,14 @@ test "AsyncParser error recovery" {
         var parser = AsyncParser.init(allocator, .{ .recovery_mode = .skip_value });
         defer parser.deinit();
 
-        try parser.addInput("invalid_token, true");
+        try parser.addInput("[invalid_token, true]");
         parser.endInput();
 
-        // Simulate an error at position 0
-        const err = ParseError{
-            .code = .unexpected_token,
-            .line = 1,
-            .col = 1,
-            .offset = 0,
-            .message = "test error",
-        };
+        const result = parser.parse();
+        try std.testing.expect(result == .err);
 
         // Try to recover
-        const recovered = parser.tryRecover(err);
+        const recovered = parser.tryRecover(result.err);
         try std.testing.expect(recovered);
 
         // Check that error was recorded
@@ -1507,4 +1531,39 @@ test "SONNY-8483: error recovery takes time linear in the input" {
     }
     defer freeValue(a, result.completed);
     try std.testing.expectEqual(1000, parser.errors_recovered);
+}
+
+test "SONNY-8483: recovery removes whole members and items" {
+    const a = std.testing.allocator;
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "{\"role\":x,\"admin\":false}", "{\"admin\":false}" },
+        .{ "{\"a\":1,\"role\":x}", "{\"a\":1}" },
+        .{ "{\"role\":x}", "{}" },
+        .{ "{\"a\":1 \"b\":2,\"c\":3}", "{\"c\":3}" },
+        .{ "{\"a\" 1,\"c\":3}", "{\"c\":3}" },
+        .{ "{x:1,\"c\":3}", "{\"c\":3}" },
+        .{ "{\"a\":\"\\x,\\\"\",\"c\":3}", "{\"c\":3}" },
+        .{ "{\"a\":{\"b\":x,\"c\":2},\"d\":[{\"e\":x},4]}", "{\"a\":{\"c\":2},\"d\":[{},4]}" },
+        .{ "[1 2,3]", "[3]" },
+        .{ "[1,,2]", "[1,2]" },
+        .{ "[1,2,]", "[1,2]" },
+        // Outside of a container there is nothing to remove.
+        .{ "1,2", null },
+        .{ "{\"a\":[1,}", null },
+    }) |case| {
+        const input, const want = case;
+        errdefer std.debug.print("input: {s}\n", .{input});
+        var parser = AsyncParser.init(a, .{ .recovery_mode = .skip_value });
+        defer parser.deinit();
+        try parser.addInput(input);
+        parser.endInput();
+        var result = parser.parse();
+        while (result == .err and parser.tryRecover(result.err)) result = parser.parse();
+        defer if (result == .completed) freeValue(a, result.completed);
+        try std.testing.expectEqual(want != null, result == .completed);
+        var err = json.ParseError.init();
+        var doc = try json.parse(a, want orelse continue, .{}, &err);
+        defer doc.deinit();
+        try std.testing.expect(result.completed.eql(doc.root));
+    }
 }
