@@ -1112,3 +1112,37 @@ test "SONNY-8483: the SIMD parser counts lines and columns up to the largest num
     try std.testing.expectEqualStrings("12345", number.scanNumber());
     try std.testing.expectEqual(max, number.col);
 }
+
+test "SONNY-8483: the SIMD functions agree with a loop over the bytes" {
+    var prng: std.Random.DefaultPrng = .init(8483);
+    const random = prng.random();
+    var buffer: [80]u8 = undefined;
+    for (0..20_000) |round| {
+        // Unaligned, and of every length around that of a vector
+        const start = random.uintLessThan(usize, 20);
+        const input = buffer[start..][0..random.uintAtMost(usize, 60)];
+        // Mostly bytes that end no scan, so that it gets to every position
+        const common: []const u8 = switch (round % 4) {
+            0 => "abc !#[]^\x7f\x80\xdc\xa2\xff\x00\x1f",
+            1 => " \t\r\n",
+            2 => "0123456789+-.eE",
+            else => "abcdefgh",
+        };
+        const rare = "\"\\{}[]:,/;<>|\xe2\x82\xac\xf0\x9f\x98\x80\xed\xa0\xc0\x00\x1f x9";
+        for (input) |*c| c.* = if (random.uintLessThan(u8, 24) == 0) rare[random.uintLessThan(usize, rare.len)] else common[random.uintLessThan(usize, common.len)];
+        errdefer std.debug.print("input: {x}\n", .{input});
+
+        const end = std.mem.indexOfAny(u8, input, "\"\\");
+        const string = scanStringSIMD(input);
+        try std.testing.expectEqual(end, string.pos);
+        try std.testing.expectEqual(end != null and input[end.?] == '\\', string.is_escape);
+        try std.testing.expectEqual(std.mem.indexOfNone(u8, input, " \t\r\n") orelse input.len, skipWhitespaceSIMD(input));
+        try std.testing.expectEqual(std.mem.indexOfAny(u8, input, "{}[]:,\""), findStructuralSIMD(input).pos);
+        try std.testing.expectEqual(std.mem.indexOfNone(u8, input, "0123456789+-.eE") orelse input.len, scanNumberSIMD(input));
+        try std.testing.expectEqual(std.unicode.utf8ValidateSlice(input), validateUtf8SIMD(input));
+        const control = for (input) |c| {
+            if (c < 0x20) break true;
+        } else false;
+        try std.testing.expectEqual(!control, validateStringCharsSIMD(input));
+    }
+}
