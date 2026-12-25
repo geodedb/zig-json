@@ -96,6 +96,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of `encode` (SONNY-8483).
 - `unmarshal` copies any JSON value into fields of type `Value` and numbers into
   fields of type `Number` (SONNY-8483).
+- `toValue` converts enum values without a name to their integer, as `encode`
+  does (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
