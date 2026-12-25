@@ -154,6 +154,8 @@ pub const AsyncParser = struct {
     recovered_errors: std.ArrayList(ParseError),
     /// Bytes of the document parsed again after recovered errors
     bytes_reparsed: usize,
+    /// Whether the last error can be one of the input, rather than a limit
+    recoverable: bool = true,
     /// Whether `endInput` was called
     ended: bool,
     /// What `parse` found at `pos` while it looked for the end of the document
@@ -234,6 +236,7 @@ pub const AsyncParser = struct {
         self.errors_recovered = 0;
         self.recovered_errors.clearRetainingCapacity();
         self.bytes_reparsed = 0;
+        self.recoverable = true;
         self.ended = false;
         self.state = .ready;
     }
@@ -365,10 +368,13 @@ pub const AsyncParser = struct {
         }
     }
 
-    /// Where the array item or the object member around `pos` starts. Null if
-    /// there is none. The input before `pos` was parsed without an error.
-    fn itemStart(self: *Self) error{OutOfMemory}!?usize {
-        var starts: std.ArrayList(usize) = .empty;
+    /// An array item or an object member
+    const Item = struct { start: usize, container: u8 };
+
+    /// The array item or the object member around `pos`. Null if there is none.
+    /// The input before `pos` was parsed without an error.
+    fn itemAround(self: *Self) error{OutOfMemory}!?Item {
+        var starts: std.ArrayList(Item) = .empty;
         defer starts.deinit(self.allocator);
         var in_string = false;
         var escaped = false;
@@ -380,10 +386,10 @@ pub const AsyncParser = struct {
                 if (c == '"') in_string = false;
             } else switch (c) {
                 '"' => in_string = true,
-                '[', '{' => try starts.append(self.allocator, next),
+                '[', '{' => try starts.append(self.allocator, .{ .start = next, .container = c }),
                 ']', '}' => _ = starts.pop(),
                 ',' => if (starts.items.len > 0) {
-                    starts.items[starts.items.len - 1] = next;
+                    starts.items[starts.items.len - 1].start = next;
                 },
                 else => {},
             }
@@ -395,13 +401,14 @@ pub const AsyncParser = struct {
     /// Returns true if recovery was successful and parsing can continue
     ///
     /// Removes the array item or the object member with the error, name and
-    /// value, so that no value gets the name of another.
+    /// value, so that no value gets the name of another. A document above a limit
+    /// is not cut down to it.
     ///
     /// The document is parsed again after each error, so that the number of
     /// errors is limited: to 64 in a document of 256 KiB or more, and to more in
     /// a smaller one.
     pub fn tryRecover(self: *Self, err: ParseError) bool {
-        if (self.opts.recovery_mode == .none) {
+        if (self.opts.recovery_mode == .none or !self.recoverable) {
             return false;
         }
 
@@ -409,14 +416,10 @@ pub const AsyncParser = struct {
         const reparsed = self.bytes_reparsed +| self.input.items.len;
         if (reparsed > @max(max_reparsed_bytes, max_reparses *| self.input.items.len)) return false;
         self.bytes_reparsed = reparsed;
-        const start = (self.itemStart() catch null) orelse return false;
-
-        // Record the error
-        self.recovered_errors.append(self.allocator, err) catch {
-            // Can't record error, fail recovery
-            return false;
-        };
-        self.errors_recovered += 1;
+        const item = (self.itemAround() catch null) orelse return false;
+        const start = item.start;
+        // An error that cannot be recorded is not recovered.
+        self.recovered_errors.ensureUnusedCapacity(self.allocator, 1) catch return false;
 
         // Skip to the next value
         self.seek(start);
@@ -429,6 +432,8 @@ pub const AsyncParser = struct {
         }
 
         const c = self.input.items[self.pos];
+        // The end of another container does not go away with the item.
+        if (c == '}' and item.container != '{' or c == ']' and item.container != '[') return false;
 
         // Check for end of container or start of new value
         if (c == '}' or c == ']' or c == ',' or c == '"' or
@@ -451,6 +456,8 @@ pub const AsyncParser = struct {
                 }
             }
             if (!removed) return false;
+            self.recovered_errors.appendAssumeCapacity(err);
+            self.errors_recovered += 1;
             self.scan = .recovered;
             self.state = .parsing;
             self.last_error = null;
@@ -533,6 +540,7 @@ pub const AsyncParser = struct {
             .max_depth = self.opts.max_depth,
             .max_nodes = self.opts.max_nodes,
         }, &err) catch |e| {
+            self.recoverable = e == error.JsonParse;
             if (e == error.OutOfMemory) return self.fail(.out_of_memory, "OutOfMemory");
             self.seek(@min(err.offset, self.input.items.len));
             self.line = err.line;
@@ -549,9 +557,12 @@ pub const AsyncParser = struct {
         };
         defer doc.deinit();
 
-        const value = cloneValue(self.allocator, doc.root, self.opts.max_string_len) catch |e| return switch (e) {
-            error.OutOfMemory => self.fail(.out_of_memory, "OutOfMemory"),
-            error.StringTooLong => self.fail(.invalid_string, "StringTooLong"),
+        const value = cloneValue(self.allocator, doc.root, self.opts.max_string_len) catch |e| {
+            self.recoverable = false;
+            return switch (e) {
+                error.OutOfMemory => self.fail(.out_of_memory, "OutOfMemory"),
+                error.StringTooLong => self.fail(.invalid_string, "StringTooLong"),
+            };
         };
         self.seek(self.input.items.len);
         // What is added from here on is another document.
@@ -1578,4 +1589,40 @@ test "SONNY-8483: the async parser counts lines and columns up to the largest nu
     const result = parser.parse();
     defer if (result == .completed) freeValue(std.testing.allocator, result.completed);
     try std.testing.expect(result == .completed);
+}
+
+test "SONNY-8483: only recovered errors count, and limits are none of them" {
+    const a = std.testing.allocator;
+    for ([_]struct { []const u8, AsyncParseOptions, usize }{
+        // The array has no end.
+        .{ "{\"a\":[1,}", .{}, 0 },
+        .{ "[x,{\"a\":[1,}]", .{}, 1 },
+        .{ "[1,2,3]", .{ .max_nodes = 3 }, 0 },
+        .{ "[1,[[2]],3]", .{ .max_depth = 2 }, 0 },
+        .{ "[1,\"abc\",3]", .{ .max_string_len = 2 }, 0 },
+        .{ "[1,2,3]", .{ .max_bytes = 6 }, 0 },
+        .{ "[x,2,3]", .{ .max_nodes = 2 }, 1 },
+    }) |case| {
+        const input, const options, const recovered = case;
+        errdefer std.debug.print("input: {s}\n", .{input});
+        var opts = options;
+        opts.recovery_mode = .skip_value;
+        var parser = AsyncParser.init(a, opts);
+        defer parser.deinit();
+        try parser.addInput(input);
+        parser.endInput();
+        var result = parser.parse();
+        while (result == .err and parser.tryRecover(result.err)) result = parser.parse();
+        defer if (result == .completed) freeValue(a, result.completed);
+        try std.testing.expect(result == .err);
+        try std.testing.expectEqual(recovered, parser.errors_recovered);
+        try std.testing.expectEqual(recovered, parser.getRecoveredErrors().len);
+
+        // Nothing of this stays.
+        parser.reset();
+        try parser.addInput("[x]");
+        parser.endInput();
+        result = parser.parse();
+        try std.testing.expect(parser.tryRecover(result.err));
+    }
 }

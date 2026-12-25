@@ -857,7 +857,8 @@ After an error, `tryRecover` removes the array item or the object member, name
 and value, that caused it. The next
 `parse` starts again at the beginning of the document. The number of errors is
 therefore limited, to 64 in a document of 256 KiB or more and to more in a
-smaller one. Beyond it, `tryRecover` returns false:
+smaller one. Beyond it, and for a document that exceeds a limit of the options,
+`tryRecover` returns false:
 
 ```zig
 var parser = json.AsyncParser.init(allocator, .{ .recovery_mode = .skip_value });
