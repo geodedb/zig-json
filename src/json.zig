@@ -19,6 +19,7 @@
 
 const std = @import("std");
 const string_map = @import("string_map.zig");
+const value_compare = @import("value_compare.zig");
 const format_mod = @import("format.zig");
 
 pub const parser = @import("parser.zig");
@@ -138,37 +139,11 @@ pub const Value = union(enum) {
 };
 
 fn valueEqual(a: Value, b: Value) bool {
-    if (@intFromEnum(a) != @intFromEnum(b)) return false;
-    switch (a) {
-        .null => return true,
-        .bool => |av| return av == b.bool,
-        .num => |an| return number_mod.compare(an, b.num) == 0,
-        .str => |as| return std.mem.eql(u8, as, b.str),
-        .arr => |aa| {
-            const ba = b.arr;
-            if (aa.len != ba.len) return false;
-            for (aa, ba) |ai, bi| {
-                if (!valueEqual(ai, bi)) return false;
-            }
-            return true;
-        },
-        .obj => |ao| {
-            const bo = b.obj;
-            if (ao.len != bo.len) return false;
-            for (ao) |am| {
-                var found = false;
-                for (bo) |bm| {
-                    if (std.mem.eql(u8, am.k, bm.k)) {
-                        if (!valueEqual(am.v, bm.v)) return false;
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) return false;
-            }
-            return true;
-        },
-    }
+    const Unlimited = struct {
+        pub fn step(_: *@This(), _: u64) error{}!void {}
+    };
+    var budget: Unlimited = .{};
+    return value_compare.eql(&budget, a, b) catch |e| switch (e) {};
 }
 
 /// Parsed JSON document with arena allocator
@@ -764,6 +739,7 @@ test {
     _ = pointer_mod;
     _ = regex;
     _ = schema_mod;
+    _ = value_compare;
     _ = format_mod;
     _ = debug_mod;
     _ = patch_mod;
