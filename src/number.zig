@@ -142,82 +142,118 @@ pub fn parseNumber(lexeme: []const u8, a: std.mem.Allocator) !Number {
     };
 }
 
-/// Check if a number represents an integer (no fractional part)
-pub fn isInteger(n: Number) bool {
-    if (n.exp10 >= 0) return true;
+/// What `Number.digits` and `Number.exp10` stand for: `int` and then `frac`,
+/// without leading and trailing zeros, times 10^`exp`. Values that do not come
+/// from `parseNumber` can have their whole text as digits.
+pub const Parts = struct {
+    kind: enum { finite, infinite, nan },
+    /// 0 for zero
+    sign: i32,
+    int: []const u8,
+    frac: []const u8,
+    exp: i64,
 
-    const neg_exp: usize = @intCast(-n.exp10);
-    if (neg_exp > n.digits.len) return false;
+    pub fn len(self: Parts) usize {
+        return self.int.len + self.frac.len;
+    }
 
-    // Check that trailing digits (fractional part) are all zeros
-    return allZeros(n.digits[n.digits.len - neg_exp ..]);
+    fn at(self: Parts, i: usize) u8 {
+        return if (i < self.int.len) self.int[i] else self.frac[i - self.int.len];
+    }
+};
+
+pub fn split(n: Number) Parts {
+    var text = n.digits;
+    if (text.len > 0 and text[0] == '-') text = text[1..];
+    const sign: i32 = if (n.sign < 0 or text.len < n.digits.len) -1 else 1;
+    if (text.len == 0 or !std.ascii.isDigit(text[0])) {
+        const infinite = std.mem.eql(u8, text, "Infinity");
+        return .{ .kind = if (infinite) .infinite else .nan, .sign = sign, .int = "", .frac = "", .exp = 0 };
+    }
+
+    var exp: i64 = n.exp10;
+    var int = text;
+    var frac: []const u8 = "";
+    if (std.mem.indexOfAny(u8, text, ".eE")) |end| {
+        int = text[0..end];
+        const e_pos = std.mem.indexOfAnyPos(u8, text, end, "eE") orelse text.len;
+        if (text[end] == '.') frac = text[end + 1 .. e_pos];
+        if (e_pos < text.len) {
+            var exp_text = text[e_pos + 1 ..];
+            const negative = exp_text.len > 0 and exp_text[0] == '-';
+            if (negative or (exp_text.len > 0 and exp_text[0] == '+')) exp_text = exp_text[1..];
+            var value: i32 = 0;
+            for (exp_text) |c| value = accumExp(value, '0' + (c -% '0') % 10);
+            exp += if (negative) -@as(i64, value) else value;
+        }
+        exp -= @intCast(frac.len);
+    }
+
+    const all = int.len + frac.len;
+    frac = std.mem.trimEnd(u8, frac, "0");
+    if (frac.len == 0) int = std.mem.trimEnd(u8, int, "0");
+    exp += @intCast(all - int.len - frac.len);
+    int = std.mem.trimStart(u8, int, "0");
+    if (int.len == 0) frac = std.mem.trimStart(u8, frac, "0");
+    if (int.len + frac.len == 0) return .{ .kind = .finite, .sign = 0, .int = "", .frac = "", .exp = 0 };
+    return .{ .kind = .finite, .sign = sign, .int = int, .frac = frac, .exp = exp };
 }
 
-fn allZeros(s: []const u8) bool {
-    for (s) |c| {
-        if (c != '0') return false;
-    }
-    return true;
+/// Check if a number represents an integer (no fractional part)
+pub fn isInteger(n: Number) bool {
+    const parts = split(n);
+    return parts.kind == .finite and parts.exp >= 0;
 }
 
 /// Compare two numbers: returns -1 if a < b, 0 if a == b, 1 if a > b
+///
+/// Infinity is above and -Infinity below every other number. NaN is equal to
+/// itself and above Infinity, so that there is an order at all.
 pub fn compare(a: Number, b: Number) i32 {
-    // Handle zeros
-    const a_zero = a.digits.len == 1 and a.digits[0] == '0';
-    const b_zero = b.digits.len == 1 and b.digits[0] == '0';
+    const pa = split(a);
+    const pb = split(b);
+    const order = std.math.order(rank(pa), rank(pb));
+    if (order != .eq) return if (order == .lt) -1 else 1;
+    if (pa.kind != .finite or pa.sign == 0) return 0;
 
-    if (a_zero and b_zero) return 0;
-    if (a_zero) return if (b.sign == -1) 1 else -1;
-    if (b_zero) return if (a.sign == -1) -1 else 1;
-
-    // Different signs
-    if (a.sign != b.sign) {
-        return if (a.sign > b.sign) 1 else -1;
+    // The number of digits before the decimal point, then digit by digit
+    const magnitude = std.math.order(@as(i64, @intCast(pa.len())) + pa.exp, @as(i64, @intCast(pb.len())) + pb.exp);
+    if (magnitude != .eq) return if (magnitude == .gt) pa.sign else -pa.sign;
+    for (0..@min(pa.len(), pb.len())) |i| {
+        if (pa.at(i) != pb.at(i)) return if (pa.at(i) > pb.at(i)) pa.sign else -pa.sign;
     }
-
-    const sign_mult: i32 = a.sign;
-
-    // Compare magnitudes (number of digits before decimal point)
-    const a_mag: i64 = @as(i64, @intCast(a.digits.len)) + a.exp10;
-    const b_mag: i64 = @as(i64, @intCast(b.digits.len)) + b.exp10;
-
-    if (a_mag != b_mag) {
-        return if (a_mag > b_mag) sign_mult else -sign_mult;
-    }
-
-    // Compare digit by digit
-    const min_len = @min(a.digits.len, b.digits.len);
-    for (a.digits[0..min_len], b.digits[0..min_len]) |ad, bd| {
-        if (ad != bd) {
-            return if (ad > bd) sign_mult else -sign_mult;
-        }
-    }
-
-    // Longer number wins
-    if (a.digits.len != b.digits.len) {
-        return if (a.digits.len > b.digits.len) sign_mult else -sign_mult;
-    }
-
+    // The last digit is not zero, so the longer number is further from zero.
+    if (pa.len() != pb.len()) return if (pa.len() > pb.len()) pa.sign else -pa.sign;
     return 0;
+}
+
+/// Numbers of a lower rank are smaller.
+fn rank(parts: Parts) i32 {
+    return switch (parts.kind) {
+        .finite => parts.sign,
+        .infinite => 2 * parts.sign,
+        .nan => 3,
+    };
 }
 
 /// Check if n is a multiple of div (n mod div == 0)
 pub fn isMultipleOf(n: Number, div: Number) bool {
+    const pn = split(n);
+    const pd = split(div);
+    if (pn.kind != .finite or pd.kind != .finite) return false;
+
     // Division by zero
-    if (div.digits.len == 1 and div.digits[0] == '0') return false;
+    if (pd.sign == 0) return false;
 
     // Zero is multiple of everything
-    if (n.digits.len == 1 and n.digits[0] == '0') return true;
-
-    const n_exp = n.exp10;
-    const d_exp = div.exp10;
+    if (pn.sign == 0) return true;
 
     // If n has fewer fractional digits than div, it can't be a multiple
-    if (n_exp < d_exp) return false;
+    if (pn.exp < pd.exp) return false;
 
     // exp_diff is the number of trailing zeros we would need to append to
     // n.digits to scale it up to an integer in div's units. It can be enormous
-    // (n_exp/d_exp are exponents up to EXP_SATURATE), so we MUST NOT
+    // (they are exponents up to EXP_SATURATE), so we MUST NOT
     // materialize that many digits -- doing so was a memory/CPU DoS (a JSON
     // Schema `multipleOf` with a large exponent could force ~10^9 appends on
     // std.heap.page_allocator, both an unbounded allocation and an unbounded
@@ -227,9 +263,9 @@ pub fn isMultipleOf(n: Number, div: Number) bool {
     // binary exponentiation. The result is exact for every divisor that fits in
     // a u64 -- which covers every divisor that the rest of this module can
     // already mod against (bigIntMod historically used the same u64 path).
-    const exp_diff: i64 = @as(i64, n_exp) - @as(i64, d_exp);
+    const exp_diff: i64 = pn.exp - pd.exp;
 
-    const div_val = stringToU64(div.digits) orelse {
+    const div_val = stringToU64(pd) orelse {
         // Divisor does not fit in u64. The previous implementation also could
         // not handle this (stringToU64 silently overflowed), so this case never
         // produced a correct answer before. Bail to a safe definite `false`
@@ -240,7 +276,7 @@ pub fn isMultipleOf(n: Number, div: Number) bool {
     if (div_val == 0) return false;
 
     // remainder of n.digits (mod div_val), computed without overflow.
-    var remainder: u64 = stringToU64Mod(n.digits, div_val);
+    var remainder: u64 = stringToU64Mod(pn, div_val);
 
     if (exp_diff > 0) {
         // exp_diff is bounded by ~2 * EXP_SATURATE (it derives from clamped
@@ -276,26 +312,26 @@ fn modPow10(exp: u64, m: u64) u64 {
     return result;
 }
 
-/// Reduce the decimal string `s` modulo `m` without overflow.
-fn stringToU64Mod(s: []const u8, m: u64) u64 {
+/// Reduce the digits of `n` modulo `m` without overflow.
+fn stringToU64Mod(n: Parts, m: u64) u64 {
     if (m == 0) return 0;
     var remainder: u64 = 0;
-    for (s) |c| {
+    for ([_][]const u8{ n.int, n.frac }) |s| for (s) |c| {
         // u128 intermediate: remainder is < m (which is u64), so `remainder * 10`
         // can overflow u64. Widen before the `% m`; the reduced value fits in u64.
-        const next = @as(u128, remainder) * 10 + (c - '0');
+        const next = @as(u128, remainder) * 10 + (c -% '0');
         remainder = @as(u64, @intCast(next % m));
-    }
+    };
     return remainder;
 }
 
-/// Parse a decimal string to u64, returning null on overflow.
-fn stringToU64(s: []const u8) ?u64 {
+/// The digits of `n` as u64, returning null on overflow.
+fn stringToU64(n: Parts) ?u64 {
     var result: u64 = 0;
-    for (s) |c| {
+    for ([_][]const u8{ n.int, n.frac }) |s| for (s) |c| {
         const mul = std.math.mul(u64, result, 10) catch return null;
-        result = std.math.add(u64, mul, c - '0') catch return null;
-    }
+        result = std.math.add(u64, mul, c -% '0') catch return null;
+    };
     return result;
 }
 
@@ -556,4 +592,46 @@ test "isMultipleOf - large u64 divisor does not overflow (NASR-003/NQUAL-001)" {
     const three = try parseNumber("3", a);
     defer a.free(three.digits);
     try std.testing.expect(isMultipleOf(nine_e30, three));
+}
+
+fn testNumber(digits: []const u8, sign: i8, exp10: i32) Number {
+    return .{ .lexeme = digits, .digits = digits, .sign = sign, .exp10 = exp10 };
+}
+
+test "SONNY-8483: numbers compare by value however they are written" {
+    // In ascending order, equal ones next to each other. Some modules make
+    // numbers whose digits are not normalized.
+    const ascending = [_][]const Number{
+        &.{testNumber("Infinity", -1, 0)},
+        &.{ testNumber("1", -1, 2), testNumber("100", -1, 0), testNumber("-100", -1, 0) },
+        &.{ testNumber("15", -1, -1), testNumber("-1.5", -1, 0) },
+        &.{ testNumber("0", 1, 0), testNumber("0", -1, 5), testNumber("0.0", 1, 0), testNumber("-0", 1, 0) },
+        &.{ testNumber("5", 1, -2), testNumber("0.05", 1, 0), testNumber("5e-2", 1, 0) },
+        &.{ testNumber("15", 1, -1), testNumber("1.50", 1, 0) },
+        &.{ testNumber("999", 1, 0), testNumber("999.0", 1, 0) },
+        &.{ testNumber("1", 1, 3), testNumber("1000", 1, 0), testNumber("10", 1, 2), testNumber("1000.0", 1, 0), testNumber("1e3", 1, 0) },
+        &.{testNumber("1234567890", 1, 0)},
+        &.{testNumber("Infinity", 1, 0)},
+        &.{testNumber("NaN", 1, 0)},
+    };
+    for (ascending, 0..) |group_a, i| for (group_a) |a| {
+        for (ascending, 0..) |group_b, j| for (group_b) |b| {
+            errdefer std.debug.print("{s} {d}, {s} {d}\n", .{ a.digits, a.exp10, b.digits, b.exp10 });
+            const expected: i32 = if (i < j) -1 else if (i > j) 1 else 0;
+            try std.testing.expectEqual(expected, compare(a, b));
+        };
+    };
+}
+
+test "SONNY-8483: numbers that are not finite are neither integers nor multiples" {
+    const one = testNumber("1", 1, 0);
+    for ([_]Number{ testNumber("Infinity", 1, 0), testNumber("Infinity", -1, 0), testNumber("NaN", 1, 0) }) |n| {
+        try std.testing.expect(!isInteger(n));
+        try std.testing.expect(!isMultipleOf(n, one));
+        try std.testing.expect(!isMultipleOf(one, n));
+    }
+    try std.testing.expect(isInteger(testNumber("2.0", 1, 0)));
+    try std.testing.expect(!isInteger(testNumber("2.5", 1, 0)));
+    try std.testing.expect(isMultipleOf(testNumber("7.5", 1, 0), testNumber("2.5", 1, 0)));
+    try std.testing.expect(!isMultipleOf(testNumber("7.6", 1, 0), testNumber("2.5", 1, 0)));
 }

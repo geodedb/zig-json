@@ -55,6 +55,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `$dynamicRef` follows the dynamic scope of draft 2020-12 (SONNY-8483).
 - `ReaderTokenizer` returns `IoError` when its reader fails, and limits the length
   of numbers with `max_string_len` (SONNY-8483).
+- Numbers compare by value whatever module made them. `NaN` and infinities are no
+  integers, fail every numeric keyword of a schema, and are not valid as one
+  (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
