@@ -48,6 +48,9 @@ const ValidationReport = json.ValidationReport;
 /// It is intentionally generous (>= the parser's default `max_depth=256`) so it
 /// NEVER affects real, parsed schemas. Kept as a module constant rather than a
 /// `SchemaOptions` field to avoid changing the shared `json.SchemaOptions` ABI.
+///
+/// On x86-64, this many levels take about 2.5 MiB of stack in ReleaseSafe and
+/// 7.5 MiB in Debug, to compile or to validate.
 const max_schema_depth: u16 = 512;
 
 pub const SchemaNode = struct {
@@ -1446,6 +1449,8 @@ fn validateNode(ctx: *ValidationContext, inst: Value, node: *const SchemaNode, i
         }
 
         if (node.multiple_of) |mult| {
+            // It squares as often as the difference of the exponents has bits.
+            try ctx.spend(@bitSizeOf(u64) - @clz(@abs(num.exp - mult.exp)));
             if (!number_mod.isMultipleOfParts(num, mult)) {
                 try ctx.addError(inst_ptr, node.location, "multipleOf", "not a multiple");
             }
@@ -3621,5 +3626,19 @@ test "SONNY-8483: keywords of other drafts are refused" {
         const schema_json, const want = case;
         errdefer std.debug.print("schema: {s}\n", .{schema_json});
         try std.testing.expectEqual(want, try compileCode(a, schema_json, .{}, null));
+    }
+}
+
+test "SONNY-8483: multipleOf accounts for the size of exponents" {
+    const a = std.testing.allocator;
+    const items = try a.alloc(Value, 1000);
+    defer a.free(items);
+    const schema_json = "{\"items\":{\"multipleOf\":7}}";
+    for ([_]struct { i32, ?anyerror }{ .{ 0, null }, .{ 2_000_000_000, error.ValidationLimit } }) |case| {
+        const exp10, const want = case;
+        @memset(items, .{ .num = .{ .lexeme = "", .digits = "7", .sign = 1, .exp10 = exp10 } });
+        if (verdict(schema_json, .{ .arr = items }, .{ .max_validation_steps = 20_000 })) |ok| {
+            try std.testing.expect(ok and want == null);
+        } else |err| try std.testing.expectEqual(want, @as(?anyerror, err));
     }
 }
