@@ -69,6 +69,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - JSON Merge Patch does not add nested `null` values, and its time grows with
   the size of the patch and the document (SONNY-8483).
 - `diffPatch` compares numbers by value (SONNY-8483).
+- JSONPath expressions are parsed before the query, so that syntax errors do
+  not depend on the document. `$` is only valid at the start, and a path can
+  have 256 segments. All selectors work after `..` and in lists, slices can
+  have negative steps, a backslash escapes quotes in names, and filters compare
+  numbers exactly (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

@@ -14,13 +14,16 @@
 //! - `[n]` - Array index
 //! - `[start:end]` or `[start:end:step]` - Array slice
 //! - `[?(@.field == value)]` - Filter expression
-//! - `[name1,name2]` - Union of names
+//! - `[name1,name2,n]` - Union of names, indexes, slices and filters
+//!
+//! In names in quotes, a backslash escapes a quote or a backslash.
 
 const std = @import("std");
 const json = @import("json.zig");
+const number_mod = @import("number.zig");
+const value_mod = @import("value.zig");
 
 const Value = json.Value;
-const Member = json.Member;
 
 /// JSONPath query error
 pub const PathError = error{
@@ -47,6 +50,12 @@ pub const PathError = error{
 /// (e.g. C(30,10) = 30,045,015 matches) almost immediately.
 const max_visits: usize = 1_000_000;
 
+/// Members and selectors that a query may look at, for the same reason.
+const max_comparisons: usize = 10_000_000;
+
+/// Segments of a path. Executing a path needs stack for each of them.
+const max_segments = 256;
+
 /// Result of a JSONPath query - a list of matched values
 pub const QueryResult = struct {
     values: []const Value,
@@ -59,681 +68,369 @@ pub const QueryResult = struct {
 
 /// Execute a JSONPath query on a JSON value
 pub fn query(allocator: std.mem.Allocator, root: Value, path: []const u8) PathError!QueryResult {
-    // Use an arena for internal parsing allocations (union indices/names)
+    // Everything the parsed path needs
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
+    var parser: PathParser = .{ .arena = arena.allocator(), .path = path };
+    const segments = try parser.parse();
 
-    var results: std.ArrayList(Value) = .empty;
+    var executor: Executor = .{ .allocator = allocator };
     // On any error (including QueryTooComplex) free the partial results.
     // The Value entries are borrowed from `root` (not owned copies), so this
     // frees only the backing array; it never double-frees document data.
-    errdefer results.deinit(allocator);
-
-    // Per-query node-visit budget guarding against combinatorial blowup.
-    var visits: usize = 0;
-
-    // Parse and execute the path using arena for temporary allocations
-    var parser = PathParser.init(path);
-    try executeQuery(arena.allocator(), allocator, root, root, &parser, &results, &visits);
+    errdefer executor.results.deinit(allocator);
+    try executor.execute(root, segments);
 
     return .{
-        .values = try results.toOwnedSlice(allocator),
+        .values = try executor.results.toOwnedSlice(allocator),
         .allocator = allocator,
     };
 }
 
-/// Path segment types
-const SegmentType = enum {
-    root, // $
-    child, // .name or ['name']
-    recursive, // ..
+/// Selects children of a node.
+const Selector = union(enum) {
+    name: []const u8, // .name or 'name'
+    index: i64, // n
     wildcard, // *
-    index, // [n]
-    slice, // [start:end:step]
-    filter, // [?(...)]
-    union_seg, // [a,b,c]
+    slice: Slice, // start:end:step
+    /// ?(...); null if the expression is not supported. It then matches nothing.
+    filter: ?Filter,
 };
 
+const Slice = struct {
+    start: ?i64 = null,
+    end: ?i64 = null,
+    step: i64 = 1,
+};
+
+const Filter = struct {
+    field: []const u8,
+    op: Op,
+    operand: union(enum) { str: []const u8, num: json.Number },
+
+    const Op = enum { @"==", @"!=", @">=", @"<=", @">", @"<" };
+};
+
+/// `.name`, `[...]`, or one of them after `..`
 const Segment = struct {
-    seg_type: SegmentType,
-    name: ?[]const u8 = null,
-    index: ?i64 = null,
-    slice_start: ?i64 = null,
-    slice_end: ?i64 = null,
-    slice_step: ?i64 = null,
-    filter_expr: ?[]const u8 = null,
-    union_names: ?[]const []const u8 = null,
-    union_indices: ?[]const i64 = null,
+    /// Apply the selectors to all descendants too.
+    descend: bool,
+    selectors: []const Selector,
 };
 
-/// Parser for JSONPath expressions
+/// Parser for JSONPath expressions. Everything it allocates belongs to `arena`.
 const PathParser = struct {
+    arena: std.mem.Allocator,
     path: []const u8,
-    pos: usize,
+    pos: usize = 0,
 
-    fn init(path: []const u8) PathParser {
-        return .{ .path = path, .pos = 0 };
+    fn parse(self: *PathParser) PathError![]const Segment {
+        var segments: std.ArrayList(Segment) = .empty;
+        if (self.peek() == '$') self.pos += 1;
+        while (self.pos < self.path.len) {
+            if (segments.items.len == max_segments) return error.QueryTooComplex;
+            try segments.append(self.arena, try self.parseSegment());
+        }
+        return segments.items;
     }
 
-    fn peek(self: *PathParser) ?u8 {
-        if (self.pos >= self.path.len) return null;
-        return self.path[self.pos];
+    fn peek(self: *const PathParser) ?u8 {
+        return if (self.pos < self.path.len) self.path[self.pos] else null;
     }
 
-    fn advance(self: *PathParser) ?u8 {
-        if (self.pos >= self.path.len) return null;
-        const c = self.path[self.pos];
+    fn eat(self: *PathParser, c: u8) bool {
+        if (self.peek() != c) return false;
         self.pos += 1;
-        return c;
+        return true;
     }
 
-    fn nextSegment(self: *PathParser, allocator: std.mem.Allocator) PathError!?Segment {
-        const c = self.peek() orelse return null;
+    fn skipBlanks(self: *PathParser) void {
+        while (self.peek() == ' ' or self.peek() == '\t') self.pos += 1;
+    }
 
-        if (c == '$') {
-            _ = self.advance();
-            return .{ .seg_type = .root };
+    fn parseSegment(self: *PathParser) PathError!Segment {
+        const dot = self.eat('.');
+        const descend = dot and self.eat('.');
+        const selectors = if ((descend or !dot) and self.eat('['))
+            try self.parseBracket()
+        else blk: {
+            const selector: Selector = if (dot and self.eat('*'))
+                .wildcard
+            else
+                .{ .name = self.readIdentifier() };
+            if (selector == .name and selector.name.len == 0) return error.SyntaxError;
+            break :blk try self.arena.dupe(Selector, &.{selector});
+        };
+        return .{ .descend = descend, .selectors = selectors };
+    }
+
+    /// The selectors after `[`, up to and including `]`.
+    fn parseBracket(self: *PathParser) PathError![]const Selector {
+        var selectors: std.ArrayList(Selector) = .empty;
+        var bare_name = false;
+        while (true) {
+            self.skipBlanks();
+            const quoted = self.peek() == '\'' or self.peek() == '"';
+            const selector = try self.parseSelector();
+            if (selector == .name and !quoted) bare_name = true;
+            try selectors.append(self.arena, selector);
+            self.skipBlanks();
+            if (self.eat(']')) break;
+            if (!self.eat(',')) return error.SyntaxError;
         }
+        // Names without quotes are only accepted in a list.
+        if (bare_name and selectors.items.len == 1) return error.SyntaxError;
+        return selectors.items;
+    }
 
-        if (c == '.') {
-            _ = self.advance();
-            // Check for recursive descent
-            if (self.peek() == '.') {
-                _ = self.advance();
-                return .{ .seg_type = .recursive };
+    fn parseSelector(self: *PathParser) PathError!Selector {
+        const c = self.peek() orelse return error.SyntaxError;
+        if (self.eat('*')) return .wildcard;
+        if (self.eat('?')) return .{ .filter = try self.parseFilter() };
+        if (c == '\'' or c == '"') return .{ .name = try self.parseQuoted() };
+
+        const start = self.pos;
+        while (self.peek()) |ch| : (self.pos += 1) {
+            if (ch == ',' or ch == ']') break;
+        }
+        const text = std.mem.trim(u8, self.path[start..self.pos], " \t");
+        if (std.mem.indexOfScalar(u8, text, ':') != null) return .{ .slice = try parseSlice(text) };
+        if (std.fmt.parseInt(i64, text, 10)) |index| return .{ .index = index } else |_| {}
+        if (text.len == 0) return error.SyntaxError;
+        for (text) |ch| if (!isNameChar(ch)) return error.SyntaxError;
+        return .{ .name = text };
+    }
+
+    /// A name in quotes. A backslash escapes a quote or a backslash, and stands
+    /// for itself before anything else.
+    fn parseQuoted(self: *PathParser) PathError![]const u8 {
+        const quote = self.path[self.pos];
+        self.pos += 1;
+        const start = self.pos;
+        var name: std.ArrayList(u8) = .empty;
+        var copied = start;
+        while (self.peek()) |c| : (self.pos += 1) {
+            if (c == quote) {
+                defer self.pos += 1;
+                if (copied == start) return self.path[start..self.pos];
+                try name.appendSlice(self.arena, self.path[copied..self.pos]);
+                return name.items;
             }
-            // Check for wildcard
-            if (self.peek() == '*') {
-                _ = self.advance();
-                return .{ .seg_type = .wildcard };
+            if (c == '\\' and self.pos + 1 < self.path.len) {
+                const next = self.path[self.pos + 1];
+                if (next == '\'' or next == '"' or next == '\\') {
+                    try name.appendSlice(self.arena, self.path[copied..self.pos]);
+                    self.pos += 1;
+                    copied = self.pos;
+                }
             }
-            // Regular child
-            const name = self.readIdentifier();
-            if (name.len == 0) return error.SyntaxError;
-            return .{ .seg_type = .child, .name = name };
         }
-
-        if (c == '[') {
-            _ = self.advance();
-            return self.parseBracket(allocator);
-        }
-
-        // Bare identifier (implicit child)
-        const name = self.readIdentifier();
-        if (name.len > 0) {
-            return .{ .seg_type = .child, .name = name };
-        }
-
         return error.SyntaxError;
     }
 
-    fn parseBracket(self: *PathParser, allocator: std.mem.Allocator) PathError!?Segment {
+    fn parseSlice(text: []const u8) PathError!Slice {
+        var slice: Slice = .{};
+        var parts = std.mem.splitScalar(u8, text, ':');
+        var i: usize = 0;
+        while (parts.next()) |part| : (i += 1) {
+            const trimmed = std.mem.trim(u8, part, " \t");
+            const value: ?i64 = if (trimmed.len == 0)
+                null
+            else
+                std.fmt.parseInt(i64, trimmed, 10) catch return error.SyntaxError;
+            switch (i) {
+                0 => slice.start = value,
+                1 => slice.end = value,
+                2 => slice.step = value orelse 1,
+                else => return error.SyntaxError,
+            }
+        }
+        return slice;
+    }
+
+    /// The expression after `?`, in parentheses.
+    fn parseFilter(self: *PathParser) PathError!?Filter {
+        if (!self.eat('(')) return error.SyntaxError;
         const start = self.pos;
-
-        // Check for filter
-        if (self.peek() == '?') {
-            _ = self.advance();
-            if (self.peek() != '(') return error.SyntaxError;
-            _ = self.advance();
-
-            // Find matching paren
-            var depth: u32 = 1;
-            const expr_start = self.pos;
-            while (self.pos < self.path.len and depth > 0) {
-                const ch = self.path[self.pos];
-                if (ch == '(') depth += 1;
-                if (ch == ')') depth -= 1;
-                self.pos += 1;
+        var depth: usize = 1;
+        var quote: ?u8 = null;
+        while (self.peek()) |c| {
+            self.pos += 1;
+            if (quote) |q| {
+                if (c == q) quote = null;
+            } else switch (c) {
+                '\'', '"' => quote = c,
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if (depth == 0) return self.parseComparison(self.path[start .. self.pos - 1]);
+                },
+                else => {},
             }
-            if (depth != 0) return error.SyntaxError;
-
-            const expr = self.path[expr_start .. self.pos - 1];
-
-            if (self.peek() != ']') return error.SyntaxError;
-            _ = self.advance();
-
-            return .{ .seg_type = .filter, .filter_expr = expr };
         }
-
-        // Check for wildcard
-        if (self.peek() == '*') {
-            _ = self.advance();
-            if (self.peek() != ']') return error.SyntaxError;
-            _ = self.advance();
-            return .{ .seg_type = .wildcard };
-        }
-
-        // Read the entire content until ] (handling quoted strings properly)
-        var content_end = self.pos;
-        var in_quotes: ?u8 = null;
-        while (content_end < self.path.len) {
-            const ch = self.path[content_end];
-            if (in_quotes) |quote| {
-                if (ch == quote) {
-                    in_quotes = null;
-                }
-            } else {
-                if (ch == '\'' or ch == '"') {
-                    in_quotes = ch;
-                } else if (ch == ']') {
-                    break;
-                }
-            }
-            content_end += 1;
-        }
-
-        const content = self.path[start..content_end];
-        self.pos = content_end;
-
-        if (self.peek() != ']') return error.SyntaxError;
-        _ = self.advance();
-
-        // Check for slice (contains : outside quotes)
-        if (containsOutsideQuotes(content, ':')) {
-            return self.parseSlice(content);
-        }
-
-        // Check for union (contains , outside quotes)
-        if (containsOutsideQuotes(content, ',')) {
-            return self.parseUnion(allocator, content);
-        }
-
-        // Single quoted string
-        const trimmed = std.mem.trim(u8, content, " \t");
-        if (trimmed.len >= 2 and (trimmed[0] == '\'' or trimmed[0] == '"') and
-            trimmed[trimmed.len - 1] == trimmed[0])
-        {
-            return .{ .seg_type = .child, .name = trimmed[1 .. trimmed.len - 1] };
-        }
-
-        // Simple index
-        const idx = std.fmt.parseInt(i64, trimmed, 10) catch return error.SyntaxError;
-        return .{ .seg_type = .index, .index = idx };
+        return error.SyntaxError;
     }
 
-    fn containsOutsideQuotes(content: []const u8, char: u8) bool {
-        var in_quotes: ?u8 = null;
-        for (content) |ch| {
-            if (in_quotes) |quote| {
-                if (ch == quote) {
-                    in_quotes = null;
-                }
-            } else {
-                if (ch == '\'' or ch == '"') {
-                    in_quotes = ch;
-                } else if (ch == char) {
-                    return true;
-                }
+    /// `@.field op value`, with a string or a number as value.
+    ///
+    /// Fail closed (GAP-005): anything else, including function extensions like
+    /// length(), gives null, which must not match every item.
+    fn parseComparison(self: *PathParser, expr: []const u8) PathError!?Filter {
+        var rest = std.mem.trim(u8, expr, " ");
+        if (!std.mem.startsWith(u8, rest, "@.")) return null;
+        rest = rest[2..];
+
+        var end: usize = 0;
+        while (end < rest.len and (std.ascii.isAlphanumeric(rest[end]) or rest[end] == '_')) end += 1;
+        const field = rest[0..end];
+        rest = std.mem.trimStart(u8, rest[end..], " ");
+
+        const op: Filter.Op = inline for (@typeInfo(Filter.Op).@"enum".fields) |f| {
+            if (std.mem.startsWith(u8, rest, f.name)) {
+                rest = std.mem.trimStart(u8, rest[f.name.len..], " ");
+                break @enumFromInt(f.value);
             }
+        } else return null;
+
+        if (rest.len >= 2 and (rest[0] == '\'' or rest[0] == '"')) {
+            if (rest[rest.len - 1] != rest[0]) return null;
+            return .{ .field = field, .op = op, .operand = .{ .str = rest[1 .. rest.len - 1] } };
         }
-        return false;
+        if (!value_mod.isNumberLexeme(rest)) return null;
+        return .{ .field = field, .op = op, .operand = .{ .num = try number_mod.parseNumber(rest, self.arena) } };
     }
 
-    fn parseSlice(self: *PathParser, content: []const u8) PathError!?Segment {
-        _ = self;
-        var seg = Segment{ .seg_type = .slice };
-
-        var parts = std.mem.splitScalar(u8, content, ':');
-
-        // Start
-        if (parts.next()) |p| {
-            if (p.len > 0) {
-                seg.slice_start = std.fmt.parseInt(i64, p, 10) catch return error.SyntaxError;
-            }
-        }
-
-        // End
-        if (parts.next()) |p| {
-            if (p.len > 0) {
-                seg.slice_end = std.fmt.parseInt(i64, p, 10) catch return error.SyntaxError;
-            }
-        }
-
-        // Step
-        if (parts.next()) |p| {
-            if (p.len > 0) {
-                seg.slice_step = std.fmt.parseInt(i64, p, 10) catch return error.SyntaxError;
-            }
-        }
-
-        return seg;
-    }
-
-    fn parseUnion(self: *PathParser, allocator: std.mem.Allocator, content: []const u8) PathError!?Segment {
-        _ = self;
-        var seg = Segment{ .seg_type = .union_seg };
-
-        // Split by comma
-        var parts = std.mem.splitScalar(u8, content, ',');
-
-        // First pass: determine if all indices or all names
-        var all_indices = true;
-        var all_names = true;
-        var count: usize = 0;
-
-        var check_parts = std.mem.splitScalar(u8, content, ',');
-        while (check_parts.next()) |p| {
-            const trimmed = std.mem.trim(u8, p, " \t");
-            if (trimmed.len == 0) continue;
-            count += 1;
-
-            // Check if it's a quoted string
-            if ((trimmed[0] == '\'' or trimmed[0] == '"') and trimmed.len > 2 and
-                trimmed[trimmed.len - 1] == trimmed[0])
-            {
-                all_indices = false;
-            } else if (std.fmt.parseInt(i64, trimmed, 10)) |_| {
-                all_names = false;
-            } else |_| {
-                // Unquoted string - treat as name
-                all_indices = false;
-            }
-        }
-
-        if (count == 0) return error.SyntaxError;
-
-        // Parse based on type
-        if (all_indices) {
-            var indices = allocator.alloc(i64, count) catch return error.OutOfMemory;
-            var i: usize = 0;
-            while (parts.next()) |p| {
-                const trimmed = std.mem.trim(u8, p, " \t");
-                if (trimmed.len == 0) continue;
-                indices[i] = std.fmt.parseInt(i64, trimmed, 10) catch {
-                    allocator.free(indices);
-                    return error.SyntaxError;
-                };
-                i += 1;
-            }
-            seg.union_indices = indices;
-        } else {
-            var names = allocator.alloc([]const u8, count) catch return error.OutOfMemory;
-            var i: usize = 0;
-            while (parts.next()) |p| {
-                const trimmed = std.mem.trim(u8, p, " \t");
-                if (trimmed.len == 0) continue;
-
-                // Check for quoted string
-                if ((trimmed[0] == '\'' or trimmed[0] == '"') and trimmed.len > 2 and
-                    trimmed[trimmed.len - 1] == trimmed[0])
-                {
-                    names[i] = trimmed[1 .. trimmed.len - 1];
-                } else {
-                    // Unquoted - could be a name or an index
-                    // If it's an index, treat as name anyway (mixed union)
-                    names[i] = trimmed;
-                }
-                i += 1;
-            }
-            seg.union_names = names;
-        }
-
-        return seg;
+    fn isNameChar(c: u8) bool {
+        return std.ascii.isAlphanumeric(c) or c == '_' or c == '-';
     }
 
     fn readIdentifier(self: *PathParser) []const u8 {
         const start = self.pos;
-        while (self.peek()) |c| {
-            if (std.ascii.isAlphanumeric(c) or c == '_' or c == '-') {
-                _ = self.advance();
-            } else {
-                break;
-            }
-        }
+        while (self.pos < self.path.len and isNameChar(self.path[self.pos])) self.pos += 1;
         return self.path[start..self.pos];
     }
 };
 
-/// Execute query recursively
-/// arena_alloc: temporary allocator for parsing (e.g., union indices)
-/// result_alloc: allocator for results list
-fn executeQuery(
-    arena_alloc: std.mem.Allocator,
-    result_alloc: std.mem.Allocator,
-    root: Value,
-    current: Value,
-    parser: *PathParser,
-    results: *std.ArrayList(Value),
-    visits: *usize,
-) PathError!void {
-    // Count this node visit and trip the budget if exceeded. Every re-entry
-    // into executeQuery corresponds to processing one node against the
-    // remaining path, so this is the natural place to charge work.
-    visits.* += 1;
-    if (visits.* > max_visits) return error.QueryTooComplex;
+/// Applies the parsed segments to a document.
+const Executor = struct {
+    allocator: std.mem.Allocator,
+    results: std.ArrayList(Value) = .empty,
+    /// Budgets guarding against combinatorial blowup.
+    visits: usize = 0,
+    comparisons: usize = 0,
 
-    const segment = try parser.nextSegment(arena_alloc) orelse {
-        // No more segments - add current to results
-        try results.append(result_alloc, current);
-        return;
-    };
+    const Error = error{ OutOfMemory, QueryTooComplex };
 
-    switch (segment.seg_type) {
-        .root => {
-            try executeQuery(arena_alloc, result_alloc, root, root, parser, results, visits);
-        },
-        .child => {
-            if (current == .obj) {
+    fn visit(self: *Executor) Error!void {
+        self.visits += 1;
+        if (self.visits > max_visits) return error.QueryTooComplex;
+    }
+
+    fn compare(self: *Executor, count: usize) Error!void {
+        self.comparisons +|= count;
+        if (self.comparisons > max_comparisons) return error.QueryTooComplex;
+    }
+
+    fn execute(self: *Executor, current: Value, segments: []const Segment) Error!void {
+        try self.visit();
+        if (segments.len == 0) return self.results.append(self.allocator, current);
+        if (segments[0].descend) return self.descend(current, segments);
+        return self.selectAll(current, segments);
+    }
+
+    /// The first segment for `current`, then for all its descendants.
+    fn descend(self: *Executor, current: Value, segments: []const Segment) Error!void {
+        try self.visit();
+        try self.selectAll(current, segments);
+        switch (current) {
+            .obj => |obj| for (obj) |m| try self.descend(m.v, segments),
+            .arr => |arr| for (arr) |item| try self.descend(item, segments),
+            else => {},
+        }
+    }
+
+    fn selectAll(self: *Executor, current: Value, segments: []const Segment) Error!void {
+        try self.compare(segments[0].selectors.len);
+        for (segments[0].selectors) |selector| try self.select(current, selector, segments[1..]);
+    }
+
+    fn select(self: *Executor, current: Value, selector: Selector, rest: []const Segment) Error!void {
+        switch (selector) {
+            .name => |name| if (current == .obj) {
+                try self.compare(current.obj.len);
                 for (current.obj) |m| {
-                    if (std.mem.eql(u8, m.k, segment.name.?)) {
-                        // Save parser state and recurse
-                        const saved_pos = parser.pos;
-                        try executeQuery(arena_alloc, result_alloc, root, m.v, parser, results, visits);
-                        parser.pos = saved_pos;
-                    }
+                    if (std.mem.eql(u8, m.k, name)) try self.execute(m.v, rest);
                 }
-            }
-        },
-        .wildcard => {
-            if (current == .obj) {
-                for (current.obj) |m| {
-                    const saved_pos = parser.pos;
-                    try executeQuery(arena_alloc, result_alloc, root, m.v, parser, results, visits);
-                    parser.pos = saved_pos;
-                }
-            } else if (current == .arr) {
+            },
+            .wildcard => switch (current) {
+                .obj => |obj| for (obj) |m| try self.execute(m.v, rest),
+                .arr => |arr| for (arr) |item| try self.execute(item, rest),
+                else => {},
+            },
+            .index => |index| if (current == .arr) {
+                const len: i64 = @intCast(current.arr.len);
+                const i = if (index < 0) len + index else index;
+                if (i >= 0 and i < len) try self.execute(current.arr[@intCast(i)], rest);
+            },
+            .slice => |slice| if (current == .arr) try self.selectSlice(current.arr, slice, rest),
+            .filter => |filter| if (current == .arr) {
+                const f = filter orelse return;
                 for (current.arr) |item| {
-                    const saved_pos = parser.pos;
-                    try executeQuery(arena_alloc, result_alloc, root, item, parser, results, visits);
-                    parser.pos = saved_pos;
+                    if (try self.matches(item, f)) try self.execute(item, rest);
                 }
-            }
-        },
-        .index => {
-            if (current == .arr) {
-                const arr = current.arr;
-                var idx = segment.index.?;
-                // Handle negative indices
-                if (idx < 0) {
-                    idx = @as(i64, @intCast(arr.len)) + idx;
-                }
-                if (idx >= 0 and idx < @as(i64, @intCast(arr.len))) {
-                    const saved_pos = parser.pos;
-                    try executeQuery(arena_alloc, result_alloc, root, arr[@intCast(idx)], parser, results, visits);
-                    parser.pos = saved_pos;
-                }
-            }
-        },
-        .slice => {
-            if (current == .arr) {
-                const arr = current.arr;
-                const len: i64 = @intCast(arr.len);
-
-                var start = segment.slice_start orelse 0;
-                var end = segment.slice_end orelse len;
-                const step = segment.slice_step orelse 1;
-
-                // Handle negative indices
-                if (start < 0) start = len + start;
-                if (end < 0) end = len + end;
-
-                // Clamp
-                start = @max(0, @min(start, len));
-                end = @max(0, @min(end, len));
-
-                if (step > 0) {
-                    var i = start;
-                    while (i < end) : (i += step) {
-                        const saved_pos = parser.pos;
-                        try executeQuery(arena_alloc, result_alloc, root, arr[@intCast(i)], parser, results, visits);
-                        parser.pos = saved_pos;
-                    }
-                }
-            }
-        },
-        .recursive => {
-            // Get next segment to know what we're looking for
-            const next_seg = try parser.nextSegment(arena_alloc);
-            if (next_seg) |seg| {
-                try recursiveDescend(arena_alloc, result_alloc, root, current, seg, parser, results, visits);
-            }
-        },
-        .filter => {
-            if (current == .arr) {
-                for (current.arr) |item| {
-                    if (evaluateFilter(item, segment.filter_expr.?)) {
-                        const saved_pos = parser.pos;
-                        try executeQuery(arena_alloc, result_alloc, root, item, parser, results, visits);
-                        parser.pos = saved_pos;
-                    }
-                }
-            }
-        },
-        .union_seg => {
-            // Handle index-based unions
-            if (segment.union_indices) |indices| {
-                if (current == .arr) {
-                    const arr = current.arr;
-                    for (indices) |idx| {
-                        // Guard against i64 min: -idx would overflow. Such an
-                        // index is always out of range, so treat it as no match.
-                        if (idx == std.math.minInt(i64)) continue;
-                        const actual_idx: usize = if (idx < 0)
-                            if (@as(usize, @intCast(-idx)) > arr.len) continue else arr.len - @as(usize, @intCast(-idx))
-                        else
-                            @intCast(idx);
-
-                        if (actual_idx < arr.len) {
-                            const saved_pos = parser.pos;
-                            try executeQuery(arena_alloc, result_alloc, root, arr[actual_idx], parser, results, visits);
-                            parser.pos = saved_pos;
-                        }
-                    }
-                }
-            }
-            // Handle name-based unions
-            if (segment.union_names) |names| {
-                if (current == .obj) {
-                    for (names) |name| {
-                        for (current.obj) |m| {
-                            if (std.mem.eql(u8, m.k, name)) {
-                                const saved_pos = parser.pos;
-                                try executeQuery(arena_alloc, result_alloc, root, m.v, parser, results, visits);
-                                parser.pos = saved_pos;
-                                break;
-                            }
-                        }
-                    }
-                } else if (current == .arr) {
-                    // Try to parse names as indices for arrays
-                    const arr = current.arr;
-                    for (names) |name| {
-                        if (std.fmt.parseInt(i64, name, 10)) |idx| {
-                            // Guard against i64 min: -idx would overflow. Such an
-                            // index is always out of range, so skip it.
-                            if (idx == std.math.minInt(i64)) continue;
-                            const actual_idx: usize = if (idx < 0)
-                                if (@as(usize, @intCast(-idx)) > arr.len) continue else arr.len - @as(usize, @intCast(-idx))
-                            else
-                                @intCast(idx);
-
-                            if (actual_idx < arr.len) {
-                                const saved_pos = parser.pos;
-                                try executeQuery(arena_alloc, result_alloc, root, arr[actual_idx], parser, results, visits);
-                                parser.pos = saved_pos;
-                            }
-                        } else |_| {
-                            // Not a valid index, skip
-                        }
-                    }
-                }
-            }
-        },
-    }
-}
-
-/// Recursive descent - search all descendants
-fn recursiveDescend(
-    arena_alloc: std.mem.Allocator,
-    result_alloc: std.mem.Allocator,
-    root: Value,
-    current: Value,
-    target: Segment,
-    parser: *PathParser,
-    results: *std.ArrayList(Value),
-    visits: *usize,
-) PathError!void {
-    // Charge a node visit for entering this subtree node. Recursive descent
-    // walks every descendant, so this is what makes the budget bite against a
-    // combinatorial `$..a..a..a...` blowup.
-    visits.* += 1;
-    if (visits.* > max_visits) return error.QueryTooComplex;
-
-    // Check current level
-    switch (target.seg_type) {
-        .child => {
-            if (current == .obj) {
-                for (current.obj) |m| {
-                    if (std.mem.eql(u8, m.k, target.name.?)) {
-                        const saved_pos = parser.pos;
-                        try executeQuery(arena_alloc, result_alloc, root, m.v, parser, results, visits);
-                        parser.pos = saved_pos;
-                    }
-                }
-            }
-        },
-        .wildcard => {
-            if (current == .obj) {
-                for (current.obj) |m| {
-                    const saved_pos = parser.pos;
-                    try executeQuery(arena_alloc, result_alloc, root, m.v, parser, results, visits);
-                    parser.pos = saved_pos;
-                }
-            } else if (current == .arr) {
-                for (current.arr) |item| {
-                    const saved_pos = parser.pos;
-                    try executeQuery(arena_alloc, result_alloc, root, item, parser, results, visits);
-                    parser.pos = saved_pos;
-                }
-            }
-        },
-        else => {},
-    }
-
-    // Recurse into children
-    if (current == .obj) {
-        for (current.obj) |m| {
-            try recursiveDescend(arena_alloc, result_alloc, root, m.v, target, parser, results, visits);
-        }
-    } else if (current == .arr) {
-        for (current.arr) |item| {
-            try recursiveDescend(arena_alloc, result_alloc, root, item, target, parser, results, visits);
-        }
-    }
-}
-
-/// Evaluate a filter expression
-fn evaluateFilter(item: Value, expr: []const u8) bool {
-    // Simple filter parser for common patterns:
-    // @.field == value
-    // @.field != value
-    // @.field > value
-    // @.field < value
-    // @.field >= value
-    // @.field <= value
-
-    var e = expr;
-
-    // Skip leading whitespace
-    while (e.len > 0 and e[0] == ' ') e = e[1..];
-
-    // Must start with @. Fail closed (GAP-005): an unrecognized predicate,
-    // including unsupported function extensions like length()/count()/match(),
-    // must not silently match every item (that would be a validation bypass).
-    if (e.len == 0 or e[0] != '@') return false;
-    e = e[1..];
-
-    // Must have .field
-    if (e.len == 0 or e[0] != '.') return false;
-    e = e[1..];
-
-    // Read field name
-    var field_end: usize = 0;
-    while (field_end < e.len and (std.ascii.isAlphanumeric(e[field_end]) or e[field_end] == '_')) {
-        field_end += 1;
-    }
-    const field_name = e[0..field_end];
-    e = e[field_end..];
-
-    // Skip whitespace
-    while (e.len > 0 and e[0] == ' ') e = e[1..];
-
-    // Get operator
-    var op: []const u8 = "";
-    if (e.len >= 2) {
-        if (std.mem.eql(u8, e[0..2], "==")) {
-            op = "==";
-            e = e[2..];
-        } else if (std.mem.eql(u8, e[0..2], "!=")) {
-            op = "!=";
-            e = e[2..];
-        } else if (std.mem.eql(u8, e[0..2], ">=")) {
-            op = ">=";
-            e = e[2..];
-        } else if (std.mem.eql(u8, e[0..2], "<=")) {
-            op = "<=";
-            e = e[2..];
-        } else if (e[0] == '>') {
-            op = ">";
-            e = e[1..];
-        } else if (e[0] == '<') {
-            op = "<";
-            e = e[1..];
+            },
         }
     }
 
-    // No recognized comparison operator: fail closed rather than match-all.
-    if (op.len == 0) return false;
-
-    // Skip whitespace
-    while (e.len > 0 and e[0] == ' ') e = e[1..];
-
-    // Get value to compare
-    const compare_value = std.mem.trim(u8, e, " ");
-
-    // Get field value from item
-    if (item != .obj) return false;
-
-    var field_value: ?Value = null;
-    for (item.obj) |m| {
-        if (std.mem.eql(u8, m.k, field_name)) {
-            field_value = m.v;
-            break;
+    fn selectSlice(self: *Executor, arr: []const Value, slice: Slice, rest: []const Segment) Error!void {
+        const len: i64 = @intCast(arr.len);
+        const step = slice.step;
+        if (step > 0) {
+            var i = std.math.clamp(fromEnd(slice.start orelse 0, len), 0, len);
+            const end = std.math.clamp(fromEnd(slice.end orelse len, len), 0, len);
+            while (i < end) : (i +|= step) try self.execute(arr[@intCast(i)], rest);
+        } else if (step < 0) {
+            var i = std.math.clamp(fromEnd(slice.start orelse len - 1, len), -1, len - 1);
+            const end = if (slice.end) |end| std.math.clamp(fromEnd(end, len), -1, len - 1) else -1;
+            while (i > end) : (i +|= step) try self.execute(arr[@intCast(i)], rest);
         }
     }
 
-    if (field_value == null) return false;
-
-    // Compare based on operator
-    return compareValues(field_value.?, compare_value, op);
-}
-
-fn compareValues(field: Value, compare_str: []const u8, op: []const u8) bool {
-    // String comparison
-    if (compare_str.len >= 2 and (compare_str[0] == '\'' or compare_str[0] == '"')) {
-        const str_val = compare_str[1 .. compare_str.len - 1];
-        if (field != .str) return false;
-
-        if (std.mem.eql(u8, op, "==")) return std.mem.eql(u8, field.str, str_val);
-        if (std.mem.eql(u8, op, "!=")) return !std.mem.eql(u8, field.str, str_val);
-        return false;
+    fn fromEnd(index: i64, len: i64) i64 {
+        return if (index < 0) len + index else index;
     }
 
-    // Numeric comparison
-    const num = std.fmt.parseFloat(f64, compare_str) catch return false;
-    if (field != .num) return false;
+    fn matches(self: *Executor, item: Value, filter: Filter) Error!bool {
+        if (item != .obj) return false;
+        try self.compare(item.obj.len);
+        const field = for (item.obj) |m| {
+            if (std.mem.eql(u8, m.k, filter.field)) break m.v;
+        } else return false;
 
-    const field_num = std.fmt.parseFloat(f64, field.num.lexeme) catch return false;
-
-    if (std.mem.eql(u8, op, "==")) return field_num == num;
-    if (std.mem.eql(u8, op, "!=")) return field_num != num;
-    if (std.mem.eql(u8, op, ">")) return field_num > num;
-    if (std.mem.eql(u8, op, "<")) return field_num < num;
-    if (std.mem.eql(u8, op, ">=")) return field_num >= num;
-    if (std.mem.eql(u8, op, "<=")) return field_num <= num;
-
-    return false;
-}
+        switch (filter.operand) {
+            .str => |str| {
+                if (field != .str) return false;
+                return switch (filter.op) {
+                    .@"==" => std.mem.eql(u8, field.str, str),
+                    .@"!=" => !std.mem.eql(u8, field.str, str),
+                    else => false,
+                };
+            },
+            .num => |num| {
+                if (field != .num) return false;
+                const order = number_mod.compare(field.num, num);
+                return switch (filter.op) {
+                    .@"==" => order == 0,
+                    .@"!=" => order != 0,
+                    .@">=" => order >= 0,
+                    .@"<=" => order <= 0,
+                    .@">" => order > 0,
+                    .@"<" => order < 0,
+                };
+            },
+        }
+    }
+};
 
 // ============================================================================
 // Tests
@@ -1128,4 +825,98 @@ test "jsonpath ordinary queries stay well under budget" {
 
         try std.testing.expectEqual(@as(usize, 3), result.values.len);
     }
+}
+
+fn expectQuery(document: []const u8, path: []const u8, expected: []const u8) !void {
+    const allocator = std.testing.allocator;
+    errdefer std.debug.print("{s} on {s}\n", .{ path, document });
+    var err = json.ParseError.init();
+    var doc = try json.parse(allocator, document, .{}, &err);
+    defer doc.deinit();
+    var result = try query(allocator, doc.root, path);
+    defer result.deinit();
+    const text = try json.stringify(allocator, .{ .arr = @constCast(result.values) });
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings(expected, text);
+}
+
+fn expectQueryError(expected: PathError, document: []const u8, path: []const u8) !void {
+    errdefer std.debug.print("{s} on {s}\n", .{ path[0..@min(path.len, 80)], document[0..@min(document.len, 80)] });
+    try std.testing.expectError(expected, expectQuery(document, path, ""));
+}
+
+test "path length and root position are limited" {
+    const long = try std.testing.allocator.alloc(u8, 1 + 2 * 1_000_000);
+    defer std.testing.allocator.free(long);
+    long[0] = '$';
+    for (long[1..], 0..) |*c, i| c.* = if (i % 2 == 0) '.' else 'a';
+    try expectQueryError(error.QueryTooComplex, "{\"a\":1}", long);
+    try expectQueryError(error.SyntaxError, "{\"a\":1}", "$.a$.a");
+    try expectQuery("{\"a\":{\"a\":1}}", "$.a.a", "[1]");
+}
+
+test "lists of selectors use little memory and are charged" {
+    const allocator = std.testing.allocator;
+    const n = 2000;
+    const document = "[" ++ "0," ** (n - 1) ++ "0]";
+    const path = "$[*][" ++ "0," ** (n - 1) ++ "0]";
+    var err = json.ParseError.init();
+    var doc = try json.parse(allocator, document, .{}, &err);
+    defer doc.deinit();
+    const memory = try allocator.alloc(u8, 4 << 20);
+    defer allocator.free(memory);
+    var fixed = std.heap.FixedBufferAllocator.init(memory);
+    const result = try query(fixed.allocator(), doc.root, path);
+    try std.testing.expectEqual(@as(usize, 0), result.values.len);
+
+    // 5000 * 5000 comparisons
+    const long = "[" ++ "0," ** 4999 ++ "0]";
+    try expectQueryError(error.QueryTooComplex, long, "$[*][" ++ "0," ** 4999 ++ "0]");
+}
+
+test "slices with extreme and negative steps" {
+    const doc = "[0,1,2,3,4]";
+    try expectQuery(doc, "$[1::9223372036854775807]", "[1]");
+    try expectQuery(doc, "$[-9223372036854775808:9223372036854775807:2]", "[0,2,4]");
+    try expectQuery(doc, "$[::-1]", "[4,3,2,1,0]");
+    try expectQuery(doc, "$[3:0:-2]", "[3,1]");
+    try expectQuery(doc, "$[-2::-9223372036854775808]", "[3]");
+    try expectQuery(doc, "$[1:-9:-1]", "[1,0]");
+    try expectQuery(doc, "$[9223372036854775807:-9223372036854775808:-4]", "[4,0]");
+    try expectQuery(doc, "$[::0]", "[]");
+    try expectQuery("[]", "$[::-1]", "[]");
+}
+
+test "every selector works after two dots" {
+    const doc = "{\"a\":[1,[2,3]],\"b\":{\"a\":4}}";
+    try expectQuery(doc, "$..a", "[[1,[2,3]],4]");
+    try expectQuery(doc, "$..[0]", "[1,2]");
+    try expectQuery(doc, "$..[-1:]", "[[2,3],3]");
+    try expectQuery(doc, "$..['a',0]", "[[1,[2,3]],1,2,4]");
+    try expectQuery("[[0]]", "$..*", "[[0],0]");
+    try expectQuery("{\"x\":[{\"n\":1},{\"n\":2}]}", "$..[?(@.n>1)]", "[{\"n\":2}]");
+}
+
+test "syntax errors do not depend on the document" {
+    for ([_][]const u8{ "$..", "$.x[", "$.x[1", "$.x[]", "$.x[1:2:3:4]", "$.x['a]", "$.x.", "$x$", "$[?(@.a==1)", "$[a]", "$[1,]", "$...a" }) |path| {
+        try expectQueryError(error.SyntaxError, "[]", path);
+    }
+}
+
+test "names can contain commas, quotes and brackets" {
+    const doc = "{\"a,b\":1,\"it's\":2,\"]\":3,\"\\\\\":4,\"a\\\\b\":5}";
+    try expectQuery(doc, "$['a,b','it\\'s']", "[1,2]");
+    try expectQuery(doc, "$[\"it's\"]", "[2]");
+    try expectQuery(doc, "$[']','\\\\']", "[3,4]");
+    try expectQuery(doc, "$['a\\b']", "[5]");
+}
+
+test "filters compare numbers exactly" {
+    const doc = "[{\"n\":9007199254740993},{\"n\":1e400},{\"n\":0.1}]";
+    try expectQuery(doc, "$[?(@.n == 9007199254740992)]", "[]");
+    try expectQuery(doc, "$[?(@.n == 9007199254740993)]", "[{\"n\":9007199254740993}]");
+    try expectQuery(doc, "$[?(@.n > 1e399)]", "[{\"n\":1e400}]");
+    try expectQuery(doc, "$[?(@.n <= 0.10)]", "[{\"n\":0.1}]");
+    try expectQuery(doc, "$[?(@.n > -inf)]", "[]");
+    try expectQuery("[{\"s\":\")\"}]", "$[?(@.s == ')')]", "[{\"s\":\")\"}]");
 }
