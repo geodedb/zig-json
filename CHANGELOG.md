@@ -117,6 +117,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The streaming encoder returns `InvalidState` for a value without a key in an
   object, a key without a value and a second value at the top level
   (SONNY-8483).
+- `debugReport` writes control characters from the instance as `\uXXXX`
+  (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

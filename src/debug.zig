@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const json = @import("json.zig");
+const output = @import("output.zig");
 
 const ValidationError = json.ValidationError;
 const ValidationReport = json.ValidationReport;
@@ -34,16 +35,16 @@ pub fn formatReport(a: std.mem.Allocator, r: ValidationReport) ![]u8 {
             if (err.instance_ptr.len == 0) {
                 try buf.appendSlice(a, "(root)");
             } else {
-                try buf.appendSlice(a, err.instance_ptr);
+                try appendPrintable(a, &buf, err.instance_ptr);
             }
 
             // Keyword
             try buf.appendSlice(a, " [");
-            try buf.appendSlice(a, err.keyword);
+            try appendPrintable(a, &buf, err.keyword);
             try buf.appendSlice(a, "]: ");
 
             // Message
-            try buf.appendSlice(a, err.message);
+            try appendPrintable(a, &buf, err.message);
             try buf.append(a, '\n');
 
             // Schema location
@@ -51,7 +52,7 @@ pub fn formatReport(a: std.mem.Allocator, r: ValidationReport) ![]u8 {
             if (err.schema_ptr.len == 0) {
                 try buf.appendSlice(a, "(root)");
             } else {
-                try buf.appendSlice(a, err.schema_ptr);
+                try appendPrintable(a, &buf, err.schema_ptr);
             }
             try buf.append(a, '\n');
         }
@@ -66,25 +67,26 @@ pub fn formatReportJson(a: std.mem.Allocator, r: ValidationReport) ![]u8 {
     errdefer buf.deinit(a);
 
     try buf.append(a, '[');
+    const writer: output.ListWriter = .{ .allocator = a, .list = &buf };
 
     for (r.errors, 0..) |err, i| {
         if (i > 0) try buf.append(a, ',');
         try buf.append(a, '{');
 
         try buf.appendSlice(a, "\"instancePointer\":");
-        try writeJsonString(a, &buf, err.instance_ptr);
+        try output.writeString(writer, err.instance_ptr, .{});
         try buf.append(a, ',');
 
         try buf.appendSlice(a, "\"schemaPointer\":");
-        try writeJsonString(a, &buf, err.schema_ptr);
+        try output.writeString(writer, err.schema_ptr, .{});
         try buf.append(a, ',');
 
         try buf.appendSlice(a, "\"keyword\":");
-        try writeJsonString(a, &buf, err.keyword);
+        try output.writeString(writer, err.keyword, .{});
         try buf.append(a, ',');
 
         try buf.appendSlice(a, "\"message\":");
-        try writeJsonString(a, &buf, err.message);
+        try output.writeString(writer, err.message, .{});
 
         try buf.append(a, '}');
     }
@@ -94,28 +96,22 @@ pub fn formatReportJson(a: std.mem.Allocator, r: ValidationReport) ![]u8 {
     return buf.toOwnedSlice(a);
 }
 
-fn writeJsonString(a: std.mem.Allocator, buf: *std.ArrayList(u8), s: []const u8) !void {
-    try buf.append(a, '"');
-    for (s) |c| {
-        switch (c) {
-            '"' => try buf.appendSlice(a, "\\\""),
-            '\\' => try buf.appendSlice(a, "\\\\"),
-            '\n' => try buf.appendSlice(a, "\\n"),
-            '\r' => try buf.appendSlice(a, "\\r"),
-            '\t' => try buf.appendSlice(a, "\\t"),
-            else => {
-                if (c < 0x20) {
-                    try buf.appendSlice(a, "\\u00");
-                    const hex = "0123456789ABCDEF";
-                    try buf.append(a, hex[(c >> 4) & 0xF]);
-                    try buf.append(a, hex[c & 0xF]);
-                } else {
-                    try buf.append(a, c);
-                }
-            },
+/// Append text from a document so that it stays on its line: control characters
+/// become \\uXXXX, and invalid UTF-8 becomes U+FFFD.
+fn appendPrintable(a: std.mem.Allocator, buf: *std.ArrayList(u8), text: []const u8) !void {
+    var valid: std.ArrayList(u8) = .empty;
+    defer valid.deinit(a);
+    try valid.print(a, "{f}", .{std.unicode.fmtUtf8(text)});
+
+    var characters = std.unicode.Utf8View.initUnchecked(valid.items).iterator();
+    while (characters.nextCodepointSlice()) |character| {
+        const cp = std.unicode.utf8Decode(character) catch unreachable;
+        switch (cp) {
+            // C0, DEL and C1, line and paragraph separator, changes of direction
+            0...0x1F, 0x7F...0x9F, 0x2028...0x202E, 0x2066...0x2069 => try buf.print(a, "\\u{X:0>4}", .{cp}),
+            else => try buf.appendSlice(a, character),
         }
     }
-    try buf.append(a, '"');
 }
 
 test "format empty report" {
@@ -156,4 +152,26 @@ test "format report json" {
     defer std.testing.allocator.free(result);
     try std.testing.expect(std.mem.startsWith(u8, result, "[{"));
     try std.testing.expect(std.mem.indexOf(u8, result, "\"keyword\":\"minimum\"") != null);
+}
+
+test "reports keep text from the instance on its line" {
+    const allocator = std.testing.allocator;
+    var errors = [_]ValidationError{.{
+        .instance_ptr = "/a\nValidation: OK\x1b[2J\u{9b}\u{202e}\xff/\u{e9}",
+        .schema_ptr = "/properties/x",
+        .keyword = "type",
+        .message = "expected \"string\"",
+    }};
+    const report = ValidationReport{ .ok = false, .errors = &errors };
+    const text = try formatReport(allocator, report);
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings(
+        "Validation: FAILED\nErrors:\n" ++
+            "  1. at /a\\u000AValidation: OK\\u001B[2J\\u009B\\u202E\u{fffd}/\u{e9} [type]: expected \"string\"\n" ++
+            "     schema: /properties/x\n",
+        text,
+    );
+    const encoded = try formatReportJson(allocator, report);
+    defer allocator.free(encoded);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(encoded));
 }
