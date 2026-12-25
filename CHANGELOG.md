@@ -92,6 +92,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ldFlatten` sorts nodes by their identifiers. `ldCompact` prefers the
   shortest term or prefix, then the lexicographically least. `compileSchema`
   fetches external schemas in the order of the references (SONNY-8483).
+- In JSON5, a number with a leading plus sign equals the number without it
+  (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

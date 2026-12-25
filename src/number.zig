@@ -38,9 +38,9 @@ pub fn parseNumber(lexeme: []const u8, a: std.mem.Allocator) !Number {
     var sign: i8 = 1;
     var pos: usize = 0;
 
-    // Handle sign
-    if (lexeme.len > 0 and lexeme[0] == '-') {
-        sign = -1;
+    // Handle sign. JSON5 allows a plus sign.
+    if (lexeme.len > 0 and (lexeme[0] == '-' or lexeme[0] == '+')) {
+        if (lexeme[0] == '-') sign = -1;
         pos = 1;
     }
 
@@ -651,4 +651,29 @@ test "SONNY-8483: numbers that are not finite are neither integers nor multiples
     try std.testing.expect(!isInteger(testNumber("2.5", 1, 0)));
     try std.testing.expect(isMultipleOf(testNumber("7.5", 1, 0), testNumber("2.5", 1, 0)));
     try std.testing.expect(!isMultipleOf(testNumber("7.6", 1, 0), testNumber("2.5", 1, 0)));
+}
+
+test "SONNY-8483: a leading plus sign does not change a number" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "5", "0", "1.5", ".5", "5.", "1e3", "1E-3", "0.50", "0x1F", "Infinity" }) |text| {
+        errdefer std.debug.print("number: {s}\n", .{text});
+        var buf: [16]u8 = undefined;
+        var err = json.ParseError.init();
+        var plain = try json.parse(a, text, .{ .json5 = true }, &err);
+        defer plain.deinit();
+        var signed = try json.parse(a, try std.fmt.bufPrint(&buf, "+{s}", .{text}), .{ .json5 = true }, &err);
+        defer signed.deinit();
+        const n = plain.root.num;
+        const m = signed.root.num;
+        try std.testing.expectEqualStrings(n.digits, m.digits);
+        try std.testing.expectEqual(n.sign, m.sign);
+        try std.testing.expectEqual(n.exp10, m.exp10);
+        try std.testing.expectEqual(isInteger(n), isInteger(m));
+        try std.testing.expect(plain.root.eql(signed.root));
+    }
+    const five = try parseNumber("+5", a);
+    defer a.free(five.digits);
+    const six = try parseNumber("+6", a);
+    defer a.free(six.digits);
+    try std.testing.expectEqual(-1, compare(five, six));
 }
