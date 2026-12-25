@@ -1952,7 +1952,7 @@ test "custom format validator" {
     var schema_doc = try json.parse(allocator, schema_json, .{}, &err);
     defer schema_doc.deinit();
 
-    var compiled = try compile(allocator, &schema_doc, .{}, null, &err);
+    var compiled = try compile(allocator, &schema_doc, .{ .custom_formats = &custom_formats }, null, &err);
     defer compiled.deinit();
 
     // Valid - starts with TEST-
