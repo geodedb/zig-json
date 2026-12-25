@@ -80,6 +80,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it like `Decoder`. The new option `max_item_len` limits the buffered item; a
   longer one fails with `ItemTooLong` (SONNY-8483).
 - Decoding a CBOR map that ends after a key frees the key (SONNY-8483).
+- CBOR decoding joins the chunks of a byte string before it encodes them, and
+  refuses integers and tags of indefinite length. `cborDecode` fails with
+  `TrailingData` if data follows the item. Equal names in a map fail with
+  `DuplicateKey` unless the new option `unique_keys` is false. `writeBreak`
+  writes a break code, and diagnostic notation escapes names (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 

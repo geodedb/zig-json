@@ -118,6 +118,8 @@ pub const DecodeOptions = struct {
     allow_indefinite: bool = true,
     /// Strict mode (reject unknown tags)
     strict: bool = false,
+    /// Reject maps with equal names, like `ParseOptions.unique_keys`
+    unique_keys: bool = true,
     /// Decode NaN and the infinities as null. By default they fail with
     /// `InvalidFloat`, since JSON cannot represent them.
     non_finite_as_null: bool = false,
@@ -154,6 +156,10 @@ pub const CborError = error{
     /// type; in particular a nested indefinite-length string is malformed
     /// (NEW-001 -- also defends against unbounded recursion on such input).
     InvalidString,
+    /// Two names in a map are equal; see `DecodeOptions.unique_keys`.
+    DuplicateKey,
+    /// Data follows the item that `decode` was asked for.
+    TrailingData,
     OutOfMemory,
 };
 
@@ -434,7 +440,7 @@ pub const Encoder = struct {
 
     /// Write a break code (end of indefinite length item)
     pub fn writeBreak(self: *Self) !void {
-        try self.writeSimple(.break_code);
+        try self.writeInitialByte(.simple_or_float, 31);
     }
 };
 
@@ -541,9 +547,14 @@ pub const Decoder = struct {
                 const bytes = try self.readBytes(8);
                 return std.mem.bigToNative(u64, @bitCast(bytes[0..8].*));
             },
-            31 => return 0xFFFFFFFFFFFFFFFF, // Indefinite length marker
             else => return error.InvalidSimpleValue,
         }
+    }
+
+    /// The length of a string or container, or null if a break ends it.
+    fn readLength(self: *Self, additional: u5) !?u64 {
+        if (additional != 31) return try self.readArgument(additional);
+        return if (self.options.allow_indefinite) null else error.InvalidMajorType;
     }
 
     fn decodeUnsignedInt(self: *Self, additional: u5) !json.Value {
@@ -564,142 +575,72 @@ pub const Decoder = struct {
     }
 
     fn decodeByteString(self: *Self, additional: u5) !json.Value {
-        const length = try self.readArgument(additional);
-
-        if (length == 0xFFFFFFFFFFFFFFFF) {
-            // Indefinite length
-            if (!self.options.allow_indefinite) {
-                return error.InvalidMajorType;
-            }
-            return self.decodeIndefiniteByteString();
-        }
-
-        if (length > self.options.max_string_len) {
-            return error.StringTooLong;
-        }
-
-        const bytes = try self.readBytes(@intCast(length));
         // Encode as base64 for JSON representation
-        const base64 = try encodeBase64(self.allocator, bytes);
-        return .{ .str = base64 };
-    }
-
-    fn decodeIndefiniteByteString(self: *Self) !json.Value {
-        var result: std.ArrayList(u8) = .empty;
-        errdefer result.deinit(self.allocator);
-
-        while (true) {
-            if (self.pos >= self.data.len) return error.UnexpectedEof;
-            if (self.data[self.pos] == 0xFF) {
-                self.pos += 1; // consume break
-                break;
-            }
-
-            // RFC 8949 3.2.3: every chunk MUST be a definite-length byte string
-            // of the same major type. Reject anything else (notably a nested
-            // indefinite-length string) up front, before recursing -- this is
-            // both spec-correctness and defense-in-depth against the NEW-001
-            // unbounded-recursion DoS.
-            try self.expectDefiniteStringChunk(.byte_string);
-
-            const chunk = try self.decodeValue();
-            if (chunk != .str) {
-                freeValue(self.allocator, chunk);
-                return error.InvalidString;
-            }
-            // Decode base64 back to bytes and append
-            // For simplicity, we'll just concatenate the base64 strings
-            try result.appendSlice(self.allocator, chunk.str);
-            self.allocator.free(chunk.str);
+        if (try self.readLength(additional)) |length| {
+            return .{ .str = try encodeBase64(self.allocator, try self.readString(length)) };
         }
-
-        return .{ .str = try result.toOwnedSlice(self.allocator) };
-    }
-
-    /// RFC 8949 3.2.3 guard for indefinite-length string chunks. Peeks (without
-    /// consuming) the next item's initial byte and requires it to be a
-    /// definite-length string of the expected major type. Rejects nested
-    /// indefinite-length strings (additional == 31) and any other major type.
-    fn expectDefiniteStringChunk(self: *Self, expected: MajorType) CborError!void {
-        if (self.pos >= self.data.len) return error.UnexpectedEof;
-        const initial = self.data[self.pos];
-        const major: MajorType = @enumFromInt(initial >> 5);
-        const additional: u5 = @truncate(initial);
-        if (major != expected or additional == 31) {
-            return error.InvalidString;
-        }
+        const bytes = try self.readChunks(.byte_string);
+        defer self.allocator.free(bytes);
+        return .{ .str = try encodeBase64(self.allocator, bytes) };
     }
 
     fn decodeTextString(self: *Self, additional: u5) !json.Value {
-        const length = try self.readArgument(additional);
-
-        if (length == 0xFFFFFFFFFFFFFFFF) {
-            // Indefinite length
-            if (!self.options.allow_indefinite) {
-                return error.InvalidMajorType;
-            }
-            return self.decodeIndefiniteTextString();
-        }
-
-        if (length > self.options.max_string_len) {
-            return error.StringTooLong;
-        }
-
-        const bytes = try self.readBytes(@intCast(length));
-        // Validate UTF-8
-        if (!std.unicode.utf8ValidateSlice(bytes)) {
-            return error.InvalidUtf8;
-        }
+        const length = try self.readLength(additional) orelse
+            return .{ .str = try self.readChunks(.text_string) };
+        const bytes = try self.readString(length);
+        if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidUtf8;
         return .{ .str = try self.allocator.dupe(u8, bytes) };
     }
 
-    fn decodeIndefiniteTextString(self: *Self) !json.Value {
+    fn readString(self: *Self, length: u64) ![]const u8 {
+        if (length > self.options.max_string_len) return error.StringTooLong;
+        return self.readBytes(@intCast(length));
+    }
+
+    /// The joined chunks of an indefinite-length string.
+    ///
+    /// RFC 8949 3.2.3: every chunk MUST be a definite-length string of the same
+    /// major type. Anything else is refused, notably a nested indefinite-length
+    /// string (NEW-001).
+    fn readChunks(self: *Self, major: MajorType) ![]u8 {
         var result: std.ArrayList(u8) = .empty;
         errdefer result.deinit(self.allocator);
 
-        while (true) {
-            if (self.pos >= self.data.len) return error.UnexpectedEof;
-            if (self.data[self.pos] == 0xFF) {
-                self.pos += 1; // consume break
-                break;
-            }
+        while (!try self.atBreak()) {
+            const initial = self.data[self.pos];
+            const additional: u5 = @truncate(initial);
+            if (initial >> 5 != @intFromEnum(major) or additional == 31) return error.InvalidString;
+            // A chunk counts as a data item inside of the string.
+            if (self.depth > self.options.max_depth) return error.NestingTooDeep;
+            if (self.nodes >= self.options.max_nodes) return error.NodeLimit;
+            self.nodes += 1;
+            self.pos += 1;
 
-            // RFC 8949 3.2.3: every chunk MUST be a definite-length text string.
-            // See decodeIndefiniteByteString for the rationale (NEW-001).
-            try self.expectDefiniteStringChunk(.text_string);
-
-            const chunk = try self.decodeValue();
-            if (chunk != .str) {
-                freeValue(self.allocator, chunk);
-                return error.InvalidString;
-            }
-            try result.appendSlice(self.allocator, chunk.str);
-            self.allocator.free(chunk.str);
+            const chunk = try self.readString(try self.readArgument(additional));
+            if (major == .text_string and !std.unicode.utf8ValidateSlice(chunk)) return error.InvalidUtf8;
+            if (chunk.len > self.options.max_string_len - result.items.len) return error.StringTooLong;
+            try result.appendSlice(self.allocator, chunk);
         }
+        return result.toOwnedSlice(self.allocator);
+    }
 
-        return .{ .str = try result.toOwnedSlice(self.allocator) };
+    /// Whether the next item is a break, which is consumed then.
+    fn atBreak(self: *Self) error{UnexpectedEof}!bool {
+        if (self.pos >= self.data.len) return error.UnexpectedEof;
+        if (self.data[self.pos] != 0xFF) return false;
+        self.pos += 1;
+        return true;
     }
 
     fn decodeArray(self: *Self, additional: u5) !json.Value {
-        // NEW-001: depth is now accounted in decodeValue (the single recursion
-        // entry point), so this no longer increments self.depth -- doing so here
-        // would double-count and halve the effective limit.
-        const length = try self.readArgument(additional);
-
-        if (length == 0xFFFFFFFFFFFFFFFF) {
-            // Indefinite length
-            if (!self.options.allow_indefinite) {
-                return error.InvalidMajorType;
-            }
-            return self.decodeIndefiniteArray();
-        }
+        // NEW-001: depth is accounted in decodeValue (the single recursion entry
+        // point); doing so here would halve the effective limit.
+        const length = try self.readLength(additional);
 
         // ASR-004: every element occupies at least one byte, so a longer array
         // cannot be complete. Containers around this one may count the same
         // bytes, so memory is only taken for elements that are there.
-        if (length > self.remaining()) {
-            return error.InvalidLength;
-        }
+        if (length) |n| if (n > self.remaining()) return error.InvalidLength;
 
         // ASR-012: free already-decoded elements on a late error.
         var items: std.ArrayList(json.Value) = .empty;
@@ -710,32 +651,7 @@ pub const Decoder = struct {
             items.deinit(self.allocator);
         }
 
-        var i: u64 = 0;
-        while (i < length) : (i += 1) {
-            const item = try self.decodeValue();
-            errdefer freeValue(self.allocator, item);
-            try items.append(self.allocator, item);
-        }
-
-        return .{ .arr = try items.toOwnedSlice(self.allocator) };
-    }
-
-    fn decodeIndefiniteArray(self: *Self) !json.Value {
-        var items: std.ArrayList(json.Value) = .empty;
-        errdefer {
-            for (items.items) |item| {
-                freeValue(self.allocator, item);
-            }
-            items.deinit(self.allocator);
-        }
-
-        while (true) {
-            if (self.pos >= self.data.len) return error.UnexpectedEof;
-            if (self.data[self.pos] == 0xFF) {
-                self.pos += 1; // consume break
-                break;
-            }
-
+        while (if (length) |n| items.items.len < n else !try self.atBreak()) {
             const item = try self.decodeValue();
             errdefer freeValue(self.allocator, item);
             try items.append(self.allocator, item);
@@ -745,78 +661,32 @@ pub const Decoder = struct {
     }
 
     fn decodeMap(self: *Self, additional: u5) !json.Value {
-        // NEW-001: depth is accounted in decodeValue now; see decodeArray.
-        const length = try self.readArgument(additional);
-
-        if (length == 0xFFFFFFFFFFFFFFFF) {
-            // Indefinite length
-            if (!self.options.allow_indefinite) {
-                return error.InvalidMajorType;
-            }
-            return self.decodeIndefiniteMap();
-        }
+        const length = try self.readLength(additional);
 
         // ASR-004: every pair occupies at least two bytes; see decodeArray.
-        if (length > self.remaining() / 2) {
-            return error.InvalidLength;
-        }
+        if (length) |n| if (n > self.remaining() / 2) return error.InvalidLength;
 
-        // ASR-012: free already-decoded members (and any dangling key) on a
-        // late error.
+        // ASR-012: free already-decoded members on a late error.
         var members: std.ArrayList(json.Member) = .empty;
         errdefer {
             for (members.items) |m| {
-                self.allocator.free(m.k);
-                freeValue(self.allocator, m.v);
+                value_mod.freeMember(self.allocator, m);
             }
             members.deinit(self.allocator);
         }
 
-        var i: u64 = 0;
-        while (i < length) : (i += 1) {
+        while (if (length) |n| members.items.len < n else !try self.atBreak()) {
             const key = try self.decodeValue();
-            if (key != .str) {
-                freeValue(self.allocator, key);
-                return error.InvalidMajorType;
-            }
-            // Ensure the key is freed if decoding the value fails.
-            errdefer self.allocator.free(key.str);
+            // Also free the key if decoding the value fails.
+            errdefer freeValue(self.allocator, key);
+            if (key != .str) return error.InvalidMajorType;
 
             const value = try self.decodeValue();
             errdefer freeValue(self.allocator, value);
             try members.append(self.allocator, .{ .k = key.str, .v = value });
         }
-
-        return .{ .obj = try members.toOwnedSlice(self.allocator) };
-    }
-
-    fn decodeIndefiniteMap(self: *Self) !json.Value {
-        var members: std.ArrayList(json.Member) = .empty;
-        errdefer {
-            for (members.items) |m| {
-                self.allocator.free(m.k);
-                freeValue(self.allocator, m.v);
-            }
-            members.deinit(self.allocator);
-        }
-
-        while (true) {
-            if (self.pos >= self.data.len) return error.UnexpectedEof;
-            if (self.data[self.pos] == 0xFF) {
-                self.pos += 1; // consume break
-                break;
-            }
-
-            const key = try self.decodeValue();
-            if (key != .str) {
-                freeValue(self.allocator, key);
-                return error.InvalidMajorType;
-            }
-            errdefer self.allocator.free(key.str);
-
-            const value = try self.decodeValue();
-            errdefer freeValue(self.allocator, value);
-            try members.append(self.allocator, .{ .k = key.str, .v = value });
+        if (self.options.unique_keys and try value_mod.hasDuplicateKeys(self.allocator, members.items)) {
+            return error.DuplicateKey;
         }
 
         return .{ .obj = try members.toOwnedSlice(self.allocator) };
@@ -947,9 +817,13 @@ pub fn encode(allocator: std.mem.Allocator, value: json.Value, options: EncodeOp
 }
 
 /// Decode CBOR bytes to a JSON value
+/// Use `Decoder` or `StreamingDecoder` for data with more than one item.
 pub fn decode(allocator: std.mem.Allocator, data: []const u8, options: DecodeOptions) !json.Value {
     var decoder = Decoder.init(allocator, data, options);
-    return decoder.decode();
+    const value = try decoder.decode();
+    errdefer freeValue(allocator, value);
+    if (decoder.pos < data.len) return error.TrailingData;
+    return value;
 }
 
 /// Free a decoded JSON value
@@ -963,8 +837,7 @@ pub fn free(allocator: std.mem.Allocator, value: json.Value) void {
 
 /// Convert CBOR to diagnostic notation string
 pub fn toDiagnostic(allocator: std.mem.Allocator, data: []const u8) ![]const u8 {
-    var decoder = Decoder.init(allocator, data, .{});
-    const value = try decoder.decode();
+    const value = try decode(allocator, data, .{});
     defer freeValue(allocator, value);
 
     var result: std.ArrayList(u8) = .empty;
@@ -1015,9 +888,8 @@ fn valueToDiagnostic(output: *std.ArrayList(u8), allocator: std.mem.Allocator, v
             try output.append(allocator, '{');
             for (obj, 0..) |m, i| {
                 if (i > 0) try output.appendSlice(allocator, ", ");
-                try output.append(allocator, '"');
-                try output.appendSlice(allocator, m.k);
-                try output.appendSlice(allocator, "\": ");
+                try valueToDiagnostic(output, allocator, .{ .str = m.k });
+                try output.appendSlice(allocator, ": ");
                 try valueToDiagnostic(output, allocator, m.v);
             }
             try output.append(allocator, '}');
@@ -2128,7 +2000,7 @@ test "nested headers do not reserve memory for missing items" {
         const memory = try std.testing.allocator.alloc(u8, 1 << 20);
         defer std.testing.allocator.free(memory);
         var fixed = std.heap.FixedBufferAllocator.init(memory);
-        try std.testing.expectError(error.UnexpectedEof, decode(fixed.allocator(), data[start..], .{ .max_depth = 1000 }));
+        try std.testing.expectError(error.UnexpectedEof, decode(fixed.allocator(), data[start..], .{ .max_depth = 1000, .unique_keys = false }));
     }
 }
 
@@ -2258,4 +2130,73 @@ test "a key without a value is freed" {
             return error.TestUnexpectedResult;
         } else |_| {}
     }
+}
+
+fn expectDecodedText(expected: []const u8, data: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const value = try decode(allocator, data, .{});
+    defer free(allocator, value);
+    try std.testing.expectEqualStrings(expected, value.str);
+}
+
+fn expectDecodeFails(data: []const u8) !void {
+    if (decode(std.testing.allocator, data, .{})) |value| {
+        free(std.testing.allocator, value);
+        std.debug.print("accepted: {x}\n", .{data});
+        return error.TestUnexpectedResult;
+    } else |_| {}
+}
+
+test "the chunks of a byte string are joined before they are encoded" {
+    try expectDecodedText("AQI=", "\x5f\x41\x01\x41\x02\xff");
+    try expectDecodedText("", "\x5f\x40\x40\xff");
+}
+
+test "integers, tags and simple values have no indefinite length" {
+    try expectDecodeFails("\x1f");
+    try expectDecodeFails("\x3f");
+    try expectDecodeFails("\xdf\x01");
+    // 2^64 - 1 items are not an indefinite length
+    try expectDecodeFails("\x9b\xff\xff\xff\xff\xff\xff\xff\xff\x01\xff");
+    try expectDecodeFails("\x7b\xff\xff\xff\xff\xff\xff\xff\xff\x61a\xff");
+}
+
+test "the encoder writes a break that ends a container" {
+    const allocator = std.testing.allocator;
+    var encoder = Encoder.init(allocator, .{});
+    defer encoder.deinit();
+    try encoder.writeIndefiniteArrayStart();
+    try encoder.encode(.{ .bool = true });
+    try encoder.writeBreak();
+    try std.testing.expectEqualStrings("\x9f\xf5\xff", encoder.toBytes());
+}
+
+test "decoding fails for data after the item" {
+    try expectDecodeFails("\x01\x02\x03");
+}
+
+test "keys in diagnostic notation are escaped" {
+    const allocator = std.testing.allocator;
+    const text = try toDiagnostic(allocator, "\xa1\x65a\"\n\\b\x01");
+    defer allocator.free(text);
+    try std.testing.expectEqualStrings("{\"a\\\"\\n\\\\b\": 1}", text);
+}
+
+test "the names of a map are different" {
+    try expectDecodeFails("\xa2\x61a\x01\x61a\x02");
+    try expectDecodeFails("\xbf\x61a\x01\x7f\x61a\xff\x02\xff");
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(std.testing.allocator);
+    try data.appendSlice(std.testing.allocator, "\xbf");
+    for (0..40) |i| try data.print(std.testing.allocator, "\x62{d:0>2}\x01", .{i});
+    try data.appendSlice(std.testing.allocator, "\x6217\x01\xff");
+    try expectDecodeFails(data.items);
+}
+
+test "maps with equal names can be allowed" {
+    const value = try decode(std.testing.allocator, "\xa2\x61a\x01\x61a\x02", .{ .unique_keys = false });
+    defer free(std.testing.allocator, value);
+    try std.testing.expectEqual(@as(usize, 2), value.obj.len);
+    try std.testing.expectError(error.DuplicateKey, decode(std.testing.allocator, "\xa2\x61a\x01\x61a\x02", .{}));
+    try std.testing.expectError(error.TrailingData, decode(std.testing.allocator, "\x01\x02", .{}));
 }

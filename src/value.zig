@@ -87,6 +87,23 @@ fn countDigits(text: []const u8) usize {
     return text.len;
 }
 
+/// Whether two members have the same name.
+pub fn hasDuplicateKeys(allocator: Allocator, members: []const json.Member) Allocator.Error!bool {
+    if (members.len < 2) return false;
+    if (members.len > 16) {
+        const index = try KeyIndex.init(allocator, members);
+        defer index.deinit(allocator);
+        for (index.order[0 .. members.len - 1], index.order[1..]) |a, b| {
+            if (std.mem.eql(u8, members[a].k, members[b].k)) return true;
+        }
+        return false;
+    }
+    for (members[1..], 1..) |m, i| {
+        for (members[0..i]) |other| if (std.mem.eql(u8, m.k, other.k)) return true;
+    }
+    return false;
+}
+
 /// Copy a value with everything it refers to.
 pub fn clone(allocator: Allocator, value: Value) Allocator.Error!Value {
     switch (value) {
