@@ -20,6 +20,50 @@ pub fn number(allocator: Allocator, text: []const u8) Allocator.Error!Value {
     return .{ .num = try number_mod.parseNumber(lexeme, allocator) };
 }
 
+/// Finds the members of an object by their names. Its cost does not depend on
+/// the names, as that of a hash map does.
+pub const KeyIndex = struct {
+    members: []const json.Member,
+    /// Positions in `members`, ordered by name and position
+    order: []usize,
+
+    pub fn init(allocator: Allocator, members: []const json.Member) Allocator.Error!KeyIndex {
+        const order = try allocator.alloc(usize, members.len);
+        for (order, 0..) |*o, i| o.* = i;
+        std.mem.sortUnstable(usize, order, members, lessThan);
+        return .{ .members = members, .order = order };
+    }
+
+    pub fn deinit(self: KeyIndex, allocator: Allocator) void {
+        allocator.free(self.order);
+    }
+
+    fn lessThan(members: []const json.Member, a: usize, b: usize) bool {
+        return switch (std.mem.order(u8, members[a].k, members[b].k)) {
+            .lt => true,
+            .eq => a < b,
+            .gt => false,
+        };
+    }
+
+    /// The position of the last member with the name `key`
+    pub fn findLast(self: KeyIndex, key: []const u8) ?usize {
+        const end = std.sort.upperBound(usize, self.order, Context{ .members = self.members, .key = key }, Context.compare);
+        if (end == 0) return null;
+        const i = self.order[end - 1];
+        return if (std.mem.eql(u8, self.members[i].k, key)) i else null;
+    }
+
+    const Context = struct {
+        members: []const json.Member,
+        key: []const u8,
+
+        fn compare(self: Context, i: usize) std.math.Order {
+            return std.mem.order(u8, self.key, self.members[i].k);
+        }
+    };
+};
+
 /// Copy a value with everything it refers to.
 pub fn clone(allocator: Allocator, value: Value) Allocator.Error!Value {
     switch (value) {
