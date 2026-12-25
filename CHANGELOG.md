@@ -68,6 +68,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `""`, and array indexes are digits without leading zeros (SONNY-8483).
 - JSON Merge Patch does not add nested `null` values, and its time grows with
   the size of the patch and the document (SONNY-8483).
+- `diffPatch` compares numbers by value (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
