@@ -12,10 +12,9 @@
 //! - Streaming tokenizer for memory-efficient parsing
 //! - Time/Duration types with RFC 3339 and ISO 8601 support
 //!
-//! Note: the default parser, tokenizer, and unmarshaler are scalar. The
-//! `simd` module (re-exported as `simd_mod`) provides standalone, tested
-//! SIMD primitives for opt-in use; they are not wired into the default
-//! parse path. See `simd_mod` and the SIMD re-exports below.
+//! Note: the default parser skips whitespace and scans strings with the
+//! `simd` module (re-exported as `simd_mod`). Its other primitives are for
+//! opt-in use. See `simd_mod` and the SIMD re-exports below.
 
 const std = @import("std");
 const string_map = @import("string_map.zig");

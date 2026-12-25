@@ -40,7 +40,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Decoding strings with escapes needs less memory (SONNY-8483).
 - The budget of `ldToNQuads` covers language tags (SONNY-8483).
 - `AsyncParser`, `AsyncIterator` and `parseAsync` buffer their input and parse
-  it with the parser of `json.parse`, so that both accept the same documents.
+  it with the parser of `json.parse`, so that both accept the same documents
+  within their limits.
   `AsyncParseOptions` has the new fields `max_bytes` and `max_nodes`, with the
   defaults of `ParseOptions` (SONNY-8483).
 - Identifiers and references under `patternProperties` are resolved like those
@@ -50,12 +51,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `compileSchema` resolves each reference once; validation does not resolve any
   (SONNY-8483).
 - The budget of `ldFrame` covers values that do not match (SONNY-8483).
-- A schema in which two subschemas have the same URI or anchor fails to compile
-  with `ErrorCode.SchemaInvalid` (SONNY-8483).
+- A schema in which two different subschemas have the same URI or anchor fails to
+  compile with `ErrorCode.SchemaInvalid` (SONNY-8483).
 - `$dynamicRef` follows the dynamic scope of draft 2020-12 (SONNY-8483).
 - `ReaderTokenizer` returns `IoError` when its reader fails, and limits the length
   of numbers with `max_string_len` (SONNY-8483).
-- Numbers compare by value whatever module made them. `NaN` and infinities are no
+- Numbers compare by value whatever module made them, but all exponents beyond
+  the range of an `i32` count as the same one. `NaN` and infinities are no
   integers, fail every numeric keyword of a schema, and are not valid as one
   (SONNY-8483).
 - `validate` returns `DepthLimit` when `max_ref_depth` is exceeded instead of an
@@ -64,8 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   applies to every 256 bytes of a string (SONNY-8483).
 - Large objects are read in time linear in their members, whatever their names
   (SONNY-8483).
-- The tokenizers refuse trailing commas, repeated names and mismatched brackets,
-  and JSON5 a comment that does not end. `parseJsonl` and its iterator return
+- `readValue` and `readValueFromReader` refuse trailing commas and repeated names,
+  `skipValue` mismatched brackets, and JSON5 a comment that does not end. `parseJsonl` and its iterator return
   `OutOfMemory`. Integer keywords of a schema can exceed 64 bits; a `multipleOf`
   with more digits than that fails with `ErrorCode.SchemaLimit` (SONNY-8483).
 - `ldExpand` expands types, identifiers and compact IRIs in the order of the
@@ -94,16 +96,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fetches external schemas in the order of the references (SONNY-8483).
 - In JSON5, a number with a leading plus sign equals the number without it
   (SONNY-8483).
-- `compileSchema` accepts equal schemas with the same URI and fails with
-  `ErrorCode.SchemaInvalid` for different ones. It asks the resolver for every
-  URI that the schema itself does not define (SONNY-8483).
-- `ReaderTokenizer` uses input as soon as it arrives, and keeps returning
-  `IoError` after its reader has failed (SONNY-8483).
+- `compileSchema` asks the resolver for every URI that the schema itself does not
+  define (SONNY-8483).
 - `max_operations` accounts for the prefixes that compaction tries
   (SONNY-8483).
 - Line and column numbers stop at the largest `u32` (SONNY-8483).
-- `ReaderTokenizer` returns the tokens of all input that its reader has
-  buffered before it reads more (SONNY-8483).
+- `ReaderTokenizer` reads only when it has used all input that has arrived,
+  including what its reader has buffered (SONNY-8483).
 - `compileSchema` fails with the new `ErrorCode.ResolverFailed` if the resolver
   returns an error other than `error.NotFound`. A schema that an external schema
   contains is used only for references of that schema and of those that refer to
