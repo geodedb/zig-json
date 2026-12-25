@@ -33,10 +33,8 @@ Practical examples demonstrating zig-json usage patterns.
 const std = @import("std");
 const json = @import("json");
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
 
     const input =
         \\{
@@ -57,6 +55,8 @@ pub fn main() !void {
 
 ### Parse with Custom Options
 
+<!-- before: const input = "{}"; var err = json.ParseError.init(); -->
+<!-- after: defer doc.deinit(); -->
 ```zig
 var doc = try json.parse(allocator, input, .{
     .max_bytes = 1024 * 1024,      // 1MB limit
@@ -88,6 +88,7 @@ defer allocator.free(output);
 
 ### Field Configuration
 
+<!-- after: defer allocator.free(output); -->
 ```zig
 const Person = struct {
     first_name: []const u8,
@@ -116,6 +117,7 @@ const output = try json.encode(allocator, person, .{});
 
 ### Binary Data Encoding
 
+<!-- after: defer allocator.free(output); -->
 ```zig
 const Document = struct {
     name: []const u8,
@@ -137,6 +139,7 @@ const output = try json.encode(allocator, doc, .{});
 
 ### Custom Marshaler
 
+<!-- after: defer allocator.free(output); -->
 ```zig
 const Point3D = struct {
     x: f64,
@@ -183,10 +186,12 @@ for (p.tags) |tag| {
 
 ### Unmarshal with Error Info
 
+<!-- before: const Person = struct { name: []const u8 }; const input = "{}"; -->
 ```zig
 const result = json.unmarshalWithInfo(Person, allocator, input);
 switch (result) {
-    .ok => |value| {
+    .ok => |person| {
+        var value = person;
         defer json.free(Person, allocator, &value);
         // Use value
     },
@@ -202,13 +207,14 @@ switch (result) {
 
 ### Custom Unmarshaler
 
+<!-- after: _ = p; -->
 ```zig
 const Point3D = struct {
     x: f64,
     y: f64,
     z: f64,
 
-    pub fn jsonUnmarshal(alloc: std.mem.Allocator, value: json.Value) !Point3D {
+    pub fn jsonUnmarshal(alloc: std.mem.Allocator, value: json.Value) !@This() {
         _ = alloc;
         if (value != .arr or value.arr.len != 3) return error.InvalidFormat;
         return .{
@@ -229,6 +235,7 @@ const p = try json.unmarshal(Point3D, allocator, "[1.5, 2.5, 3.5]");
 
 ### RFC 3339 Timestamps
 
+<!-- after: defer allocator.free(output); -->
 ```zig
 const Event = struct {
     name: []const u8,
@@ -244,12 +251,14 @@ const output = try json.encode(allocator, event, .{});
 // {"name":"deployment","timestamp":"2024-01-15T10:30:00Z"}
 
 // Unmarshal
-const parsed = try json.unmarshal(Event, allocator, output);
+var parsed = try json.unmarshal(Event, allocator, output);
+defer json.free(Event, allocator, &parsed);
 std.debug.print("Unix time: {d}\n", .{parsed.timestamp.toUnix()});
 ```
 
 ### Unix Timestamps
 
+<!-- after: defer allocator.free(output); -->
 ```zig
 const Response = struct {
     created_at: json.UnixTimestamp,
@@ -266,6 +275,7 @@ const output = try json.encode(allocator, resp, .{});
 
 ### Custom Formatted Timestamps
 
+<!-- after: defer allocator.free(output); -->
 ```zig
 const SqlTimestamp = json.FormattedTimestamp(json.TimeFormat.sql_datetime);
 
@@ -284,6 +294,7 @@ const output = try json.encode(allocator, record, .{});
 
 ### ISO 8601 Durations
 
+<!-- after: defer allocator.free(output); -->
 ```zig
 const Task = struct {
     name: []const u8,
@@ -329,8 +340,8 @@ defer compiled.deinit();
 var instance_doc = try json.parse(allocator, "{\"name\": \"Alice\", \"age\": 30}", .{}, &err);
 defer instance_doc.deinit();
 
-const report = try json.validate(allocator, &compiled, instance_doc.root, .{});
-defer allocator.free(report.errors);
+var report = try json.validate(allocator, &compiled, instance_doc.root, .{});
+defer report.deinit(allocator);
 
 if (report.ok) {
     std.debug.print("Valid!\n", .{});
@@ -339,6 +350,7 @@ if (report.ok) {
 
 ### Handling Validation Errors
 
+<!-- before: const report: json.ValidationReport = .{ .ok = true, .errors = &.{} }; -->
 ```zig
 if (!report.ok) {
     for (report.errors) |e| {
@@ -364,8 +376,11 @@ var err = json.ParseError.init();
 var doc = try json.parse(allocator, "{\"name\": \"Alice\", \"age\": 30}", .{}, &err);
 defer doc.deinit();
 
+const age = try json.toValue(allocator, 31, .{});
+defer json.freeValue(allocator, age);
+
 const ops = [_]patch_mod.Operation{
-    .{ .op = .replace, .path = "/age", .value = .{ .num = json.Number.fromInt(31) } },
+    .{ .op = .replace, .path = "/age", .value = age },
     .{ .op = .add, .path = "/email", .value = .{ .str = "alice@example.com" } },
     .{ .op = .remove, .path = "/name" },
 };
@@ -380,6 +395,7 @@ defer allocator.free(output);
 
 ### Generate Diff Patch
 
+<!-- before: const patch_mod = json.patch_mod; var err = json.ParseError.init(); -->
 ```zig
 var from_doc = try json.parse(allocator, "{\"name\": \"Alice\"}", .{}, &err);
 defer from_doc.deinit();
@@ -388,7 +404,7 @@ var to_doc = try json.parse(allocator, "{\"name\": \"Bob\", \"age\": 30}", .{}, 
 defer to_doc.deinit();
 
 const patch = try patch_mod.diff(allocator, from_doc.root, to_doc.root);
-defer allocator.free(patch);
+defer patch_mod.freeDiffOperations(allocator, patch);
 
 // patch contains: [{"op":"replace","path":"/name","value":"Bob"},{"op":"add","path":"/age","value":30}]
 ```
@@ -427,6 +443,7 @@ for (result.values) |v| {
 
 ### Filter Expressions
 
+<!-- before: var err = json.ParseError.init(); var doc = try json.parse(allocator, "{}", .{}, &err); defer doc.deinit(); -->
 ```zig
 // Books with price > 12
 var result = try json.jsonpath(allocator, doc.root, "$.store.books[?(@.price > 12)]");
@@ -440,6 +457,7 @@ defer all_prices.deinit();
 
 ### Union Expressions
 
+<!-- before: var err = json.ParseError.init(); var doc = try json.parse(allocator, "{}", .{}, &err); defer doc.deinit(); -->
 ```zig
 // Get first and third books
 var result = try json.jsonpath(allocator, doc.root, "$.store.books[0,2]");
@@ -463,7 +481,7 @@ const input =
     \\{"name": "Charlie", "age": 35}
 ;
 
-var err_out = json.JsonlError.init();
+var err_out: json.JsonlError = undefined; // set when parsing fails
 var doc = try json.parseJsonl(allocator, input, .{}, &err_out);
 defer doc.deinit();
 
@@ -476,15 +494,17 @@ for (doc.root.arr) |line| {
 
 ### Stream JSONL
 
+<!-- before: const input = "1"; -->
 ```zig
 var iter = json.jsonlIterator(allocator, input, .{});
-defer iter.deinit();
 
-while (try iter.next()) |value| {
-    defer iter.freeValue(value);
+var err_out: json.JsonlError = undefined; // set when parsing fails
+while (try iter.next(&err_out)) |line| {
+    var doc = line;
+    defer doc.deinit();
 
     // Process each line individually
-    const output = try json.stringify(allocator, value);
+    const output = try json.stringify(allocator, doc.root);
     defer allocator.free(output);
     std.debug.print("Line: {s}\n", .{output});
 }
@@ -555,15 +575,22 @@ while (true) {
 
 ### Read from File
 
+<!-- before: const io: std.Io = undefined; -->
 ```zig
-var file = try std.fs.cwd().openFile("data.json", .{});
-defer file.close();
+// `io` is the `std.Io` of the program, such as `init.io` in `main`.
+const file = try std.Io.Dir.cwd().openFile(io, "data.json", .{});
+defer file.close(io);
 
-var tokenizer = json.readerTokenizer(allocator, file.reader(), .{});
+var buffer: [4096]u8 = undefined;
+var file_reader = file.reader(io, &buffer);
+
+var tokenizer = try json.readerTokenizer(allocator, &file_reader.interface, .{});
 defer tokenizer.deinit();
 
-while (try tokenizer.next()) |token| {
-    // Process tokens
+while (true) {
+    const token = try tokenizer.next();
+    if (token.type == .eof) break;
+    // Process the token
 }
 ```
 
@@ -585,12 +612,17 @@ const chunks = [_][]const u8{
 };
 
 for (chunks) |chunk| {
-    try parser.feed(chunk);
+    try parser.addInput(chunk);
 }
+parser.endInput();
 
-if (try parser.finish()) |doc| {
-    defer doc.deinit();
-    std.debug.print("Parsed complete document\n", .{});
+switch (parser.parse()) {
+    .completed => |value| {
+        defer json.freeAsyncValue(allocator, value);
+        std.debug.print("Parsed complete document\n", .{});
+    },
+    .err => |e| std.debug.print("Error: {s}\n", .{e.message}),
+    else => {}, // cancelled, or more input is needed
 }
 ```
 
@@ -603,12 +635,13 @@ var parser = json.AsyncParser.init(allocator, .{
 defer parser.deinit();
 
 // Feed potentially malformed JSON
-try parser.feed("[1, invalid, 3]");
+try parser.addInput("[1, invalid, 3]");
+parser.endInput();
 
-if (try parser.finish()) |doc| {
-    defer doc.deinit();
-    std.debug.print("Recovered from {d} errors\n", .{parser.errors_recovered});
-}
+var result = parser.parse();
+while (result == .err and parser.tryRecover(result.err)) result = parser.parse();
+defer if (result == .completed) json.freeAsyncValue(allocator, result.completed);
+std.debug.print("Recovered from {d} errors\n", .{parser.errors_recovered});
 ```
 
 ---
@@ -617,12 +650,13 @@ if (try parser.finish()) |doc| {
 
 ### SIMD Parser
 
-```zig
-var parser = json.SimdParser.init(allocator, .{});
-defer parser.deinit();
+`SimdParser` finds the tokens of its input; it does not build values.
 
-const doc = try parser.parse(large_json_input);
-defer doc.deinit();
+```zig
+var parser = json.SimdParser.init("  \"Alice\"", .{});
+parser.skipWhitespace();
+const name = try parser.scanString(); // the raw text between the quotes
+std.debug.print("{s}\n", .{name});
 ```
 
 ### Feature Detection
@@ -657,6 +691,7 @@ std.debug.print("CBOR size: {d} bytes\n", .{cbor_bytes.len});
 
 ### CBOR to JSON
 
+<!-- before: const cbor_bytes = "\xf6"; -->
 ```zig
 const decoded = try json.cborDecode(allocator, cbor_bytes, .{});
 defer json.cborFree(allocator, decoded);
@@ -667,25 +702,25 @@ defer allocator.free(json_output);
 
 ### Streaming CBOR Decoder
 
+<!-- before: const chunks = [_][]const u8{"\xf6"}; -->
 ```zig
-var decoder = json.cbor_mod.StreamingDecoder.init(allocator);
+var decoder = json.cbor_mod.StreamingDecoder.init(allocator, .{});
 defer decoder.deinit();
 
 // Feed CBOR data incrementally
 for (chunks) |chunk| {
-    try decoder.feed(chunk);
+    try decoder.addData(chunk);
 
     while (true) {
-        const result = decoder.decodeNext();
-        switch (result) {
+        switch (decoder.decodeNext()) {
             .value => |v| {
                 // Complete value decoded
+                defer json.cborFree(allocator, v);
                 const output = try json.stringify(allocator, v);
                 defer allocator.free(output);
                 std.debug.print("Decoded: {s}\n", .{output});
             },
             .need_data => break,
-            .done => break,
             .err => |e| return e,
         }
     }
@@ -694,6 +729,7 @@ for (chunks) |chunk| {
 
 ### CBOR Diagnostic Notation
 
+<!-- before: const cbor_bytes = "\xf6"; -->
 ```zig
 const diagnostic = try json.cborToDiagnostic(allocator, cbor_bytes);
 defer allocator.free(diagnostic);
@@ -730,11 +766,13 @@ const expanded = try json.ldExpand(arena.allocator(), doc.root, .{});
 
 const output = try json.stringify(allocator, expanded);
 defer allocator.free(output);
-// {"@type":"Person","http://schema.org/name":"Alice"}
+// {"@type":"http://schema.org/Person","http://schema.org/name":"Alice"}
 ```
 
 ### Compact with Context
 
+<!-- before: var err = json.ParseError.init(); var arena = std.heap.ArenaAllocator.init(allocator); defer arena.deinit(); const expanded: json.Value = .null; -->
+<!-- after: _ = compacted; -->
 ```zig
 const context =
     \\{
@@ -751,6 +789,8 @@ const compacted = try json.ldCompact(arena.allocator(), expanded, ctx_doc.root, 
 
 ### Remote Context Loading
 
+<!-- before: var err = json.ParseError.init(); var doc = try json.parse(allocator, "{}", .{}, &err); defer doc.deinit(); var arena = std.heap.ArenaAllocator.init(allocator); defer arena.deinit(); const schema_org_context: json.Value = .null; const security_context: json.Value = .null; -->
+<!-- after: _ = expanded; -->
 ```zig
 // `document_loader` is a plain function, so the loader is a global.
 const contexts = struct {
@@ -763,7 +803,7 @@ const contexts = struct {
 contexts.loader = json.jsonld_mod.RemoteContextLoader.init(allocator);
 defer contexts.loader.deinit();
 
-// Preload common contexts. Each is a document of the form {"@context": ...}.
+// Preload common contexts. Each is a parsed document of the form {"@context": ...}.
 try contexts.loader.preloadContext("https://schema.org/", schema_org_context);
 try contexts.loader.preloadContext("https://w3id.org/security/v1", security_context);
 
@@ -777,6 +817,7 @@ const expanded = try json.ldExpand(arena.allocator(), doc.root, options);
 
 ### Convert to N-Quads
 
+<!-- before: var err = json.ParseError.init(); var doc = try json.parse(allocator, "{}", .{}, &err); defer doc.deinit(); -->
 ```zig
 const nquads = try json.ldToNQuads(allocator, doc.root, .{});
 defer allocator.free(nquads);
@@ -789,6 +830,7 @@ defer allocator.free(nquads);
 
 ### Navigate Object Members
 
+<!-- before: const input = "{}"; var err = json.ParseError.init(); -->
 ```zig
 var doc = try json.parse(allocator, input, .{}, &err);
 defer doc.deinit();
@@ -811,6 +853,7 @@ if (doc.root == .obj) {
 
 ### Use JSON Pointer
 
+<!-- before: var err = json.ParseError.init(); var doc = try json.parse(allocator, "{}", .{}, &err); defer doc.deinit(); -->
 ```zig
 const pointer = json.pointer_mod;
 
@@ -824,6 +867,7 @@ if (pointer.evaluate(doc.root, "/users/0/email")) |value| {
 
 ### Compare Values
 
+<!-- before: var err = json.ParseError.init(); -->
 ```zig
 var doc1 = try json.parse(allocator, "{\"a\":1,\"b\":2}", .{}, &err);
 defer doc1.deinit();
@@ -848,16 +892,21 @@ const data = .{ .x = 1, .y = 2, .nested = .{ .a = "hello" } };
 
 // 2-space indentation
 const pretty2 = try json.encode(allocator, data, json.encode_mod.pretty_2);
+defer allocator.free(pretty2);
 
 // 4-space indentation
 const pretty4 = try json.encode(allocator, data, json.encode_mod.pretty_4);
+defer allocator.free(pretty4);
 
 // Tab indentation
 const prettyTab = try json.encode(allocator, data, json.encode_mod.pretty_tab);
+defer allocator.free(prettyTab);
 ```
 
 ### Custom Indentation
 
+<!-- before: const data = .{ .x = 1 }; -->
+<!-- after: defer allocator.free(output); -->
 ```zig
 const output = try json.encode(allocator, data, .{
     .indent = "    ",  // 4 spaces
@@ -888,6 +937,7 @@ if (json.parse(allocator, "invalid json", .{}, &err)) |parsed| {
 
 ### Common Error Codes
 
+<!-- before: const err = json.ParseError.init(); -->
 ```zig
 switch (err.code) {
     .UnexpectedEof => std.debug.print("Unexpected end of input\n", .{}),
@@ -906,28 +956,41 @@ switch (err.code) {
 
 ### Write to File
 
+<!-- before: const io: std.Io = undefined; -->
 ```zig
-var file = try std.fs.cwd().createFile("output.json", .{});
-defer file.close();
+// `io` is the `std.Io` of the program, such as `init.io` in `main`.
+const file = try std.Io.Dir.cwd().createFile(io, "output.json", .{});
+defer file.close(io);
+
+var buffer: [4096]u8 = undefined;
+var file_writer = file.writer(io, &buffer);
 
 const data = .{ .key = "value", .numbers = [_]i32{ 1, 2, 3 } };
-try json.encodeToWriter(file.writer(), data, .{ .indent = "  " });
+try json.encodeToWriter(&file_writer.interface, data, .{ .indent = "  " });
+try file_writer.interface.flush();
 ```
 
-### Write to ArrayList
+### Write to Memory
 
+<!-- before: const data = .{ .x = 1 }; -->
+<!-- after: _ = output; -->
 ```zig
-var list = std.ArrayList(u8).init(allocator);
-defer list.deinit();
+var writer: std.Io.Writer.Allocating = .init(allocator);
+defer writer.deinit();
 
-try json.encodeToWriter(list.writer(), data, .{});
-const output = list.items;
+try json.encodeToWriter(&writer.writer, data, .{});
+const output = writer.written();
 ```
 
 ### Write to stdout
 
+<!-- before: const io: std.Io = undefined; const data = .{ .x = 1 }; -->
 ```zig
-const stdout = std.io.getStdOut().writer();
+var buffer: [4096]u8 = undefined;
+var stdout_writer = std.Io.File.stdout().writer(io, &buffer);
+const stdout = &stdout_writer.interface;
+
 try json.encodeToWriter(stdout, data, .{ .indent = "  " });
 try stdout.writeByte('\n');
+try stdout.flush();
 ```

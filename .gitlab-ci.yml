@@ -168,7 +168,7 @@ test:acceptance:
   before_script:
     - *install-zig
   script:
-    - zig build test-accept --summary all
+    - zig build test-accept test-examples --summary all
   needs:
     - build
 

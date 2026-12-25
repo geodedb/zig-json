@@ -73,6 +73,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not support fails with the new error `ExpansionUnsupported` (SONNY-8483).
 - A relative URL of a remote JSON-LD context is resolved against the document it
   is in. Without a base it fails with `InvalidIri` (SONNY-8483).
+- The examples in `docs/EXAMPLES.md` compile, which `zig build test-examples`
+  checks (SONNY-8483).
 
 ## [0.1.23] - 2026-12-21
 
